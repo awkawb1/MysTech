@@ -11,3 +11,9 @@ crates/anox-viewer/tests/fixtures/textures/*.png
 crates/anox-viewer/tests/fixtures/textures/*.bmp
 crates/anox-viewer/tests/fixtures/models/*.md2
 crates/anox-viewer/tests/fixtures/models/*.tga
+
+# Local AI agent overrides / machine-specific settings
+CLAUDE.local.md
+.claude/settings.local.json
+AGENTS.override.md
+GEMINI.local.md
