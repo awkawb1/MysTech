@@ -1,9 +1,9 @@
-# memory.md
+# MEMORY.md
 
-Working notes for this repo - decisions, known bugs, and open questions
-that don't belong in `CLAUDE.md` (stable architecture). Update this as
-things are learned or resolved; prune entries once they're no longer
-relevant.
+Shared working notes for this repo (across all AI agents and contributors) -
+decisions, known bugs, and open questions that don't belong in `AGENTS.md`
+(stable architecture). Update this as things are learned or resolved; prune
+entries once they're no longer relevant.
 
 ## Known bugs fixed
 
@@ -51,7 +51,7 @@ relevant.
   distances first, only fall back to closer ones if nothing anywhere
   clears both the open-space and line-of-sight checks.
 - **Clippy drift from a session that got cut off mid-task** (see
-  "Environment quirks" below): an interrupted fork left `anox-bsp`'s new
+  "Environment quirks" below): an interrupted subagent left `anox-bsp`'s new
   entity-parsing code and a few `anox-viewer` functions failing `cargo
   clippy --workspace -- -D warnings` (`while_let_on_iterator`,
   `manual_is_multiple_of`, `explicit_counter_loop`, `needless_range_loop`,
@@ -71,22 +71,23 @@ relevant.
   throughout this project's reverse-engineering work. `nix-shell -p
   <pkg> --run '...'` is available for anything genuinely missing, but
   it's slower - prefer the above first for quick byte-level checks.
-- **Rust (cargo/rustc) also isn't on default `PATH`** - use `nix-shell
-  -p cargo rustc --run '...'` or enter the devShell. See `CLAUDE.md` for
+- **Rust (cargo/rustc) also isn't on default `PATH`** - use `nix develop`
+  or `nix-shell -p cargo rustc --run '...'`. See `AGENTS.md` for
   the exact commands.
-- **`nix develop` doesn't work while `flake.nix` is untracked by git**:
-  flakes require `git+file://`-style tracked sources, even unstaged
-  doesn't count. Until `flake.nix` is committed, use plain `nix-shell -p
-  cargo rustc vulkan-loader --run '...'` and manually export
-  `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` (see `CLAUDE.md`'s build section
+- **`nix develop` requires tracked flake files**:
+  flakes require `git+file://`-style tracked sources (untracked files aren't
+  seen by Nix). `flake.nix` is now tracked in git, so `nix develop` works out
+  of the box; if working in a tree without a tracked `flake.nix`, fall back to
+  plain `nix-shell -p cargo rustc vulkan-loader --run '...'` and manually
+  export `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` (see `AGENTS.md`'s build section
   and the comment above `flake.nix`'s `shellHook` for the exact values).
-- **Hit an account-level session usage limit mid-background-fork once**
-  (the first "models in scene" attempt) - the fork was cut off
+- **Hit an account-level session usage limit mid-subagent-run once**
+  (the first "models in scene" attempt) - the background worker was cut off
   mid-debugging with a real, not-yet-understood discrepancy between a
   passing test and a visually-blank deliverable screenshot. Lesson: a
-  fork's "all tests pass" self-report is not sufficient proof a
+  subagent's "all tests pass" self-report is not sufficient proof a
   rendering change actually works - the screenshot has to actually be
-  looked at (see "Workflow conventions" below). If a queued fork never
+  looked at (see "Workflow conventions" below). If a background worker never
   reports back, check for a stuck/cut-off state like this one before
   assuming it's still running.
 
@@ -152,7 +153,7 @@ relevant.
 ## Workflow conventions
 
 - **Renderer/visual changes are not "done" until a screenshot is
-  actually looked at** - this bit twice: a session-limited fork reported
+  actually looked at** - this bit twice: a session-limited subagent reported
   "all tests pass" with a deliverable screenshot that was byte-identical
   to the map-only render (model invisible), and a later fix's debug
   print output alone didn't reveal that a model was rendering but at
@@ -165,15 +166,22 @@ relevant.
   `anoxdata/` directory. Several real bugs in this codebase were
   single-file exceptions a small sample would have missed (anox-md2's
   one base-version-12 file, anox-ctc's one version-8 outlier).
-- **Large independent format/feature tasks go to background forks**;
+- **Keep shared knowledge in repo files, not tool-private memory** - record
+  durable architecture/conventions in `AGENTS.md` (not agent shim files like
+  `CLAUDE.md`/`GEMINI.md`) and volatile working notes in `MEMORY.md`, so any
+  agent harness picks up where the last one left off.
+- **Large independent format/feature tasks can be delegated to subagents /
+  background workers** (when the active agent harness supports them);
   tightly-coupled debugging (tracing one specific visible bug across
   several files) is done inline instead, since it needs an iterative
-  look-at-the-actual-output loop that's awkward to hand off blind. Two
-  forks touching the same crate are never run concurrently - queue them
-  instead.
-- **Never commit or stage anything without being asked** - every crate/
+  look-at-the-actual-output loop that's awkward to hand off blind. Never run
+  two concurrent agents or workers touching the same crate in the same
+  working tree - serialize them or isolate each in its own git worktree.
+- **Never commit or stage anything without being asked; when committing, split into small logical commits** - every crate/
   format/renderer milestone in this repo has been built and verified
-  while leaving `git status` showing only untracked files, by design.
+  while leaving `git status` showing only untracked files, by design. When
+  asked to commit, keep commits small, focused, and logically separated
+  rather than bundling unrelated changes into a single commit.
 - **Copyrighted retail game assets never get committed** - every
   crate's `tests/fixtures/` holds a small, real, gitignored subset
   copied from an actual install for offline testing; `.gitignore` is
