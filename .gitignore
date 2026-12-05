@@ -1,0 +1,13 @@
+/target
+crates/anox-adat/tests/fixtures/*.dat
+crates/anox-bsp/tests/fixtures/*.bsp
+crates/anox-md2/tests/fixtures/*.md2
+crates/anox-mda/tests/fixtures/*.mda
+crates/anox-atd/tests/fixtures/*.atd
+crates/anox-ctc/tests/fixtures/*.ctc
+crates/anox-ctc/tests/fixtures/*.ctc_new
+crates/anox-viewer/tests/fixtures/textures/*.tga
+crates/anox-viewer/tests/fixtures/textures/*.png
+crates/anox-viewer/tests/fixtures/textures/*.bmp
+crates/anox-viewer/tests/fixtures/models/*.md2
+crates/anox-viewer/tests/fixtures/models/*.tga

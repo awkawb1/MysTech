@@ -1,0 +1,10 @@
+[package]
+name = "anox-ctc"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Anachronox's proprietary SMDL (.ctc) model format"
+
+[dependencies]
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }

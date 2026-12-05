@@ -1,0 +1,10 @@
+[package]
+name = "anox-md2"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Anachronox's MD2-variant model format"
+
+[dependencies]
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }

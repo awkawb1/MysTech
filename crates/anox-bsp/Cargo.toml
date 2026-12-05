@@ -1,0 +1,10 @@
+[package]
+name = "anox-bsp"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Anachronox's id Tech 2 (IBSP v38) map format"
+
+[dependencies]
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }

@@ -1,0 +1,215 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anox_bsp::BspFile;
+use anox_md2::Md2Model;
+use anox_viewer::{
+    bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, decode_texture,
+    try_render_headless, try_render_headless_scene, try_render_headless_textured, LoadedTexture,
+};
+use glam::Mat4;
+
+fn fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
+}
+
+/// Maps each of `zordos.bsp`'s 30 unique `texinfo.texture` names to the
+/// flattened fixture filename it was dumped to under
+/// `tests/fixtures/textures/` (original backslash path with `\` -> `_`).
+/// Mirrors what [`anox_viewer::resolve_texture_name`] + `TEXTURES.dat`
+/// would resolve live, without needing a live game data directory.
+fn zordos_texture_fixtures() -> HashMap<String, LoadedTexture> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/textures");
+    let names = [
+        ("BRICKS/RAIL", "bricks_rail.tga"),
+        ("bricks/brdgerail3", "bricks_brdgerail3.tga"),
+        ("bricks/color14", "bricks_color14.tga"),
+        ("bricks/color9", "bricks_color9.tga"),
+        ("bricks/empty", "bricks_empty.tga"),
+        ("bricks/pipes", "bricks_pipes.tga"),
+        ("bricks/windoor", "bricks_windoor.tga"),
+        ("bricks/windowplain", "bricks_windowplain.tga"),
+        ("bricks/windowshit", "bricks_windowshit.tga"),
+        ("bricks/windowshit2", "bricks_windowshit2.tga"),
+        ("bricks2/gh-bootyass1a", "bricks2_gh-bootyass1a.tga"),
+        ("bricks2/gh-bootycabinet3", "bricks2_gh-bootycabinet3.tga"),
+        ("bricks2/gh-bootyceiling", "bricks2_gh-bootyceiling.tga"),
+        ("bricks2/gh-bootylite", "bricks2_gh-bootylite.tga"),
+        ("bricks2/gh-bootyplain", "bricks2_gh-bootyplain.tga"),
+        ("bricks2/oshit6d", "bricks2_oshit6d.tga"),
+        ("bricks2/railtex", "bricks2_railtex.tga"),
+        ("bricks2/zordofloor", "bricks2_zordofloor.tga"),
+        ("bricks2/zordosass", "bricks2_zordosass.tga"),
+        ("bricks2/zordosass2", "bricks2_zordosass2.tga"),
+        ("bricks2/zordoscompute2", "bricks2_zordoscompute2.tga"),
+        ("bricks2/zordoscompute3", "bricks2_zordoscompute3.tga"),
+        ("bricks2/zordoscomputer", "bricks2_zordoscomputer.tga"),
+        ("bricks2/zordoslite", "bricks2_zordoslite.tga"),
+        ("bricks2/zordoslite2", "bricks2_zordoslite2.tga"),
+        ("bricks2/zordosplain1", "bricks2_zordosplain1.tga"),
+        ("bricks2/zordosplain2", "bricks2_zordosplain2.tga"),
+        ("bricks2/zordostrip", "bricks2_zordostrip.tga"),
+        ("zordos\\clip", "zordos_clip.tga"),
+        ("zordos\\trigger", "zordos_trigger.tga"),
+    ];
+
+    let mut out = HashMap::new();
+    for (texinfo_name, fixture_file) in names {
+        let path = dir.join(fixture_file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            // Fixtures are gitignored (real game textures); skip quietly
+            // if they haven't been populated in this checkout rather than
+            // failing the whole test suite.
+            continue;
+        };
+        if let Ok(tex) = decode_texture(&bytes, image::ImageFormat::Tga) {
+            out.insert(texinfo_name.to_string(), tex);
+        }
+    }
+    out
+}
+
+#[test]
+fn zordos_renders_non_background_pixels() {
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+
+    let mesh = build_mesh(&bsp);
+    assert!(!mesh.vertices.is_empty(), "mesh has no vertices");
+    assert!(!mesh.indices.is_empty(), "mesh has no indices");
+    assert_eq!(mesh.indices.len() % 3, 0, "index count isn't a whole number of triangles");
+
+    let (min, max) = bounding_box(&bsp);
+    assert!(min.x < max.x && min.y < max.y && min.z < max.z, "degenerate bounding box: {min:?} .. {max:?}");
+
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+    let image = match try_render_headless(&mesh, view_proj, 320, 180) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
+            return;
+        }
+    };
+
+    let bg = image.background_sample();
+    let frac = image.non_background_fraction(bg);
+    assert!(frac > 0.02, "expected a meaningful fraction of non-background pixels, got {frac:.4}");
+    assert!(frac < 0.95, "expected most of the frame to still be background, got {frac:.4}");
+}
+
+/// Counts distinct quantized (4-bits-per-channel) non-background colors -
+/// a cheap proxy for "is real texture variety showing up", without
+/// needing a pixel-perfect golden image.
+fn distinct_quantized_colors(rgba: &[u8], bg: [u8; 4]) -> usize {
+    use std::collections::HashSet;
+    let mut set = HashSet::new();
+    for px in rgba.chunks_exact(4) {
+        if px == bg {
+            continue;
+        }
+        set.insert([px[0] >> 4, px[1] >> 4, px[2] >> 4]);
+    }
+    set.len()
+}
+
+#[test]
+fn zordos_textured_has_more_color_variety_than_flat_shaded() {
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let (min, max) = bounding_box(&bsp);
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+
+    let flat_mesh = build_mesh(&bsp);
+    let flat_image = match try_render_headless(&flat_mesh, view_proj, 320, 180) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
+            return;
+        }
+    };
+    let flat_variety = distinct_quantized_colors(&flat_image.rgba, flat_image.background_sample());
+
+    let textures = zordos_texture_fixtures();
+    assert_eq!(textures.len(), 30, "expected all 30 zordos.bsp texture fixtures to be present and decodable");
+
+    let textured_mesh = build_textured_mesh(&bsp, &textures);
+    assert!(!textured_mesh.groups.is_empty(), "expected at least one draw group");
+    let real_tex_groups = textured_mesh.groups.iter().filter(|g| g.texture.is_some()).count();
+    assert!(real_tex_groups > 0, "expected at least one face to use a real resolved texture");
+
+    let textured_image = try_render_headless_textured(&textured_mesh, &textures, view_proj, 320, 180)
+        .expect("textured render should succeed if the flat one just did, same GPU/device");
+    let textured_variety = distinct_quantized_colors(&textured_image.rgba, textured_image.background_sample());
+
+    assert!(
+        textured_variety > flat_variety * 2,
+        "expected textured render to show substantially more color variety than flat shading \
+         (flat: {flat_variety} distinct colors, textured: {textured_variety})"
+    );
+}
+
+/// Counts pixels that differ between two equal-sized RGBA buffers - the
+/// cheap "did placing the model actually change anything on screen"
+/// signal used below, without needing a pixel-perfect golden image.
+fn differing_pixel_count(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x != y).count()
+}
+
+#[test]
+fn model_placed_in_scene_changes_the_rendered_frame() {
+    let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/models");
+    let Ok(model_bytes) = std::fs::read(models_dir.join("health_box.md2")) else {
+        eprintln!("skipping: model fixtures not populated in this checkout (gitignored, real game data)");
+        return;
+    };
+    let skin_bytes = std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
+    let skin = decode_texture(&skin_bytes, image::ImageFormat::Tga).expect("decode healthbox.tga");
+
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let (min, max) = bounding_box(&bsp);
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+
+    let textures = zordos_texture_fixtures();
+    assert_eq!(textures.len(), 30, "expected all 30 zordos.bsp texture fixtures to be present and decodable");
+    let map_mesh = build_textured_mesh(&bsp, &textures);
+
+    let map_only_image = match try_render_headless_textured(&map_mesh, &textures, view_proj, 320, 180) {
+        Ok(image) => image,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
+            return;
+        }
+    };
+
+    let model = Md2Model::parse(&model_bytes).expect("parse health_box.md2");
+    let model_mesh = build_model_mesh(&model, 0);
+    assert!(!model_mesh.vertices.is_empty(), "model mesh has no vertices");
+
+    // Deliberately NOT the real `info_player_start` origin here (unlike
+    // the demo example): that real spawn point turns out to sit in a
+    // tight nook of zordos.bsp, fully occluded by nearby walls from this
+    // camera's outside-looking-in angle - confirmed by hand, not a
+    // rendering bug (see the crate's module docs / the example's
+    // `--model-only` isolated-render mode for an unoccluded visual
+    // check). This test only needs to prove the render mechanism works,
+    // so place the model at a synthetic point guaranteed to be in open
+    // air along the camera's own view axis, between the look-at center
+    // and the eye (see `camera_view_proj`'s `dir`/`size` - same formula,
+    // scaled to land outside the building's solid mass but still inside
+    // the view frustum).
+    let center = (min + max) * 0.5;
+    let dir = glam::Vec3::new(1.0, 1.0, 0.6).normalize();
+    let size = (max - min).length().max(1.0);
+    let synthetic_position = center + dir * size * 0.8;
+    let model_transform = Mat4::from_translation(synthetic_position);
+
+    let scene_image = try_render_headless_scene(&map_mesh, &textures, &model_mesh, &skin, model_transform, view_proj, 320, 180)
+        .expect("scene render should succeed if the map-only one just did, same GPU/device");
+
+    let changed = differing_pixel_count(&map_only_image.rgba, &scene_image.rgba);
+    assert!(
+        changed > 0,
+        "expected placing the model to change at least one pixel versus the map-only render, got 0 differing pixels"
+    );
+}

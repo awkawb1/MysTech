@@ -1,0 +1,18 @@
+[package]
+name = "anox-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "wgpu-based renderer for Anachronox BSP map geometry"
+
+[dependencies]
+anox-bsp = { path = "../anox-bsp" }
+anox-adat = { path = "../anox-adat" }
+anox-md2 = { path = "../anox-md2" }
+wgpu = "0.19"
+glam = { version = "0.25", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.3"
+image = { version = "0.24", default-features = false, features = ["png", "tga", "bmp"] }
+
+[dev-dependencies]
+env_logger = "0.11"

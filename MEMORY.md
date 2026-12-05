@@ -1,0 +1,208 @@
+# memory.md
+
+Working notes for this repo - decisions, known bugs, and open questions
+that don't belong in `CLAUDE.md` (stable architecture). Update this as
+things are learned or resolved; prune entries once they're no longer
+relevant.
+
+## Known bugs fixed
+
+- **ADAT: `compressed_size == 0` means stored-raw, not a parse failure**:
+  the first full-corpus validation pass against all 10 real archives
+  failed on 1,252 entries (mostly `.png` textures) with "incomplete
+  deflate stream." Root cause: when `compressed_size == 0`, the entry is
+  stored uncompressed - read `decompressed_size` bytes directly, no
+  zlib. Confirmed by reading the raw bytes at a failing entry's offset
+  and finding a genuine PNG magic header. Fixed in `anox-adat::extract`.
+- **anox-md2: version field isn't a plain version number**: it packs a
+  base version (low 16 bits) + flags (high 16 bits), and the per-vertex
+  record size is not vanilla's fixed 4 bytes. Fixed by deriving the real
+  size arithmetically per file (`(framesize - 40) / num_xyz`) instead of
+  trusting a flags→size table - one real file (`objects/sphere.md2`,
+  `base_version=12, flags=1`) breaks the flags↔size correlation, and the
+  arithmetic approach handles it automatically.
+- **anox-viewer: model placed at an entity origin rendered invisible**:
+  traced through three compounding issues, each confirmed by actually
+  rendering and looking at the output, not by reasoning alone:
+  1. The default establishing-shot camera sits outside the level looking
+     in - an interior-placed model is legitimately occluded by exterior
+     walls from that angle. Not a bug, just the wrong camera for the job.
+  2. A first attempt at an interior "closeup" camera used a blind fixed
+     offset (`origin + (60,60,150)`) that landed *inside* wall geometry,
+     producing a blurry single-texture close-up instead of a room view.
+     Fixed by adding `BspFile::leaf_at`/`CONTENTS_SOLID` (walks the BSP
+     node tree) and `anox-viewer::find_vantage`, which searches for a
+     point confirmed open via the BSP's own solidity data.
+  3. Even with a real interior camera, the model was *still* invisible:
+     its `.md2` mesh pivot isn't at its own base (confirmed on
+     `objects/health_box.md2`: local Z range entirely negative), so
+     placing it at the floor-level entity origin buried it underground,
+     behind the floor's depth buffer. Fixed with `place_on_floor`, which
+     aligns the model's lowest vertex to the origin instead of
+     translating its raw pivot there.
+- **anox-viewer: `find_vantage`'s size-bias didn't actually apply**: a
+  first fix added a `min_distance` parameter but sorted preferred
+  distances *within* each direction's inner loop - so the current
+  direction's "too close" fallback distances were exhausted before ever
+  trying a farther distance in the *next* direction, letting direction
+  order silently override the distance preference. A barrel-sized prop
+  still got a camera almost inside it. Fixed by restructuring into two
+  full passes: try every direction at acceptable (`>= min_distance`)
+  distances first, only fall back to closer ones if nothing anywhere
+  clears both the open-space and line-of-sight checks.
+- **Clippy drift from a session that got cut off mid-task** (see
+  "Environment quirks" below): an interrupted fork left `anox-bsp`'s new
+  entity-parsing code and a few `anox-viewer` functions failing `cargo
+  clippy --workspace -- -D warnings` (`while_let_on_iterator`,
+  `manual_is_multiple_of`, `explicit_counter_loop`, `needless_range_loop`,
+  two legitimate `too_many_arguments` on render functions that take a
+  map mesh + a model mesh + transforms). All fixed; the two
+  `too_many_arguments` got `#[allow(...)]` matching the existing pattern
+  already used on their `_async` counterparts, not a restructure -
+  these functions' argument count is inherent to what they do, not
+  accidental complexity.
+
+## Environment quirks
+
+- **No `python3`, `xxd`, or `strings` on this machine's default `PATH`**
+  (NixOS, sparse base PATH). Available: `od`, `perl`, `grep -a`, `cmp`,
+  `awk`, `nix-shell`. The `perl -ne 'print "$1\n" while
+  /([\x20-\x7e]{4,})/g' file` one-liner stood in for `strings`
+  throughout this project's reverse-engineering work. `nix-shell -p
+  <pkg> --run '...'` is available for anything genuinely missing, but
+  it's slower - prefer the above first for quick byte-level checks.
+- **Rust (cargo/rustc) also isn't on default `PATH`** - use `nix-shell
+  -p cargo rustc --run '...'` or enter the devShell. See `CLAUDE.md` for
+  the exact commands.
+- **`nix develop` doesn't work while `flake.nix` is untracked by git**:
+  flakes require `git+file://`-style tracked sources, even unstaged
+  doesn't count. Until `flake.nix` is committed, use plain `nix-shell -p
+  cargo rustc vulkan-loader --run '...'` and manually export
+  `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` (see `CLAUDE.md`'s build section
+  and the comment above `flake.nix`'s `shellHook` for the exact values).
+- **Hit an account-level session usage limit mid-background-fork once**
+  (the first "models in scene" attempt) - the fork was cut off
+  mid-debugging with a real, not-yet-understood discrepancy between a
+  passing test and a visually-blank deliverable screenshot. Lesson: a
+  fork's "all tests pass" self-report is not sufficient proof a
+  rendering change actually works - the screenshot has to actually be
+  looked at (see "Workflow conventions" below). If a queued fork never
+  reports back, check for a stuck/cut-off state like this one before
+  assuming it's still running.
+
+## Open / unverified
+
+- **ADAT directory `checksum` field**: algorithm unidentified despite
+  exhausting every obvious hypothesis across the full 18,645-entry
+  corpus - CRC-32 (IEEE) of decompressed bytes, CRC-32 of on-disk
+  (compressed) bytes, CRC-32 of the entry name, Adler-32 of decompressed
+  bytes, the zlib stream's own trailing Adler-32 (both byte orders).
+  Zero matches for all of them, on every entry. Exposed but unused.
+- **anox-ctc (`SMDL`/`.ctc`) still has real gaps**: `section_c`,
+  `section_h_i`, most of `stgw_chunk`'s and `names_and_data`'s internals,
+  and almost every individual field *within* the confirmed fixed-stride
+  records (`vertex_block_a/b`, `tri_block`, `block_164`, `block_g`,
+  `per_skin_extra`, most of `bones`, `frames`) remain undecoded - only
+  region boundaries/counts are confirmed for most of these. `section_c`
+  has a specific narrowed lead: `len == 2*tri_block.len()` for 107/140
+  files, off by exactly `+2` for the other 33. The `.mda`
+  `$BONE`/`$ANIP`/`$MRPH` cross-reference (a character's decoded `.mda`
+  blob vs. its `.ctc` bone data) was tried as a shortcut and didn't pan
+  out for the one case checked (`stiletto.mda`'s blob targets a
+  different base asset than `stiletto.ctc`) - worth retrying on a
+  character where the base asset actually matches.
+- **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
+  encoding (digit-first base64-style alphabet) was fully cracked and
+  validated on 152/153 real blobs across 54 files - this one specific
+  instance has a byte outside the 64-symbol alphabet at a fixed offset.
+  All 64 possible substitutions were brute-forced with no decisive
+  signal; no independent cross-check exists for this one file (unlike
+  the `newface/boots/boots.mda` `$BONE` blob, which was confirmed
+  correct by reproducing that file's own plaintext `headtri` values).
+  Likely genuine leftover dev/test garbage given the literal name, but
+  unconfirmed.
+- **MD2 GL commands** (`ofs_glcmds`): exposed as a raw `i32` slice,
+  vanilla Quake II encoding assumed but never independently verified
+  against real data the way everything else in this crate was.
+- **BSP `VISIBILITY`/`LIGHTING`/`POP` lumps**: exposed as raw bytes
+  only. Not blocking anything built so far (no lightmap sampling, no PVS
+  culling yet), but will need real parsing once either matters.
+- **`health_box.md2` really does look like a spiky/abstract shape, not a
+  box - confirmed not a bug, not further investigated beyond that**:
+  traced in detail (frame 0 is `"amb_a_003"`, a mid-cycle ambient-
+  animation frame, not a rest pose; the dedicated `"s_health_box"` frame
+  looked equally unusual; the skin texture - a red core in crumpled
+  gold - matches the odd silhouette). Ruled out a systemic decode bug by
+  rendering `objects/barrel1.md2` (a simple single-frame prop) through
+  the identical pipeline and getting a correct, recognizable barrel.
+  Whether `health_box`'s true appearance is an intentional stylized
+  pickup icon or just the wrong animation frame for a "rest" screenshot
+  was never resolved either way - swapped to `barrel1.md2` for
+  screenshots instead rather than chase it further.
+- **Backface culling is intentionally off** in `anox-viewer` - the
+  camera sits outside BSP levels looking in for the current
+  establishing-shot framing, and Quake-style BSP winding is oriented for
+  interior viewpoints; enabling culling now would risk an empty frame
+  for reasons unrelated to whether geometry is actually correct. Revisit
+  once there's a real in-level camera.
+- **`.ctc_new` (version 8) variant**: only one real example
+  (`npcs/rowdy.ctc_new`), uses a different header layout entirely, not
+  supported by `anox-ctc` (`CtcError::UnsupportedVersion`).
+
+## Workflow conventions
+
+- **Renderer/visual changes are not "done" until a screenshot is
+  actually looked at** - this bit twice: a session-limited fork reported
+  "all tests pass" with a deliverable screenshot that was byte-identical
+  to the map-only render (model invisible), and a later fix's debug
+  print output alone didn't reveal that a model was rendering but at
+  the wrong scale/position until the actual PNG was opened. `cargo test`
+  passing proves the *mechanism* runs without erroring, not that the
+  *picture* is right.
+- **Format reverse-engineering always validates against the full real
+  corpus, never a handful of samples** - every "(confirmed)" claim in a
+  module doc traces back to an `examples/validate.rs` run against a live
+  `anoxdata/` directory. Several real bugs in this codebase were
+  single-file exceptions a small sample would have missed (anox-md2's
+  one base-version-12 file, anox-ctc's one version-8 outlier).
+- **Large independent format/feature tasks go to background forks**;
+  tightly-coupled debugging (tracing one specific visible bug across
+  several files) is done inline instead, since it needs an iterative
+  look-at-the-actual-output loop that's awkward to hand off blind. Two
+  forks touching the same crate are never run concurrently - queue them
+  instead.
+- **Never commit or stage anything without being asked** - every crate/
+  format/renderer milestone in this repo has been built and verified
+  while leaving `git status` showing only untracked files, by design.
+- **Copyrighted retail game assets never get committed** - every
+  crate's `tests/fixtures/` holds a small, real, gitignored subset
+  copied from an actual install for offline testing; `.gitignore` is
+  extended every time a new crate's fixture pattern is added.
+- **Never hardcode a discovered live-game-data path into committed
+  source** - the NixOS `mkWindowsApp` cache path changes hash on
+  rebuild/GC. Only use a discovered path to run a `validate` example or
+  copy a new fixture.
+
+## Design decisions worth remembering
+
+- One crate per file format (`anox-adat`, `anox-bsp`, `anox-md2`,
+  `anox-mda`, `anox-atd`, `anox-ctc`), each taking raw `&[u8]`/`&str`
+  rather than depending on `anox-adat` in the library itself - keeps
+  every format crate testable/usable independently of the container
+  format, and callers (`anox-viewer`, future game logic) decide how to
+  get bytes out of an archive.
+- Each crate's `examples/validate.rs` is both the proof a format is
+  understood *and* the regression check if an assumption is ever
+  revisited - treat it as load-bearing documentation, not a throwaway
+  script.
+- `anox-viewer`'s scope has been deliberately narrow at each step (flat-
+  shaded untextured geometry first, then textures, then one static
+  model) rather than building toward a "full renderer" in one pass -
+  each milestone got its own real verification (a screenshot actually
+  looked at) before moving on.
+- `screenshots/` at the repo root holds representative renderer output,
+  numbered in milestone order (`01-` flat-shaded, `02-` textured, `03-`
+  isolated model, `04-` model placed in a map scene) - swap a numbered
+  file in place when a better/more-representative example replaces an
+  earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
+  `barrel1.md2`) rather than accumulating every intermediate attempt.

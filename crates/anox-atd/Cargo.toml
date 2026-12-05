@@ -1,0 +1,10 @@
+[package]
+name = "anox-atd"
+version = "0.1.0"
+edition = "2021"
+description = "Parser for Anachronox's .atd procedural-texture definition format"
+
+[dependencies]
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }

@@ -1,0 +1,40 @@
+use anox_atd::AtdFile;
+
+fn fixture(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn whitenoise_minimal_properties() {
+    let atd = AtdFile::parse(&fixture("camsheet.atd")).unwrap();
+    assert_eq!(atd.get("type"), Some("whitenoise"));
+    assert_eq!(atd.get("width"), Some("64"));
+    assert_eq!(atd.get("height"), Some("64"));
+    assert!(atd.sections.is_empty());
+}
+
+#[test]
+fn interform_mother_father_properties() {
+    let atd = AtdFile::parse(&fixture("anoxlogo_not.atd")).unwrap();
+    assert_eq!(atd.get("type"), Some("interform"));
+    assert_eq!(atd.get("mother"), Some("graphics/procedural/AnoxLogoProc1.png"));
+    assert_eq!(atd.get("father_vx"), Some("0.80"));
+    assert!(atd.sections.is_empty());
+}
+
+#[test]
+fn animation_bitmap_and_frame_sections() {
+    let atd = AtdFile::parse(&fixture("boots1.atd")).unwrap();
+    assert_eq!(atd.get("type"), Some("animation"));
+
+    let bitmaps: Vec<_> = atd.sections_named("bitmap").collect();
+    assert_eq!(bitmaps.len(), 3);
+    assert_eq!(bitmaps[0].get("file"), Some("models/boots/boots1.png"));
+
+    let frames: Vec<_> = atd.sections_named("frame").collect();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(frames[1].get("bitmap"), Some("1"));
+    assert_eq!(frames[1].get("x"), Some("68"));
+    assert_eq!(frames[5].get("next"), Some("0"));
+}

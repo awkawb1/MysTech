@@ -1,0 +1,495 @@
+//! Reader for Anachronox's map format: `*.bsp` entries inside `MAPS.dat`
+//! (an [`anox_adat`](https://docs.rs/anox-adat) archive).
+//!
+//! Unlike `ADAT`, this format is **not** proprietary: it is byte-identical
+//! to id Software's `IBSP` version 38 ("Quake II BSP"), confirmed
+//! empirically against every one of the 98 real retail maps (see
+//! `examples/validate.rs`) - every lump's record size divides its byte
+//! length evenly with zero remainder, including `TEXINFO` (76 bytes),
+//! which was the lump most likely to have been extended by Ion Storm's
+//! engine fork. It wasn't. No lump in any real map diverges from the
+//! vanilla public spec in header layout, lump count, lump order, or
+//! record size.
+//!
+//! This crate takes raw bytes (`&[u8]`) rather than depending on
+//! `anox-adat` directly - callers pull the bytes out of `MAPS.dat`
+//! themselves via `AdatArchive::extract`.
+//!
+//! # Binary layout
+//!
+//! ```text
+//! [0..4)    magic: b"IBSP"
+//! [4..8)    i32 LE version, always 38
+//! [8..160)  19 lump directory entries, 8 bytes each:
+//!             0..4  u32 LE offset  - absolute byte offset into the file
+//!             4..8  u32 LE length  - byte length of the lump
+//! ```
+//!
+//! Lump order and per-record struct, `0` meaning "raw bytes, no fixed
+//! record size":
+//!
+//! ```text
+//!  0 ENTITIES     raw ASCII text: `{ "key" "value" ... }` blocks, one
+//!                 per entity, NUL-terminated. Not a fixed-size record.
+//!  1 PLANES       20 bytes: vec3 normal, f32 dist, i32 type
+//!  2 VERTICES     12 bytes: vec3 point
+//!  3 VISIBILITY   raw bytes (PVS/PHS cluster bitmask data, unparsed)
+//!  4 NODES        28 bytes: i32 plane_num, [i32;2] children,
+//!                 [i16;3] mins, [i16;3] maxs, u16 first_face, u16 num_faces
+//!  5 TEXINFO      76 bytes: [[f32;4];2] vecs, i32 flags, i32 value,
+//!                 [u8;32] texture (NUL-padded ASCII), i32 next_texinfo
+//!  6 FACES        20 bytes: u16 plane_num, i16 side, i32 first_edge,
+//!                 i16 num_edges, i16 texinfo, [u8;4] styles, i32 light_ofs
+//!  7 LIGHTING     raw lightmap bytes, unparsed
+//!  8 LEAFS        28 bytes: i32 contents, i16 cluster, i16 area,
+//!                 [i16;3] mins, [i16;3] maxs, u16 first_leaf_face,
+//!                 u16 num_leaf_faces, u16 first_leaf_brush, u16 num_leaf_brushes
+//!  9 LEAFFACES    2 bytes: u16 face index
+//! 10 LEAFBRUSHES  2 bytes: u16 brush index
+//! 11 EDGES        4 bytes: [u16;2] vertex indices
+//! 12 SURFEDGES    4 bytes: i32 (signed edge index; negative = reversed winding)
+//! 13 MODELS       48 bytes: vec3 mins, vec3 maxs, vec3 origin,
+//!                 i32 head_node, i32 first_face, i32 num_faces
+//! 14 BRUSHES      12 bytes: i32 first_side, i32 num_sides, i32 contents
+//! 15 BRUSHSIDES   4 bytes: u16 plane_num, i16 texinfo
+//! 16 POP          raw bytes, fixed 256-byte table, unparsed
+//! 17 AREAS        8 bytes: i32 num_area_portals, i32 first_area_portal
+//! 18 AREAPORTALS  8 bytes: i32 portal_num, i32 other_area
+//! ```
+
+use std::collections::HashMap;
+
+/// A 3D vector of `f32`s, as stored in `VERTICES`, `PLANES`, and `MODELS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Plane {
+    pub normal: Vec3,
+    pub dist: f32,
+    pub plane_type: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Node {
+    pub plane_num: i32,
+    pub children: [i32; 2],
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
+    pub first_face: u16,
+    pub num_faces: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct TexInfo {
+    pub vecs: [[f32; 4]; 2],
+    pub flags: i32,
+    pub value: i32,
+    /// NUL-terminated ASCII texture name, decoded from the 32-byte field.
+    pub texture: String,
+    pub next_texinfo: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Face {
+    pub plane_num: u16,
+    pub side: i16,
+    pub first_edge: i32,
+    pub num_edges: i16,
+    pub texinfo: i16,
+    pub styles: [u8; 4],
+    pub light_ofs: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Leaf {
+    pub contents: i32,
+    pub cluster: i16,
+    pub area: i16,
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
+    pub first_leaf_face: u16,
+    pub num_leaf_faces: u16,
+    pub first_leaf_brush: u16,
+    pub num_leaf_brushes: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Edge {
+    pub v: [u16; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Model {
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub origin: Vec3,
+    pub head_node: i32,
+    pub first_face: i32,
+    pub num_faces: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Brush {
+    pub first_side: i32,
+    pub num_sides: i32,
+    pub contents: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrushSide {
+    pub plane_num: u16,
+    pub texinfo: i16,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Area {
+    pub num_area_portals: i32,
+    pub first_area_portal: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AreaPortal {
+    pub portal_num: i32,
+    pub other_area: i32,
+}
+
+/// A parsed `IBSP` v38 map, with every typed lump decoded up front.
+#[derive(Debug, Clone)]
+pub struct BspFile {
+    /// Raw ENTITIES lump text: `{ "key" "value" ... }` blocks.
+    pub entities: String,
+    pub planes: Vec<Plane>,
+    pub vertices: Vec<Vec3>,
+    /// Raw VISIBILITY bytes; PVS/PHS cluster bitmask layout not yet parsed.
+    pub visibility: Vec<u8>,
+    pub nodes: Vec<Node>,
+    pub texinfo: Vec<TexInfo>,
+    pub faces: Vec<Face>,
+    /// Raw LIGHTING bytes; lightmap layout not yet parsed.
+    pub lighting: Vec<u8>,
+    pub leafs: Vec<Leaf>,
+    pub leaf_faces: Vec<u16>,
+    pub leaf_brushes: Vec<u16>,
+    pub edges: Vec<Edge>,
+    pub surf_edges: Vec<i32>,
+    pub models: Vec<Model>,
+    pub brushes: Vec<Brush>,
+    pub brush_sides: Vec<BrushSide>,
+    /// Raw POP bytes (fixed 256-byte table), unparsed.
+    pub pop: Vec<u8>,
+    pub areas: Vec<Area>,
+    pub area_portals: Vec<AreaPortal>,
+}
+
+/// Standard id Tech 2 `CONTENTS_SOLID` flag (`bspfile.h`), unchanged here —
+/// `anox-bsp`'s lump layout matches vanilla Quake II exactly (see module
+/// docs), and this was confirmed by using it below to find real open space
+/// next to a `zordos.bsp` `info_player_start` entity for renderer camera
+/// placement, which only produced a sane (non-wall-embedded) result once
+/// solidity was checked against this exact bit.
+pub const CONTENTS_SOLID: i32 = 1;
+
+impl BspFile {
+    /// Classifies `point` by walking the BSP tree from `models[0]`'s
+    /// (worldspawn's) head node, returning the [`Leaf`] it falls into.
+    /// Standard id Tech 2 convention: a node's `children[i] >= 0` is
+    /// another node index; `children[i] < 0` encodes a leaf index as
+    /// `-(children[i]) - 1`. Panics if the model/node/leaf indices are out
+    /// of range for this file (would indicate a malformed BSP, not normal
+    /// runtime input).
+    pub fn leaf_at(&self, point: Vec3) -> &Leaf {
+        let mut index = self.models[0].head_node;
+        loop {
+            if index < 0 {
+                let leaf_index = (-index - 1) as usize;
+                return &self.leafs[leaf_index];
+            }
+            let node = &self.nodes[index as usize];
+            let plane = &self.planes[node.plane_num as usize];
+            let dist = point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z - plane.dist;
+            index = if dist >= 0.0 { node.children[0] } else { node.children[1] };
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BspError {
+    Truncated,
+    BadMagic,
+    UnsupportedVersion(i32),
+}
+
+impl std::fmt::Display for BspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BspError::Truncated => write!(f, "file is too short to contain a valid header/lump directory"),
+            BspError::BadMagic => write!(f, "not an IBSP file (bad magic)"),
+            BspError::UnsupportedVersion(v) => write!(f, "unsupported IBSP version: {v} (only 38 is known)"),
+        }
+    }
+}
+
+impl std::error::Error for BspError {}
+
+const LUMP_COUNT: usize = 19;
+const LUMP_ENTITIES: usize = 0;
+const LUMP_PLANES: usize = 1;
+const LUMP_VERTICES: usize = 2;
+const LUMP_VISIBILITY: usize = 3;
+const LUMP_NODES: usize = 4;
+const LUMP_TEXINFO: usize = 5;
+const LUMP_FACES: usize = 6;
+const LUMP_LIGHTING: usize = 7;
+const LUMP_LEAFS: usize = 8;
+const LUMP_LEAFFACES: usize = 9;
+const LUMP_LEAFBRUSHES: usize = 10;
+const LUMP_EDGES: usize = 11;
+const LUMP_SURFEDGES: usize = 12;
+const LUMP_MODELS: usize = 13;
+const LUMP_BRUSHES: usize = 14;
+const LUMP_BRUSHSIDES: usize = 15;
+const LUMP_POP: usize = 16;
+const LUMP_AREAS: usize = 17;
+const LUMP_AREAPORTALS: usize = 18;
+
+fn ri32(b: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn ru32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn ri16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+}
+fn ru16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
+}
+fn rf32(b: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn rvec3(b: &[u8], off: usize) -> Vec3 {
+    Vec3 { x: rf32(b, off), y: rf32(b, off + 4), z: rf32(b, off + 8) }
+}
+
+fn chunks<T>(lump: &[u8], rec_size: usize, read: impl FnMut(&[u8]) -> T) -> Vec<T> {
+    lump.chunks_exact(rec_size).map(read).collect()
+}
+
+impl BspFile {
+    pub fn parse(data: &[u8]) -> Result<Self, BspError> {
+        if data.len() < 8 + LUMP_COUNT * 8 {
+            return Err(BspError::Truncated);
+        }
+        if &data[0..4] != b"IBSP" {
+            return Err(BspError::BadMagic);
+        }
+        let version = ri32(data, 4);
+        if version != 38 {
+            return Err(BspError::UnsupportedVersion(version));
+        }
+
+        let mut dir = [(0u32, 0u32); LUMP_COUNT];
+        for (i, slot) in dir.iter_mut().enumerate() {
+            let base = 8 + i * 8;
+            *slot = (ru32(data, base), ru32(data, base + 4));
+        }
+        let lump = |index: usize| -> Result<&[u8], BspError> {
+            let (offset, length) = dir[index];
+            let (offset, length) = (offset as usize, length as usize);
+            data.get(offset..offset + length).ok_or(BspError::Truncated)
+        };
+
+        let entities = String::from_utf8_lossy(lump(LUMP_ENTITIES)?)
+            .trim_end_matches('\0')
+            .to_string();
+
+        let planes = chunks(lump(LUMP_PLANES)?, 20, |r| Plane {
+            normal: rvec3(r, 0),
+            dist: rf32(r, 12),
+            plane_type: ri32(r, 16),
+        });
+
+        let vertices = chunks(lump(LUMP_VERTICES)?, 12, |r| rvec3(r, 0));
+
+        let visibility = lump(LUMP_VISIBILITY)?.to_vec();
+
+        let nodes = chunks(lump(LUMP_NODES)?, 28, |r| Node {
+            plane_num: ri32(r, 0),
+            children: [ri32(r, 4), ri32(r, 8)],
+            mins: [ri16(r, 12), ri16(r, 14), ri16(r, 16)],
+            maxs: [ri16(r, 18), ri16(r, 20), ri16(r, 22)],
+            first_face: ru16(r, 24),
+            num_faces: ru16(r, 26),
+        });
+
+        let texinfo = chunks(lump(LUMP_TEXINFO)?, 76, |r| {
+            let mut vecs = [[0f32; 4]; 2];
+            for (row, out_row) in vecs.iter_mut().enumerate() {
+                for (col, out) in out_row.iter_mut().enumerate() {
+                    *out = rf32(r, row * 16 + col * 4);
+                }
+            }
+            let name_bytes = &r[40..72];
+            let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(32);
+            TexInfo {
+                vecs,
+                flags: ri32(r, 32),
+                value: ri32(r, 36),
+                texture: String::from_utf8_lossy(&name_bytes[..nul]).into_owned(),
+                next_texinfo: ri32(r, 72),
+            }
+        });
+
+        let faces = chunks(lump(LUMP_FACES)?, 20, |r| Face {
+            plane_num: ru16(r, 0),
+            side: ri16(r, 2),
+            first_edge: ri32(r, 4),
+            num_edges: ri16(r, 8),
+            texinfo: ri16(r, 10),
+            styles: [r[12], r[13], r[14], r[15]],
+            light_ofs: ri32(r, 16),
+        });
+
+        let lighting = lump(LUMP_LIGHTING)?.to_vec();
+
+        let leafs = chunks(lump(LUMP_LEAFS)?, 28, |r| Leaf {
+            contents: ri32(r, 0),
+            cluster: ri16(r, 4),
+            area: ri16(r, 6),
+            mins: [ri16(r, 8), ri16(r, 10), ri16(r, 12)],
+            maxs: [ri16(r, 14), ri16(r, 16), ri16(r, 18)],
+            first_leaf_face: ru16(r, 20),
+            num_leaf_faces: ru16(r, 22),
+            first_leaf_brush: ru16(r, 24),
+            num_leaf_brushes: ru16(r, 26),
+        });
+
+        let leaf_faces = chunks(lump(LUMP_LEAFFACES)?, 2, |r| ru16(r, 0));
+        let leaf_brushes = chunks(lump(LUMP_LEAFBRUSHES)?, 2, |r| ru16(r, 0));
+        let edges = chunks(lump(LUMP_EDGES)?, 4, |r| Edge { v: [ru16(r, 0), ru16(r, 2)] });
+        let surf_edges = chunks(lump(LUMP_SURFEDGES)?, 4, |r| ri32(r, 0));
+
+        let models = chunks(lump(LUMP_MODELS)?, 48, |r| Model {
+            mins: rvec3(r, 0),
+            maxs: rvec3(r, 12),
+            origin: rvec3(r, 24),
+            head_node: ri32(r, 36),
+            first_face: ri32(r, 40),
+            num_faces: ri32(r, 44),
+        });
+
+        let brushes = chunks(lump(LUMP_BRUSHES)?, 12, |r| Brush {
+            first_side: ri32(r, 0),
+            num_sides: ri32(r, 4),
+            contents: ri32(r, 8),
+        });
+
+        let brush_sides = chunks(lump(LUMP_BRUSHSIDES)?, 4, |r| BrushSide {
+            plane_num: ru16(r, 0),
+            texinfo: ri16(r, 2),
+        });
+
+        let pop = lump(LUMP_POP)?.to_vec();
+
+        let areas = chunks(lump(LUMP_AREAS)?, 8, |r| Area {
+            num_area_portals: ri32(r, 0),
+            first_area_portal: ri32(r, 4),
+        });
+
+        let area_portals = chunks(lump(LUMP_AREAPORTALS)?, 8, |r| AreaPortal {
+            portal_num: ri32(r, 0),
+            other_area: ri32(r, 4),
+        });
+
+        Ok(BspFile {
+            entities,
+            planes,
+            vertices,
+            visibility,
+            nodes,
+            texinfo,
+            faces,
+            lighting,
+            leafs,
+            leaf_faces,
+            leaf_brushes,
+            edges,
+            surf_edges,
+            models,
+            brushes,
+            brush_sides,
+            pop,
+            areas,
+            area_portals,
+        })
+    }
+}
+
+/// Parses the raw `ENTITIES` lump text into its `{ "key" "value" ... }`
+/// blocks. Deliberately minimal: no escape-sequence handling, no nested
+/// braces, no comments - just what the real lump actually contains
+/// (confirmed against all 98 retail maps: flat key/value pairs, one
+/// level of `{ }` nesting, values never contain a literal `"`). A key
+/// repeated within one block keeps only the last occurrence.
+pub fn parse_entities(text: &str) -> Vec<HashMap<String, String>> {
+    let mut blocks = Vec::new();
+    let mut current: Option<HashMap<String, String>> = None;
+    let quoted = text.split('"');
+    // Splitting on `"` alternates literal-text segments (even indices,
+    // containing `{`/`}`/whitespace) and quoted-string segments (odd
+    // indices, containing a key or a value) - walk both views together.
+    let mut pending_key: Option<String> = None;
+    for (field_index, segment) in quoted.enumerate() {
+        if field_index.is_multiple_of(2) {
+            // A literal (non-quoted) segment can contain a block's closing
+            // `}` immediately followed by the next block's opening `{`
+            // (the normal case between back-to-back entities, with no
+            // quoted field in between) - walk brace events in order
+            // rather than a single `contains` check, or the second event
+            // gets silently dropped.
+            for ch in segment.chars() {
+                match ch {
+                    '{' => {
+                        current = Some(HashMap::new());
+                        pending_key = None;
+                    }
+                    '}' => {
+                        if let Some(block) = current.take() {
+                            blocks.push(block);
+                        }
+                        pending_key = None;
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(map) = current.as_mut() {
+            match pending_key.take() {
+                None => pending_key = Some(segment.to_string()),
+                Some(key) => {
+                    map.insert(key, segment.to_string());
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Finds the `"origin"` of the first entity block with the given
+/// `classname`, parsed as `"x y z"` space-separated floats (the standard
+/// Quake-family entity format). Returns `None` if no such entity exists,
+/// its `origin` key is missing, or `origin` doesn't parse as exactly 3
+/// floats.
+pub fn find_entity_origin(entities: &[HashMap<String, String>], classname: &str) -> Option<Vec3> {
+    let origin = entities.iter().find(|e| e.get("classname").map(String::as_str) == Some(classname))?.get("origin")?;
+    let mut parts = origin.split_whitespace().map(str::parse::<f32>);
+    let (x, y, z) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Vec3 { x, y, z })
+}

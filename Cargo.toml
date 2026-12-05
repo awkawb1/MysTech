@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/anox-adat", "crates/anox-bsp", "crates/anox-md2", "crates/anox-mda", "crates/anox-atd", "crates/anox-ctc", "crates/anox-viewer"]

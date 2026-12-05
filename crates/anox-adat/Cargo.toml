@@ -1,0 +1,11 @@
+[package]
+name = "anox-adat"
+version = "0.1.0"
+edition = "2021"
+description = "Reader for Anachronox's ADAT archive format"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+crc32fast = "1"
