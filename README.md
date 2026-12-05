@@ -1,0 +1,60 @@
+# MysTech
+
+A from-scratch Rust reimplementation of the [Anachronox](https://en.wikipedia.org/wiki/Anachronox) (2001, Ion Storm) game engine.
+
+Anachronox runs on a heavily modified id Tech 2 (Quake II) engine. Some of its file formats turned out to be byte-identical to vanilla Quake II; others are wholly proprietary and have no public documentation at all. Every format in this repo was reverse-engineered directly from the retail game data - hex-inspecting real files, cross-referencing embedded strings, and validating every hypothesis against the *entire* real asset corpus, not just a handful of samples - and is documented precisely (including what's still unknown) in each crate's `src/lib.rs`.
+
+This does not include, require distributing, or redistribute any of Anachronox's copyrighted game data. You need your own legitimate copy of the game to run anything in this repo against real assets.
+
+## Status
+
+| Crate | What it reads | Status |
+| --- | --- | --- |
+| `anox-adat` | `ADAT` archive container (`*.dat` files under `anoxdata/`) | Fully reverse-engineered, validated against all 10 real archives (18,645 entries) |
+| `anox-bsp` | `.bsp` maps (`MAPS.dat`) | Confirmed byte-identical to vanilla id Tech 2 `IBSP` v38, validated against all 98 real maps |
+| `anox-md2` | `.md2` models (`MODELS.dat`) | Fully decoded (including a non-vanilla packed version/flags field and variable vertex size), validated against all 1953 real models |
+| `anox-mda` | `.mda` model-attachment/skin-profile scripts (`MODELS.dat`) | Fully parsed, including a custom base64-like armor encoding, validated against all 138 real files |
+| `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`) | Fully parsed, validated against all 88 real files |
+| `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Header, skins table, and several payload sections confirmed against all 140 real files; some sections still genuinely undecoded (see `MEMORY.md`) |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: textured static map geometry plus a `.md2` model placed at a real entity origin |
+
+See `CLAUDE.md` for architecture details and `MEMORY.md` for known bugs, open questions, and design decisions.
+
+## Screenshots
+
+Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in milestone order:
+
+| | |
+| --- | --- |
+| ![Untextured map geometry](screenshots/01-zordos-flat-shaded.png) | ![Textured map geometry](screenshots/02-zordos-textured.png) |
+| Untextured, flat-shaded map geometry | Real decoded textures applied |
+| ![Isolated model render](screenshots/03-barrel-model-isolated.png) | ![Model placed in scene](screenshots/04-zordos-with-model-in-scene.png) |
+| A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin |
+
+## Building
+
+Rust isn't required to be preinstalled - a Nix flake provides the toolchain and the runtime bits `anox-viewer` needs for GPU rendering:
+
+```sh
+nix develop
+cargo build --workspace
+cargo test --workspace
+```
+
+Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-atd`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
+
+## Trying it against real game data
+
+Every crate's tests run offline against small fixture files, but each one also has an `examples/validate.rs` that re-checks its format assumptions against your own full `anoxdata/` directory:
+
+```sh
+cargo run --release --example validate -p anox-adat -- /path/to/anoxdata
+cargo run --release --example validate -p anox-bsp -- /path/to/anoxdata/MAPS.dat
+```
+
+`anox-viewer`'s example can render a real map, with real textures, with a real model placed in it:
+
+```sh
+cargo run --release --example render_headless -p anox-viewer -- \
+  --data-dir /path/to/anoxdata --map zordos.bsp --model 'objects\barrel1.md2' --closeup --out render.png
+```
