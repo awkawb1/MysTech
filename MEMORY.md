@@ -210,11 +210,13 @@ entries once they're no longer relevant.
   look-at-the-actual-output loop that's awkward to hand off blind. Never run
   two concurrent agents or workers touching the same crate in the same
   working tree - serialize them or isolate each in its own git worktree.
-- **Never commit or stage anything without being asked; when committing, split into small logical commits** - every crate/
+- **Never commit or stage anything without being asked; when committing, split into small logical commits with a `Co-Authored-By:` trailer** - every crate/
   format/renderer milestone in this repo has been built and verified
   while leaving `git status` showing only untracked files, by design. When
   asked to commit, keep commits small, focused, and logically separated
-  rather than bundling unrelated changes into a single commit.
+  rather than bundling unrelated changes into a single commit, and add a
+  `Co-Authored-By:` trailer crediting the AI agent at the bottom of each
+  commit message.
 - **Copyrighted retail game assets never get committed** - every
   crate's `tests/fixtures/` holds a small, real, gitignored subset
   copied from an actual install for offline testing; `.gitignore` is
