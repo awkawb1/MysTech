@@ -11,12 +11,12 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | Crate | What it reads | Status |
 | --- | --- | --- |
 | `anox-adat` | `ADAT` archive container (`*.dat` files under `anoxdata/`) | Fully reverse-engineered, validated against all 10 real archives (18,645 entries) |
-| `anox-bsp` | `.bsp` maps (`MAPS.dat`) | Confirmed byte-identical to vanilla id Tech 2 `IBSP` v38, validated against all 98 real maps |
+| `anox-bsp` | `.bsp` maps (`MAPS.dat`) | Confirmed byte-identical to vanilla id Tech 2 `IBSP` v38 (including RGB8 lightmaps and `SURF_*` flags), validated against all 98 real maps |
 | `anox-md2` | `.md2` models (`MODELS.dat`) | Fully decoded (including a non-vanilla packed version/flags field and variable vertex size), validated against all 1953 real models |
 | `anox-mda` | `.mda` model-attachment/skin-profile scripts (`MODELS.dat`) | Fully parsed, including a custom base64-like armor encoding, validated against all 138 real files |
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`) | Fully parsed, validated against all 88 real files |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Header, skins table, and several payload sections confirmed against all 140 real files; some sections still genuinely undecoded (see `MEMORY.md`) |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: textured static map geometry plus a `.md2` model placed at a real entity origin |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (filtering trigger/nodraw surfaces) plus a `.md2` model placed at a real entity origin |
 
 See `AGENTS.md` for architecture details and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -29,7 +29,9 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | ![Untextured map geometry](screenshots/01-zordos-flat-shaded.png) | ![Textured map geometry](screenshots/02-zordos-textured.png) |
 | Untextured, flat-shaded map geometry | Real decoded textures applied |
 | ![Isolated model render](screenshots/03-barrel-model-isolated.png) | ![Model placed in scene](screenshots/04-zordos-with-model-in-scene.png) |
-| A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin |
+| A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin (flat-lit, before filtering trigger submodels) |
+| ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | |
+| Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | |
 
 ## Building
 
