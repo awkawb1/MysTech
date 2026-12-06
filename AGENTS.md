@@ -12,7 +12,7 @@ as things are learned or resolved.
 - **Single source of truth**: Keep stable architecture and workflow guidance in `AGENTS.md` — do not duplicate it into agent-specific shims (`CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`).
 - **Shared memory**: Record discoveries, solved bugs, open leads, and environment quirks in `MEMORY.md` in the repo root rather than in tool-private memory stores (such as `~/.claude/` or agent-local state), so the next agent has the same context regardless of harness.
 - **Git hygiene**: Never commit or stage anything unless explicitly asked; when committing, always break changes into smaller, logical, focused commits rather than one large monolithic commit. Never commit copyrighted retail game assets (fixtures live under gitignored `tests/fixtures/`; extend `.gitignore` whenever adding a new fixture pattern) and never hardcode discovered machine-local `anoxdata/` paths in committed source.
-- **Visual verification**: Renderer or visual changes are not done until a rendered PNG screenshot is actually inspected — passing tests alone only proves the pipeline ran without erroring.
+- **Visual verification & milestone screenshots**: Renderer or visual changes are not done until a rendered PNG screenshot is actually inspected — passing tests alone only proves the pipeline ran without erroring. Whenever a new milestone is reached, always render a representative screenshot, inspect it, save it under `screenshots/` numbered in milestone order (`01-`, `02-`, ...), and add it to `README.md`.
 - **Parallel work**: Never run concurrent agents or subagents editing the same crate in the same working tree; serialize edits per crate or isolate them in separate git worktrees/branches.
 
 ## What this is
@@ -72,7 +72,9 @@ Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't 
 
 ### anox-bsp — maps
 
-`.bsp` entries inside `MAPS.dat` are byte-identical to vanilla id Tech 2 `IBSP` v38 — confirmed, not assumed, across all 98 real maps. `BspFile::parse(&[u8])` gives every typed lump (`planes`, `vertices`, `nodes`, `texinfo`, `faces`, `leafs`, `edges`, `surf_edges`, `models`, `brushes`, `brush_sides`, `areas`, `area_portals`), plus raw bytes for lumps not yet parsed at the field level (`visibility`, `lighting`, `pop`). Also owns:
+`.bsp` entries inside `MAPS.dat` are byte-identical to vanilla id Tech 2 `IBSP` v38 — confirmed, not assumed, across all 98 real maps. `BspFile::parse(&[u8])` gives every typed lump (`planes`, `vertices`, `nodes`, `texinfo`, `faces`, `leafs`, `edges`, `surf_edges`, `models`, `brushes`, `brush_sides`, `areas`, `area_portals`), plus raw bytes for `visibility`, `lighting`, and `pop`. Also owns:
+- `BspFile::face_lightmap(face_index) -> Option<FaceLightmap>` — extracts standard 16-luxel-step RGB8 lightmaps and lightmap texel coordinates from `lighting`, confirmed across all 98 retail maps (`SURF_SKY`/`SURF_WARP` faces are unlit).
+- `BspFile::world_face_range()` and `SURF_*` constants (`SURF_NODRAW`, `SURF_SKY`, `SURF_WARP`, etc.) — separates static worldspawn geometry (`models[0]`) from entity brush submodels (`models[1..]`, e.g. triggers).
 - `BspFile::leaf_at(point) -> &Leaf` — walks the node tree to classify a world-space point (for camera/collision use; check `leaf.contents & CONTENTS_SOLID` to tell open space from solid geometry).
 - `parse_entities(&bsp.entities) -> Vec<HashMap<String,String>>` and `find_entity_origin(&entities, classname)` — minimal parsing of the plaintext `{ "key" "value" }` ENTITIES lump.
 
@@ -93,7 +95,7 @@ Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't 
 ### anox-viewer — the renderer
 
 A headless (no window) wgpu renderer, used to visually verify the format parsers are actually correct — several real bugs (MD2 vertex decoding, model Z-pivot placement, entity-lump parsing, a naive camera landing inside wall geometry) were only caught by actually rendering output and looking at it, not by structural/unit tests alone. Key pieces:
-- `build_mesh`/`build_textured_mesh` turn a `BspFile` into a GPU vertex/index buffer, triangulating each face's edge loop (via `surf_edges`' signed indices into `edges`) as a fan, and baking per-vertex lighting intensity from the face's plane normal (no lightmap sampling yet).
+- `build_mesh`/`build_textured_mesh` turn a `BspFile`'s static worldspawn geometry (`world_face_range()`, skipping `SURF_NODRAW`/`SURF_SKY` and entity brush submodels) into a GPU vertex/index buffer, triangulating each face's edge loop as a fan. `build_textured_mesh` also shelf-packs all baked RGB BSP lightmaps into a linear `Rgba8Unorm` lightmap atlas (falling back to directional per-vertex lighting on unlit faces).
 - `build_model_mesh` does the same for one `Md2Model` frame.
 - `load_textures_for_bsp`/`load_md2_skin` resolve texture/skin name references into real files inside `TEXTURES.dat`/`MODELS.dat` (forward-slash → backslash, case-insensitive, try `.tga`/`.png`/`.bmp` in that order) and decode them.
 - `place_on_floor` — an `.md2`'s local mesh pivot is not guaranteed to be at its own base; this aligns a model's lowest vertex to a target origin instead of translating its raw pivot there (confirmed necessary: a bare translation buried a real model underground, invisible behind the floor's depth buffer).

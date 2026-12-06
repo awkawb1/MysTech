@@ -6,5 +6,5 @@ Also check [`MEMORY.md`](../MEMORY.md) for known bugs, open questions, environme
 
 - Never commit or stage changes unless explicitly asked; when committing, always split changes into smaller logical commits.
 - Never commit copyrighted retail game assets or hardcode discovered `anoxdata/` paths.
-- Do not consider renderer/visual changes done until a rendered PNG screenshot is actually inspected.
+- Do not consider renderer/visual changes done until a rendered PNG screenshot is actually inspected; whenever a new milestone is reached, always save a numbered screenshot in `screenshots/` and update `README.md`.
 - Edit `AGENTS.md` (not this file) for stable project guidance.

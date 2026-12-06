@@ -61,6 +61,21 @@ entries once they're no longer relevant.
   already used on their `_async` counterparts, not a restructure -
   these functions' argument count is inherent to what they do, not
   accidental complexity.
+- **anox-viewer: giant `"trigger"` wall blocking `zordos.bsp` doorway**:
+  `build_textured_mesh` originally walked all of `bsp.faces`, which includes
+  brush-entity submodels (`models[1..]`, e.g. `zordos.bsp`'s `*1`
+  `trigger_changelevel`) as well as `SURF_NODRAW` world faces (present in
+  `greattree.bsp` and `whitendon.bsp`). Fixed by iterating
+  `BspFile::world_face_range()` (`models[0]`) and skipping
+  `SURF_NODRAW | SURF_SKY`.
+- **anox-viewer: BSP lightmaps crushed near black when uploaded as sRGB**:
+  `qrad` bakes linear radiosity into the `LIGHTING` lump; uploading the
+  lightmap atlas as `Rgba8UnormSrgb` applied an extra `^2.2` darken on top
+  of the `Rgba8UnormSrgb` diffuse texture. Uploading the lightmap atlas as
+  linear `Rgba8Unorm` lets the `Rgba8UnormSrgb` render target apply display
+  gamma once to `diffuse_linear * lightmap_linear`, producing accurate neon
+  lighting and shadow falloff (visually verified on `zordos.bsp` and
+  `tubbys.bsp`).
 
 ## Environment quirks
 
@@ -81,6 +96,14 @@ entries once they're no longer relevant.
   plain `nix-shell -p cargo rustc vulkan-loader --run '...'` and manually
   export `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` (see `AGENTS.md`'s build section
   and the comment above `flake.nix`'s `shellHook` for the exact values).
+- **NVIDIA 535.288.01 + `wgpu 0.19` headless Vulkan 3-buffer quirk**:
+  on this machine's GeForce 930MX (`nvidia_icd.json`),
+  `render_headless_textured_async` silently rasterized 0 fragments when
+  allocating only 3 GPU buffers (vertex, index, uniform) alongside the
+  lightmap atlas, while both Mesa Lavapipe (`lvp_icd`) and Intel ANV
+  (`intel_icd`) rendered the exact same code cleanly. Bisecting proved any
+  4th buffer on the device avoids the bug deterministically; kept as a
+  documented dummy uniform buffer in `render_headless_textured_async`.
 - **Hit an account-level session usage limit mid-subagent-run once**
   (the first "models in scene" attempt) - the background worker was cut off
   mid-debugging with a real, not-yet-understood discrepancy between a
@@ -125,9 +148,15 @@ entries once they're no longer relevant.
 - **MD2 GL commands** (`ofs_glcmds`): exposed as a raw `i32` slice,
   vanilla Quake II encoding assumed but never independently verified
   against real data the way everything else in this crate was.
-- **BSP `VISIBILITY`/`LIGHTING`/`POP` lumps**: exposed as raw bytes
-  only. Not blocking anything built so far (no lightmap sampling, no PVS
-  culling yet), but will need real parsing once either matters.
+- **BSP `VISIBILITY`/`POP` lumps**: exposed as raw bytes only (PVS culling
+  not yet implemented). `LIGHTING` is now decoded and validated across all
+  98/98 retail maps (`BspFile::face_lightmap`: 16-luxel step, 3-byte RGB8,
+  `SURF_SKY`/`SURF_WARP` unlit with `light_ofs == 0`, max end matches
+  `lighting.len()` exactly on 98/98 maps).
+- **Transparent / alpha surfaces (`SURF_TRANS33`/`SURF_TRANS66`)**: not yet
+  blended in `anox-viewer` (e.g. a bright white catwalk surface in
+  `tubbys.bsp`). Good next renderer milestone alongside multi-entity
+  placement and `.ctc` rendering.
 - **`health_box.md2` really does look like a spiky/abstract shape, not a
   box - confirmed not a bug, not further investigated beyond that**:
   traced in detail (frame 0 is `"amb_a_003"`, a mid-cycle ambient-
@@ -160,6 +189,10 @@ entries once they're no longer relevant.
   the wrong scale/position until the actual PNG was opened. `cargo test`
   passing proves the *mechanism* runs without erroring, not that the
   *picture* is right.
+- **Always save a milestone screenshot in `screenshots/`** - whenever a new
+  milestone is reached, render and visually inspect a representative PNG,
+  save it in `screenshots/` numbered in milestone order (`01-`, `02-`, ...),
+  and reference it in `README.md`.
 - **Format reverse-engineering always validates against the full real
   corpus, never a handful of samples** - every "(confirmed)" claim in a
   module doc traces back to an `examples/validate.rs` run against a live
@@ -210,7 +243,8 @@ entries once they're no longer relevant.
   looked at) before moving on.
 - `screenshots/` at the repo root holds representative renderer output,
   numbered in milestone order (`01-` flat-shaded, `02-` textured, `03-`
-  isolated model, `04-` model placed in a map scene) - swap a numbered
+  isolated model, `04-` model placed in a map scene, `05-` baked RGB BSP
+  lightmaps + surface/submodel filtering) - swap a numbered
   file in place when a better/more-representative example replaces an
   earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
   `barrel1.md2`) rather than accumulating every intermediate attempt.
