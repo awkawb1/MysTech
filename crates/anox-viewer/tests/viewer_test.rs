@@ -103,8 +103,8 @@ fn zordos_renders_non_background_pixels() {
 fn distinct_quantized_colors(rgba: &[u8], bg: [u8; 4]) -> usize {
     use std::collections::HashSet;
     let mut set = HashSet::new();
-    for px in rgba.chunks_exact(4) {
-        if px == bg {
+    for px in rgba.as_chunks::<4>().0 {
+        if *px == bg {
             continue;
         }
         set.insert([px[0] >> 4, px[1] >> 4, px[2] >> 4]);
@@ -152,7 +152,7 @@ fn zordos_textured_has_more_color_variety_than_flat_shaded() {
 /// cheap "did placing the model actually change anything on screen"
 /// signal used below, without needing a pixel-perfect golden image.
 fn differing_pixel_count(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x != y).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x, y)| x != y).count()
 }
 
 #[test]
@@ -212,4 +212,43 @@ fn model_placed_in_scene_changes_the_rendered_frame() {
         changed > 0,
         "expected placing the model to change at least one pixel versus the map-only render, got 0 differing pixels"
     );
+}
+
+#[test]
+fn zordos_lightmap_atlas_is_packed_and_excludes_trigger_faces() {
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let textures = zordos_texture_fixtures();
+
+    let mesh = build_textured_mesh(&bsp, &textures);
+    assert!(
+        mesh.lightmap.width >= 256 && mesh.lightmap.height >= 4,
+        "expected a packed lightmap atlas, got {}x{}",
+        mesh.lightmap.width,
+        mesh.lightmap.height
+    );
+    assert_eq!(
+        mesh.lightmap.rgba.len(),
+        (mesh.lightmap.width * mesh.lightmap.height * 4) as usize
+    );
+
+    // Trigger brush submodel (models[1]) must not appear in static world draw groups.
+    for group in &mesh.groups {
+        if let Some(name) = &group.texture {
+            assert!(
+                !name.to_lowercase().contains("trigger"),
+                "trigger submodel texture leaked into worldspawn mesh: {name}"
+            );
+        }
+    }
+
+    // Lightmap atlas must contain real colored lighting, not just black/white.
+    let has_colored_luxel = mesh
+        .lightmap
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] != px[1] || px[1] != px[2]);
+    assert!(has_colored_luxel, "expected colored RGB luxels in zordos lightmap atlas");
 }

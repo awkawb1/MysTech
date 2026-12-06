@@ -1,12 +1,12 @@
-//! wgpu-based renderer for Anachronox BSP map geometry.
+//! wgpu-based headless renderer for Anachronox BSP maps and `.md2` models.
 //!
-//! Scope for this milestone: static level geometry with real textures
-//! sampled from `TEXTURES.dat`, flat per-vertex lighting baked from a
-//! fixed directional light. No entities, `.md2`/`.ctc` models, animation,
-//! or lightmaps yet. The original untextured path ([`build_mesh`] /
-//! [`render_headless`]) is kept working unchanged as a fallback/comparison
-//! mode; the textured path is new, separate types/functions
-//! ([`build_textured_mesh`] / [`render_headless_textured`]).
+//! Renders static worldspawn level geometry (`models[0]`, skipping
+//! `SURF_NODRAW`/`SURF_SKY` and trigger/entity brush submodels) with real
+//! diffuse textures sampled from `TEXTURES.dat`, real baked RGB BSP lightmaps
+//! packed into a GPU lightmap atlas (falling back to flat directional lighting
+//! on unlit faces), and optional `.md2` models placed at entity origins. The
+//! original untextured path ([`build_mesh`] / [`render_headless`]) is kept
+//! working as a comparison/fallback mode.
 //!
 //! # Texture name resolution
 //!
@@ -81,7 +81,11 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    for face in &bsp.faces {
+    for face_index in bsp.world_face_range() {
+        let face = &bsp.faces[face_index];
+        if face.texinfo >= 0 && (bsp.texinfo[face.texinfo as usize].flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
+            continue;
+        }
         let plane = &bsp.planes[face.plane_num as usize];
         let mut normal = Vec3::new(plane.normal.x, plane.normal.y, plane.normal.z);
         if face.side != 0 {
@@ -126,6 +130,14 @@ pub struct LoadedTexture {
     pub rgba: Vec<u8>,
 }
 
+impl LoadedTexture {
+    /// A 1x1 opaque white texture, used as a neutral placeholder for untextured
+    /// draw groups or un-lightmapped draws (e.g. `.md2` models).
+    pub fn white_1x1() -> Self {
+        Self { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }
+    }
+}
+
 /// Decodes raw image bytes (as extracted verbatim from `TEXTURES.dat`)
 /// into RGBA8. `format` must be given explicitly rather than sniffed from
 /// content: classic TGA (the dominant format in this corpus, 3653/3972
@@ -152,20 +164,15 @@ fn image_format_for(resolved_name: &str) -> Option<image::ImageFormat> {
 /// A 1x1 opaque white texture, used as a placeholder for untextured draw
 /// groups so they show their baked lighting unmodulated.
 fn white_placeholder() -> LoadedTexture {
-    LoadedTexture { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }
+    LoadedTexture::white_1x1()
 }
 
-/// Uploads a decoded [`LoadedTexture`] to the GPU and builds its bind
-/// group, matching `texture_bgl`'s layout (binding 0: texture view,
-/// binding 1: sampler). Shared by every texture upload in this crate -
-/// map wall textures and model skins alike.
-fn upload_texture(
+fn upload_gpu_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &LoadedTexture,
-    texture_bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-) -> wgpu::BindGroup {
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let (w, h) = (tex.width, tex.height);
     let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -173,7 +180,7 @@ fn upload_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -184,6 +191,21 @@ fn upload_texture(
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
     let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (gpu_texture, view)
+}
+
+/// Uploads a decoded [`LoadedTexture`] to the GPU and builds its bind
+/// group, matching `texture_bgl`'s layout (binding 0: texture view,
+/// binding 1: sampler). Shared by every diffuse texture upload in this crate -
+/// map wall textures and model skins alike (authored in sRGB).
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &LoadedTexture,
+    texture_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let (_gpu_texture, view) = upload_gpu_texture(device, queue, tex, wgpu::TextureFormat::Rgba8UnormSrgb);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("texture bg"),
         layout: texture_bgl,
@@ -237,12 +259,13 @@ pub fn load_textures_for_bsp(bsp: &BspFile, archive: &mut AdatArchive) -> HashMa
 pub struct TexturedVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
+    pub lm_uv: [f32; 2],
     pub lighting: f32,
 }
 
 impl TexturedVertex {
-    const ATTRIBS: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32];
+    const ATTRIBS: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x2, 3 => Float32];
 
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -265,25 +288,134 @@ pub struct TexturedMesh {
     pub vertices: Vec<TexturedVertex>,
     pub indices: Vec<u32>,
     pub groups: Vec<DrawGroup>,
+    /// Shelf-packed RGBA8 lightmap atlas sampled via [`TexturedVertex::lm_uv`].
+    /// Contains a reserved 2x2 opaque white block at `(0, 0)` for unlit faces.
+    pub lightmap: LoadedTexture,
 }
 
-/// Builds a textured, per-vertex-lit mesh from the BSP's `FACES` lump,
-/// grouped into per-texture draw batches. UVs follow the standard
-/// Quake-family formula: `s = dot(pos, vecs[0].xyz) + vecs[0].w`, `t =
-/// dot(pos, vecs[1].xyz) + vecs[1].w`, each then divided by the actual
-/// decoded texture's pixel width/height to normalize into `[0,1]`-ish
-/// space (values legitimately exceed that range for tiled textures - the
-/// sampler must use repeat addressing, not clamping). Faces whose texture
-/// isn't present in `textures` get `uv = [0, 0]` against an implicit 1x1
-/// white placeholder (see [`render_headless_textured`]) so only the
-/// baked lighting shows.
+/// Packs all lightmapped faces in `face_indices` into a single shelf-packed
+/// RGBA8 atlas with a 1-texel replicated border around every face lightmap
+/// (preventing bilinear bleed across neighboring blocks) and a 2x2 white
+/// fallback block at `(0, 0)` for unlit faces.
+///
+/// Returns `(atlas_texture, placements)` where `placements[face_index]` gives
+/// the interior `(x, y)` origin of that face's lightmap inside the atlas.
+fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture, HashMap<usize, (u32, u32)>) {
+    let mut entries: Vec<(usize, u32, u32, Vec<u8>)> = Vec::new();
+    let mut total_padded_area: u64 = 4; // 2x2 white fallback block at (0, 0)
+    let mut max_pw: u32 = 2;
+
+    for &fi in face_indices {
+        if let Some(lm) = bsp.face_lightmap(fi) {
+            let pw = lm.width + 2;
+            let ph = lm.height + 2;
+            total_padded_area += (pw as u64) * (ph as u64);
+            max_pw = max_pw.max(pw);
+            entries.push((fi, lm.width, lm.height, lm.composite_rgb()));
+        }
+    }
+
+    if entries.is_empty() {
+        return (LoadedTexture { width: 2, height: 2, rgba: vec![255u8; 2 * 2 * 4] }, HashMap::new());
+    }
+
+    // Taller blocks first for tight shelf packing.
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+
+    let target_side = ((total_padded_area as f64 * 1.35).sqrt().ceil() as u32).max(max_pw + 2);
+    let atlas_w = target_side.next_power_of_two().clamp(256, 4096);
+
+    let mut placements: HashMap<usize, (u32, u32)> = HashMap::with_capacity(entries.len());
+    let mut packed_boxes: Vec<(u32, u32, u32, u32, &[u8])> = Vec::with_capacity(entries.len());
+
+    // Reserve (0..2, 0..2) for the opaque white fallback block.
+    let mut cursor_x = 2u32;
+    let mut cursor_y = 0u32;
+    let mut shelf_h = 2u32;
+
+    for &(fi, w, h, ref rgb) in &entries {
+        let pw = w + 2;
+        let ph = h + 2;
+        if cursor_x + pw > atlas_w {
+            cursor_y += shelf_h;
+            cursor_x = 0;
+            shelf_h = 0;
+        }
+        placements.insert(fi, (cursor_x + 1, cursor_y + 1));
+        packed_boxes.push((cursor_x, cursor_y, w, h, rgb.as_slice()));
+        cursor_x += pw;
+        shelf_h = shelf_h.max(ph);
+    }
+
+    let atlas_h = (cursor_y + shelf_h).next_power_of_two().max(4);
+    let mut rgba = vec![0u8; (atlas_w as usize) * (atlas_h as usize) * 4];
+
+    let mut set_px = |x: u32, y: u32, r: u8, g: u8, b: u8| {
+        let off = ((y * atlas_w + x) * 4) as usize;
+        rgba[off] = r;
+        rgba[off + 1] = g;
+        rgba[off + 2] = b;
+        rgba[off + 3] = 255;
+    };
+
+    // Populate the 2x2 white fallback block at (0..2, 0..2).
+    for y in 0..2 {
+        for x in 0..2 {
+            set_px(x, y, 255, 255, 255);
+        }
+    }
+
+    // Blit each face lightmap + 1-texel clamped border ring.
+    for (ox, oy, w, h, rgb) in packed_boxes {
+        for py in 0..(h + 2) {
+            let sy = py.saturating_sub(1).min(h - 1);
+            for px in 0..(w + 2) {
+                let sx = px.saturating_sub(1).min(w - 1);
+                let src = ((sy * w + sx) * 3) as usize;
+                set_px(ox + px, oy + py, rgb[src], rgb[src + 1], rgb[src + 2]);
+            }
+        }
+    }
+
+    (LoadedTexture { width: atlas_w, height: atlas_h, rgba }, placements)
+}
+
+/// Builds a textured, lightmapped mesh from the BSP's static worldspawn faces
+/// (`bsp.world_face_range()`), skipping non-visual `SURF_NODRAW`/`SURF_SKY`
+/// surfaces and entity brush submodels (like `trigger_changelevel`), and
+/// grouping into per-texture draw batches.
+///
+/// Diffuse UVs follow the standard Quake-family formula: `s = dot(pos,
+/// vecs[0].xyz) + vecs[0].w`, `t = dot(pos, vecs[1].xyz) + vecs[1].w`, divided
+/// by the decoded texture's width/height. Lightmapped faces sample their real
+/// baked RGB lightmap from [`TexturedMesh::lightmap`] with `lighting = 1.0`;
+/// unlit faces sample the atlas's reserved white block at `(0, 0)` and fall
+/// back to directional per-vertex lighting.
 pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTexture>) -> TexturedMesh {
     let light_dir = LIGHT_DIR.normalize();
     let mut vertices = Vec::new();
     let mut group_order: Vec<Option<String>> = Vec::new();
     let mut group_indices: HashMap<Option<String>, Vec<u32>> = HashMap::new();
 
-    for face in &bsp.faces {
+    let visible_faces: Vec<usize> = bsp
+        .world_face_range()
+        .filter(|&fi| {
+            let face = &bsp.faces[fi];
+            if face.num_edges < 3 || face.texinfo < 0 {
+                return false;
+            }
+            let ti = &bsp.texinfo[face.texinfo as usize];
+            (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) == 0
+        })
+        .collect();
+
+    let (lightmap, lm_placements) = pack_lightmap_atlas(bsp, &visible_faces);
+    let atlas_w = lightmap.width as f32;
+    let atlas_h = lightmap.height as f32;
+    let white_lm_uv = [1.0 / atlas_w, 1.0 / atlas_h];
+
+    for face_index in visible_faces {
+        let face = &bsp.faces[face_index];
         let plane = &bsp.planes[face.plane_num as usize];
         let mut normal = Vec3::new(plane.normal.x, plane.normal.y, plane.normal.z);
         if face.side != 0 {
@@ -291,10 +423,6 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         }
 
         let n = face.num_edges as usize;
-        if n < 3 {
-            continue;
-        }
-
         let texinfo = &bsp.texinfo[face.texinfo as usize];
         let resolved_tex = textures.get(&texinfo.texture);
         let key: Option<String> = resolved_tex.map(|_| texinfo.texture.clone());
@@ -308,19 +436,26 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             loop_positions.push(Vec3::new(v.x, v.y, v.z));
         }
 
-        let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
+        let face_lm = lm_placements
+            .get(&face_index)
+            .and_then(|&origin| bsp.face_lightmap(face_index).map(|lm| (origin, lm)));
+        let fallback_intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
+        let lighting = if face_lm.is_some() { 1.0 } else { fallback_intensity };
 
         let base_index = vertices.len() as u32;
         for p in &loop_positions {
-            let (s, t) = if resolved_tex.is_some() {
-                let vecs = texinfo.vecs;
-                let s = p.x * vecs[0][0] + p.y * vecs[0][1] + p.z * vecs[0][2] + vecs[0][3];
-                let t = p.x * vecs[1][0] + p.y * vecs[1][1] + p.z * vecs[1][2] + vecs[1][3];
-                (s / tex_w, t / tex_h)
-            } else {
-                (0.0, 0.0)
+            let vecs = texinfo.vecs;
+            let raw_s = p.x * vecs[0][0] + p.y * vecs[0][1] + p.z * vecs[0][2] + vecs[0][3];
+            let raw_t = p.x * vecs[1][0] + p.y * vecs[1][1] + p.z * vecs[1][2] + vecs[1][3];
+            let uv = if resolved_tex.is_some() { [raw_s / tex_w, raw_t / tex_h] } else { [0.0, 0.0] };
+            let lm_uv = match face_lm {
+                Some(((ox, oy), lm)) => {
+                    let [lu, lv] = lm.texel_coords(raw_s, raw_t);
+                    [(ox as f32 + lu) / atlas_w, (oy as f32 + lv) / atlas_h]
+                }
+                None => white_lm_uv,
             };
-            vertices.push(TexturedVertex { position: p.to_array(), uv: [s, t], lighting: intensity });
+            vertices.push(TexturedVertex { position: p.to_array(), uv, lm_uv, lighting });
         }
 
         let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
@@ -343,7 +478,7 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         groups.push(DrawGroup { texture: key, index_start: start, index_count: idxs.len() as u32 });
     }
 
-    TexturedMesh { vertices, indices, groups }
+    TexturedMesh { vertices, indices, groups, lightmap }
 }
 
 /// Resolves a `.md2` model's skin reference (e.g. `"healthbox.bmp"`,
@@ -414,7 +549,7 @@ pub fn build_model_mesh(model: &Md2Model, frame_index: usize) -> ModelMesh {
             let tc = model.texcoords[tri.st_indices[i] as usize];
             let uv = [tc.s as f32 / skinw, tc.t as f32 / skinh];
             indices.push(vertices.len() as u32);
-            vertices.push(TexturedVertex { position: position.to_array(), uv, lighting: intensity });
+            vertices.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
         }
     }
 
@@ -566,7 +701,7 @@ impl RenderedImage {
         if total == 0 {
             return 0.0;
         }
-        let diff = self.rgba.chunks_exact(4).filter(|px| *px != bg).count();
+        let diff = self.rgba.as_chunks::<4>().0.iter().filter(|px| **px != bg).count();
         diff as f32 / total as f32
     }
 }
@@ -847,18 +982,37 @@ struct TexturedPipeline {
     uniform_bgl: wgpu::BindGroupLayout,
     texture_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    lm_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
 }
 
 fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> TexturedPipeline {
     let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("uniform bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        }],
+        label: Some("uniform + lightmap bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
     });
 
     let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -888,6 +1042,16 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
         address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    let lm_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("lightmap sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
@@ -933,22 +1097,47 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         multiview: None,
     });
 
-    TexturedPipeline { uniform_bgl, texture_bgl, sampler, pipeline }
+    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline }
 }
 
-fn make_uniform_bind_group(device: &wgpu::Device, bgl: &wgpu::BindGroupLayout, mvp: Mat4) -> (wgpu::Buffer, wgpu::BindGroup) {
-    use wgpu::util::DeviceExt;
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("uniforms"),
-        contents: bytemuck::cast_slice(&[mvp.to_cols_array_2d()]),
-        usage: wgpu::BufferUsages::UNIFORM,
+fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let bytes = bytemuck::cast_slice(data);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len().max(4) as u64,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
+    if !bytes.is_empty() {
+        queue.write_buffer(&buffer, 0, bytes);
+    }
+    buffer
+}
+
+fn make_object_bind_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tp: &TexturedPipeline,
+    mvp: Mat4,
+    lightmap: &LoadedTexture,
+) -> (wgpu::Buffer, wgpu::Texture, wgpu::BindGroup) {
+    let buffer = upload_buffer(device, queue, "uniforms", &[mvp.to_cols_array_2d()], wgpu::BufferUsages::UNIFORM);
+    // Quake II / Anachronox `qrad` lightmaps store linear radiosity values,
+    // so upload as `Rgba8Unorm` (linear) rather than `Rgba8UnormSrgb` — the
+    // `Rgba8UnormSrgb` render target then applies display gamma once to the
+    // `diffuse_linear * lightmap_linear` product instead of double-darkening
+    // shadows.
+    let (lm_texture, lm_view) = upload_gpu_texture(device, queue, lightmap, wgpu::TextureFormat::Rgba8Unorm);
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("uniform bg"),
-        layout: bgl,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        label: Some("object bg"),
+        layout: &tp.uniform_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lm_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&tp.lm_sampler) },
+        ],
     });
-    (buffer, bind_group)
+    (buffer, lm_texture, bind_group)
 }
 
 async fn render_headless_textured_async(
@@ -962,20 +1151,17 @@ async fn render_headless_textured_async(
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-    use wgpu::util::DeviceExt;
-    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("textured vertices"),
-        contents: bytemuck::cast_slice(&mesh.vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("textured indices"),
-        contents: bytemuck::cast_slice(&mesh.indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
+    let vertex_buffer = upload_buffer(&device, &queue, "textured vertices", &mesh.vertices, wgpu::BufferUsages::VERTEX);
+    let index_buffer = upload_buffer(&device, &queue, "textured indices", &mesh.indices, wgpu::BufferUsages::INDEX);
+    // Workaround for an observed NVIDIA 535.288.01 + wgpu 0.19 headless Vulkan
+    // driver quirk: when a textured pass allocates only 3 GPU buffers (vertex,
+    // index, uniform) alongside the lightmap atlas, the draw pass silently
+    // produces 0 fragments (Lavapipe and Intel ANV render identically with or
+    // without this). A tiny 4th buffer avoids the driver bug deterministically.
+    let _nv_driver_workaround = upload_buffer(&device, &queue, "nv workaround", &[0u32; 4], wgpu::BufferUsages::UNIFORM);
 
     let tp = build_textured_pipeline(&device, color_format);
-    let (_uniform_buffer, uniform_bind_group) = make_uniform_bind_group(&device, &tp.uniform_bgl, view_proj);
+    let (_uniform_buffer, _lm_tex, object_bind_group) = make_object_bind_group(&device, &queue, &tp, view_proj, &mesh.lightmap);
 
     // Upload each uniquely-referenced texture once (keyed the same way as
     // `DrawGroup::texture`: `None` maps to a shared 1x1 white placeholder,
@@ -991,7 +1177,6 @@ async fn render_headless_textured_async(
         };
         bind_groups.insert(group.texture.clone(), bind_group);
     }
-    eprintln!("DEBUG: mesh.groups.len()={} bind_groups.len()={} mesh.vertices.len()={} mesh.indices.len()={}", mesh.groups.len(), bind_groups.len(), mesh.vertices.len(), mesh.indices.len());
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
@@ -1011,7 +1196,7 @@ async fn render_headless_textured_async(
             occlusion_query_set: None,
         });
         pass.set_pipeline(&tp.pipeline);
-        pass.set_bind_group(0, &uniform_bind_group, &[]);
+        pass.set_bind_group(0, &object_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for group in &mesh.groups {
@@ -1087,32 +1272,16 @@ async fn render_headless_scene_async(
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-    use wgpu::util::DeviceExt;
-    let map_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("map vertices"),
-        contents: bytemuck::cast_slice(&map_mesh.vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let map_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("map indices"),
-        contents: bytemuck::cast_slice(&map_mesh.indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-    let model_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("model vertices"),
-        contents: bytemuck::cast_slice(&model_mesh.vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let model_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("model indices"),
-        contents: bytemuck::cast_slice(&model_mesh.indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
+    let map_vertex_buffer = upload_buffer(&device, &queue, "map vertices", &map_mesh.vertices, wgpu::BufferUsages::VERTEX);
+    let map_index_buffer = upload_buffer(&device, &queue, "map indices", &map_mesh.indices, wgpu::BufferUsages::INDEX);
+    let model_vertex_buffer = upload_buffer(&device, &queue, "model vertices", &model_mesh.vertices, wgpu::BufferUsages::VERTEX);
+    let model_index_buffer = upload_buffer(&device, &queue, "model indices", &model_mesh.indices, wgpu::BufferUsages::INDEX);
 
     let tp = build_textured_pipeline(&device, color_format);
-    let (_map_uniform_buffer, map_uniform_bind_group) = make_uniform_bind_group(&device, &tp.uniform_bgl, view_proj);
-    let (_model_uniform_buffer, model_uniform_bind_group) =
-        make_uniform_bind_group(&device, &tp.uniform_bgl, view_proj * model_transform);
+    let (_map_uniform_buffer, _map_lm_tex, map_object_bind_group) =
+        make_object_bind_group(&device, &queue, &tp, view_proj, &map_mesh.lightmap);
+    let (_model_uniform_buffer, _model_lm_tex, model_object_bind_group) =
+        make_object_bind_group(&device, &queue, &tp, view_proj * model_transform, &white_placeholder());
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
     for group in &map_mesh.groups {
@@ -1146,7 +1315,7 @@ async fn render_headless_scene_async(
         });
         pass.set_pipeline(&tp.pipeline);
 
-        pass.set_bind_group(0, &map_uniform_bind_group, &[]);
+        pass.set_bind_group(0, &map_object_bind_group, &[]);
         pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
         pass.set_index_buffer(map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for group in &map_mesh.groups {
@@ -1154,7 +1323,7 @@ async fn render_headless_scene_async(
             pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
         }
 
-        pass.set_bind_group(0, &model_uniform_bind_group, &[]);
+        pass.set_bind_group(0, &model_object_bind_group, &[]);
         pass.set_bind_group(1, &model_bind_group, &[]);
         pass.set_vertex_buffer(0, model_vertex_buffer.slice(..));
         pass.set_index_buffer(model_index_buffer.slice(..), wgpu::IndexFormat::Uint32);

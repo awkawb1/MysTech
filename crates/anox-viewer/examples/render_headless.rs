@@ -22,7 +22,7 @@ use anox_md2::Md2Model;
 use anox_viewer::{
     bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, find_vantage, load_md2_skin,
     load_textures_for_bsp, place_on_floor, render_headless, render_headless_scene, render_headless_textured, DrawGroup,
-    TexturedMesh,
+    LoadedTexture, TexturedMesh,
 };
 use glam::{Mat4, Vec3};
 
@@ -102,6 +102,7 @@ fn main() {
                 index_start: 0,
                 index_count: model_mesh.indices.len() as u32,
             }],
+            lightmap: LoadedTexture::white_1x1(),
         };
         let textures = [("model".to_string(), skin)].into_iter().collect();
         render_headless_textured(&mesh, &textures, view_proj, WIDTH, HEIGHT)
