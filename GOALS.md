@@ -1,0 +1,65 @@
+# GOALS.md
+
+Roadmap and milestone tracker for **MysTech** (a from-scratch Rust reimplementation of the Anachronox engine).
+
+Every format milestone is only considered complete once validated against the **entire** retail corpus (`examples/validate.rs`), and every visual/renderer milestone once verified by inspecting a rendered PNG and saving a numbered screenshot under `screenshots/` (linked in `README.md`).
+
+See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed working notes, known bugs, and open reverse-engineering leads.
+
+---
+
+## Completed Milestones
+
+### Archive & Core Format Readers
+- [x] **`anox-adat`** — `ADAT` container format reverse-engineered and validated against all 10 retail archives (18,645 entries; zlib + stored-raw passthrough).
+- [x] **`anox-bsp` (geometry & entities)** — `IBSP` v38 confirmed byte-identical to vanilla Quake II across all 98 retail maps (`MAPS.dat`); BSP tree point solidity (`leaf_at`), worldspawn vs. submodel separation (`world_face_range`), and `ENTITIES` parsing.
+- [x] **`anox-bsp` (lightmaps & surface flags)** — `LIGHTING` lump (16-luxel RGB8) and `SURF_*` flags (`SURF_SKY`/`SURF_WARP`/`SURF_NODRAW`) decoded and validated across all 98/98 retail maps.
+- [x] **`anox-md2`** — Non-vanilla packed version/flags + arithmetic per-vertex record sizing decoded and validated against all 1,953 retail `.md2` models (`MODELS.dat`).
+- [x] **`anox-mda`** — Attachment/skin-profile scripts + custom armor blob encoding decoded and validated against all 138 retail `.mda` files (`MODELS.dat`).
+- [x] **`anox-atd`** — Procedural/animated texture definitions (`animation`, `whitenoise`, `interform`) parsed and validated against all 88 `.atd` files in `MODELS.dat`.
+- [x] **`anox-ctc` (structural / skinning phase 1)** — `SMDL` v11 header, skins table, section boundaries, bone vertex-pair records, and `STGW` per-vertex blend-skinning weights confirmed across all 140 retail `.ctc` files (`MODELS.dat`).
+
+### Renderer (`anox-viewer`)
+- [x] **Milestone 01 (`screenshots/01-zordos-flat-shaded.png`)** — Headless wgpu flat-shaded BSP geometry render.
+- [x] **Milestone 02 (`screenshots/02-zordos-textured.png`)** — Real decoded `TEXTURES.dat` wall/floor textures applied to BSP geometry.
+- [x] **Milestone 03 (`screenshots/03-barrel-model-isolated.png`)** — Isolated `.md2` prop model + skin rendering.
+- [x] **Milestone 04 (`screenshots/04-zordos-with-model-in-scene.png`)** — `.md2` model placed inside a BSP room at a real entity origin (`place_on_floor` + BSP-verified `find_vantage` camera).
+- [x] **Milestone 05 (`screenshots/05-zordos-lightmapped.png`)** — Shelf-packed linear RGB BSP lightmap atlas + worldspawn/surface filtering (removes invisible `trigger`/`clip`/`SURF_NODRAW` walls).
+
+---
+
+## Near-Term Goals (Next Up)
+
+### Full-Scene World Rendering
+- [ ] **Object definitions (`anox-gdb` for `OBJECTS.dat` — 107 `.gdb` files)** — Reverse-engineer `.gdb` object definitions that map BSP entity `classname`s (e.g. `ob_zgun1`, `ob_zcrate`, `npc_zordo`) to `.md2`/`.mda`/`.ctc` model paths, skins, and defaults.
+- [ ] **Milestone 06 — Full populated map scene** — Parse all prop entities in a BSP (respecting `origin`, `angle`/`angles`, `scale`, `rgb`) via `OBJECTS.dat` and render an entire populated room (e.g. Zordo's Gun Shop with its crates, weapons, signs, and props) instead of a single hardcoded model.
+- [ ] **Transparent & alpha surfaces (`SURF_TRANS33` / `SURF_TRANS66` / alpha-tested textures)** — Support alpha blending/cutout and sorted transparent draw passes in `anox-viewer` (fixes solid-white transparent catwalks/glass like in `tubbys.bsp`), plus visible non-trigger brush submodels (`func_door`, `func_wall`, etc.).
+- [ ] **Animated / procedural textures (`.atd`) & skyboxes** — Validate `anox-atd` against all `.atd` files across `TEXTURES.dat` (53), `GAMEFLOW.dat` (44), and `GRAPHICS.dat` (10), and resolve/render the ~1% currently-unresolved `.atd` map textures + skybox rendering for `SURF_SKY` faces.
+
+### Character Models & Animation
+- [ ] **Finish `anox-ctc` (`SMDL`) geometry & animation decoding** — Decode vertex positions/UVs (`vertex_block_a`/`b`), triangle indices (`tri_block`, `section_c`), animation `frames`, and remaining opaque chunks (`block_164`, `block_g`, `section_h_i`, `names_and_data`), validated across all 140 `.ctc` files.
+- [ ] **Milestone 07 — Render a `.ctc` character model** — Render a main character/NPC (e.g. Boots, Stiletto, Zordo) in isolation and placed in a map scene, then hook up `.mda` head attachments/skin profiles (`anox-mda`).
+- [ ] **`.md2` & `.ctc` skeletal/keyframe animation** — Interpolate animation frames cleanly and verify multi-frame poses.
+
+---
+
+## Medium-Term Goals
+
+### Interactive Real-Time Viewer & Engine Foundations
+- [ ] **Interactive windowed viewer (`winit` + `wgpu`)** — Free-fly / noclip camera through any retail `.bsp` map in real time, with BSP PVS (`VISIBILITY` lump) culling and backface culling enabled for interior navigation.
+- [ ] **BSP collision & world navigation** — Trace rays/boxes against BSP brushes/nodes (`anox-bsp`), handle `func_door` / `trigger_changelevel` volumes, and support walking/map transitions.
+
+### Remaining Retail Asset Formats
+Inventory from full `anoxdata/` corpus (18,645 entries across 10 archives):
+- [ ] **Scripts (`SCRIPTS.dat` — 1,617 `.s` files)** — Reverse-engineer and parse Anachronox's scene/cinematic script format (`sequence` references from BSP entities).
+- [ ] **Gameflow & Dialogue (`GAMEFLOW.dat` — 137 `.ape`, 50 `.txt`, `.pcx`/`.tga`/`.png`)** — Reverse-engineer the `APE` scripting/dialogue/window format and `.pcx` image decoding for UI/menus.
+- [ ] **Particles (`PARTICLES.dat` — 854 `.apd`, 141 `.png`)** — Parse `.apd` particle definitions and render particle emitters.
+- [ ] **Sound & Lip-Sync (`SOUND.dat` — 1,932 `.wav`, 943 `.scn`, 682 `.lip`, 2 `.mp3`)** — Audio playback, `.scn` soundscapes, and `.lip` lip-sync tracks (paired with `.ctc` mouth morphs).
+- [ ] **Battle data (`BATTLE.dat` — 185 `.bed`, 93 `.txt`, 38 `.ape`, 3 `.scc`)** — Parse battle encounter definitions and combat scripts.
+- [ ] **UI / HUD / Sprites (`GRAPHICS.dat` — 1,391 entries incl. `.sp2`/`.pcx`, `SPRITES.dat` — 13 `.tga`)** — Decode HUD, fonts, and 2D overlays.
+
+---
+
+## Long-Term Goal
+
+- [ ] **Playable Anachronox engine runtime** — Bring together map exploration, NPC interaction, APE dialogue/UI, cutscenes/cinematics, party management, inventory/MyStech, audio, save/load, and turn-based combat running directly against a user's retail `anoxdata/` install.
