@@ -18,7 +18,7 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Header, skins table, and several payload sections confirmed against all 140 real files; some sections still genuinely undecoded (see `MEMORY.md`) |
 | `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (filtering trigger/nodraw surfaces) plus a `.md2` model placed at a real entity origin |
 
-See `AGENTS.md` for architecture details and `MEMORY.md` for known bugs, open questions, and design decisions.
+See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
 ## Screenshots
 

@@ -2,10 +2,11 @@
 
 This file provides canonical guidance for AI coding agents (Claude Code, Codex, Gemini CLI, Antigravity, Cursor, GitHub Copilot, OpenCode, etc.) working in this repository.
 
-See `MEMORY.md` for shared working notes — known bugs, open/unverified items,
-and design decisions that are more volatile than this file. Check it before
-re-investigating something that's already been traced down once, and update it
-as things are learned or resolved.
+See `GOALS.md` for the project roadmap and milestone checklist, and `MEMORY.md`
+for shared working notes — known bugs, open/unverified items, and design
+decisions that are more volatile than this file. Check `MEMORY.md` before
+re-investigating something that's already been traced down once, and update
+`GOALS.md` and `MEMORY.md` as milestones are completed or things are learned.
 
 ## Working conventions & multi-agent coordination
 
