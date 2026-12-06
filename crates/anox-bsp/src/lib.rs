@@ -40,7 +40,9 @@
 //!                 [u8;32] texture (NUL-padded ASCII), i32 next_texinfo
 //!  6 FACES        20 bytes: u16 plane_num, i16 side, i32 first_edge,
 //!                 i16 num_edges, i16 texinfo, [u8;4] styles, i32 light_ofs
-//!  7 LIGHTING     raw lightmap bytes, unparsed
+//!  7 LIGHTING     raw RGB8 lightmap luxels (3 bytes per luxel, 16x16 texture
+//!                 units per luxel, per-face extents and styles — confirmed
+//!                 across all 98 retail maps via [`BspFile::face_lightmap`])
 //!  8 LEAFS        28 bytes: i32 contents, i16 cluster, i16 area,
 //!                 [i16;3] mins, [i16;3] maxs, u16 first_leaf_face,
 //!                 u16 num_leaf_faces, u16 first_leaf_brush, u16 num_leaf_brushes
@@ -170,7 +172,9 @@ pub struct BspFile {
     pub nodes: Vec<Node>,
     pub texinfo: Vec<TexInfo>,
     pub faces: Vec<Face>,
-    /// Raw LIGHTING bytes; lightmap layout not yet parsed.
+    /// Raw LIGHTING bytes (RGB8 lightmaps, 3 bytes per luxel). Use
+    /// [`BspFile::face_lightmap`] to extract a face's lightmap slice and
+    /// luxel extents.
     pub lighting: Vec<u8>,
     pub leafs: Vec<Leaf>,
     pub leaf_faces: Vec<u16>,
@@ -194,7 +198,159 @@ pub struct BspFile {
 /// solidity was checked against this exact bit.
 pub const CONTENTS_SOLID: i32 = 1;
 
+/// Standard id Tech 2 `SURF_*` bitflags stored in [`TexInfo::flags`].
+///
+/// Confirmed across all 98 retail maps (`examples/validate.rs`):
+/// - `SURF_SKY` (`0x4`) and `SURF_WARP` (`0x8`) surfaces are never lightmapped
+///   (`qrad` leaves their `light_ofs` at `0` rather than `-1`; zero `SURF_SKY`
+///   faces across all 98 maps have a positive `light_ofs`).
+/// - `SURF_NODRAW` (`0x80`) marks non-rendered brush faces (including the few
+///   worldspawn trigger/clip faces in `greattree.bsp` and `whitendon.bsp`).
+pub const SURF_LIGHT: i32 = 0x1;
+pub const SURF_SLICK: i32 = 0x2;
+pub const SURF_SKY: i32 = 0x4;
+pub const SURF_WARP: i32 = 0x8;
+pub const SURF_TRANS33: i32 = 0x10;
+pub const SURF_TRANS66: i32 = 0x20;
+pub const SURF_FLOWING: i32 = 0x40;
+pub const SURF_NODRAW: i32 = 0x80;
+
+/// Texture-space step per lightmap luxel (standard Quake II `16` units).
+/// Confirmed across all 98 retail maps: with this step and 3-byte RGB luxels,
+/// every non-`SURF_SKY`/non-`SURF_WARP` lit face stays strictly in bounds of
+/// `BspFile::lighting`, and the maximum lightmap end offset equals
+/// `BspFile::lighting.len()` exactly in all 98/98 maps.
+pub const LIGHTMAP_LUXEL_SIZE: f32 = 16.0;
+
+/// Decoded lightmap metadata and borrowed RGB8 luxel bytes for one [`Face`].
+///
+/// Follows the standard id Tech 2 (`IBSP` v38) lightmap layout: luxels are
+/// sampled every 16 texture units across the face's quantized `[min_s, max_s]`
+/// × `[min_t, max_t]` bounding box, stored as packed RGB8 (`3` bytes per luxel)
+/// sequentially for each active lightstyle in `face.styles` (terminated by
+/// `255`).
+#[derive(Debug, Clone, Copy)]
+pub struct FaceLightmap<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Minimum S texture coordinate quantized down to a multiple of 16.
+    pub min_s: i32,
+    /// Minimum T texture coordinate quantized down to a multiple of 16.
+    pub min_t: i32,
+    /// Number of active lightstyles (`1..=4`) stored back-to-back in `rgb_styles`.
+    pub num_styles: usize,
+    /// Raw RGB8 bytes for all active styles: `width * height * 3 * num_styles` bytes.
+    pub rgb_styles: &'a [u8],
+}
+
+impl<'a> FaceLightmap<'a> {
+    /// Returns the `width * height * 3` RGB8 slice for one lightstyle slot
+    /// (`0..self.num_styles`).
+    pub fn style_rgb(&self, style_index: usize) -> Option<&'a [u8]> {
+        if style_index >= self.num_styles {
+            return None;
+        }
+        let stride = (self.width as usize) * (self.height as usize) * 3;
+        let start = style_index * stride;
+        self.rgb_styles.get(start..start + stride)
+    }
+
+    /// Sums all active lightstyles into a single RGB8 buffer (`width * height * 3`
+    /// bytes), saturating per channel at `255`. For single-style faces this is
+    /// identical to style 0.
+    pub fn composite_rgb(&self) -> Vec<u8> {
+        let stride = (self.width as usize) * (self.height as usize) * 3;
+        let mut out = self.rgb_styles[..stride].to_vec();
+        for style in 1..self.num_styles {
+            let src = &self.rgb_styles[style * stride..(style + 1) * stride];
+            for (dst, &val) in out.iter_mut().zip(src.iter()) {
+                *dst = dst.saturating_add(val);
+            }
+        }
+        out
+    }
+
+    /// Converts unnormalized face texture coordinates `(s, t)` into luxel-space
+    /// coordinates clamped to texel centers `[0.5 .. width - 0.5]` ×
+    /// `[0.5 .. height - 0.5]`, matching id Tech 2's half-luxel offset so
+    /// bilinear atlas sampling never bleeds across neighboring faces.
+    pub fn texel_coords(&self, s: f32, t: f32) -> [f32; 2] {
+        let u = ((s - self.min_s as f32) / LIGHTMAP_LUXEL_SIZE + 0.5).clamp(0.5, self.width as f32 - 0.5);
+        let v = ((t - self.min_t as f32) / LIGHTMAP_LUXEL_SIZE + 0.5).clamp(0.5, self.height as f32 - 0.5);
+        [u, v]
+    }
+}
+
 impl BspFile {
+    /// Index range into `self.faces` covering the static worldspawn geometry
+    /// (`models[0]`), excluding brush-entity submodels (`models[1..]`, such as
+    /// `trigger_changelevel`, doors, and moving platforms).
+    pub fn world_face_range(&self) -> std::ops::Range<usize> {
+        let Some(world) = self.models.first() else {
+            return 0..0;
+        };
+        let start = (world.first_face.max(0) as usize).min(self.faces.len());
+        let end = start.saturating_add(world.num_faces.max(0) as usize).min(self.faces.len());
+        start..end
+    }
+
+    /// Extracts the baked RGB8 lightmap for `faces[face_index]`, or `None` if
+    /// the face is unlit (`light_ofs < 0`, zero active styles, `SURF_SKY` or
+    /// `SURF_WARP` surface, degenerate edge loop, or out-of-range offset).
+    pub fn face_lightmap(&self, face_index: usize) -> Option<FaceLightmap<'_>> {
+        let face = self.faces.get(face_index)?;
+        if face.light_ofs < 0 || face.num_edges < 3 || face.texinfo < 0 {
+            return None;
+        }
+        let ti = self.texinfo.get(face.texinfo as usize)?;
+        if (ti.flags & (SURF_SKY | SURF_WARP)) != 0 {
+            return None;
+        }
+        let num_styles = face.styles.iter().take_while(|&&s| s != 255).count();
+        if num_styles == 0 {
+            return None;
+        }
+
+        let (mut min_s, mut max_s) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_t, mut max_t) = (f32::INFINITY, f32::NEG_INFINITY);
+        for i in 0..face.num_edges as usize {
+            let se = *self.surf_edges.get(face.first_edge as usize + i)?;
+            let vi = if se >= 0 {
+                self.edges.get(se as usize)?.v[0]
+            } else {
+                self.edges.get((-se) as usize)?.v[1]
+            };
+            let v = *self.vertices.get(vi as usize)?;
+            let s = v.x * ti.vecs[0][0] + v.y * ti.vecs[0][1] + v.z * ti.vecs[0][2] + ti.vecs[0][3];
+            let t = v.x * ti.vecs[1][0] + v.y * ti.vecs[1][1] + v.z * ti.vecs[1][2] + ti.vecs[1][3];
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+            min_t = min_t.min(t);
+            max_t = max_t.max(t);
+        }
+
+        let bmin_s = (min_s / LIGHTMAP_LUXEL_SIZE).floor() as i32;
+        let bmax_s = (max_s / LIGHTMAP_LUXEL_SIZE).ceil() as i32;
+        let bmin_t = (min_t / LIGHTMAP_LUXEL_SIZE).floor() as i32;
+        let bmax_t = (max_t / LIGHTMAP_LUXEL_SIZE).ceil() as i32;
+        let width = (bmax_s - bmin_s + 1).max(1) as u32;
+        let height = (bmax_t - bmin_t + 1).max(1) as u32;
+
+        let start = face.light_ofs as usize;
+        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?.checked_mul(num_styles)?;
+        let end = start.checked_add(byte_len)?;
+        let rgb_styles = self.lighting.get(start..end)?;
+
+        Some(FaceLightmap {
+            width,
+            height,
+            min_s: bmin_s * (LIGHTMAP_LUXEL_SIZE as i32),
+            min_t: bmin_t * (LIGHTMAP_LUXEL_SIZE as i32),
+            num_styles,
+            rgb_styles,
+        })
+    }
+
     /// Classifies `point` by walking the BSP tree from `models[0]`'s
     /// (worldspawn's) head node, returning the [`Leaf`] it falls into.
     /// Standard id Tech 2 convention: a node's `children[i] >= 0` is

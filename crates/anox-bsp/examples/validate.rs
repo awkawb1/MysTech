@@ -1,6 +1,8 @@
-//! Validates `anox_bsp::BspFile::parse` against every real `.bsp` entry in
-//! `MAPS.dat`: parses successfully, every typed lump comes out with a
-//! plausible nonzero count, and the ENTITIES text contains "classname".
+//! Validates `anox_bsp::BspFile::parse` and `BspFile::face_lightmap` against
+//! every real `.bsp` entry in `MAPS.dat`: parses successfully, every typed lump
+//! comes out with a plausible nonzero count, the ENTITIES text contains
+//! `"classname"`, and every lit non-`SURF_SKY`/non-`SURF_WARP` face's lightmap
+//! stays in bounds and reaches the exact end of the `LIGHTING` lump.
 //!
 //! Usage: cargo run --release --example validate -- /path/to/anoxdata/MAPS.dat
 
@@ -8,7 +10,7 @@ use std::env;
 use std::process::ExitCode;
 
 use anox_adat::AdatArchive;
-use anox_bsp::BspFile;
+use anox_bsp::{BspFile, SURF_SKY, SURF_WARP};
 
 fn main() -> ExitCode {
     let Some(maps_path) = env::args().nth(1) else {
@@ -45,8 +47,10 @@ fn main() -> ExitCode {
             problems += 1;
         }
 
-        // Cross-check: every face's texinfo/plane_num index must be in range.
-        for face in &bsp.faces {
+        // Cross-check: every face's texinfo/plane_num index must be in range,
+        // and every lit non-SKY/non-WARP face must resolve a valid lightmap slice.
+        let mut lm_max_end = 0usize;
+        for (fi, face) in bsp.faces.iter().enumerate() {
             if face.plane_num as usize >= bsp.planes.len() {
                 println!("{name}: face plane_num {} out of range ({} planes)", face.plane_num, bsp.planes.len());
                 problems += 1;
@@ -57,6 +61,29 @@ fn main() -> ExitCode {
                 problems += 1;
                 break;
             }
+
+            let ti = &bsp.texinfo[face.texinfo as usize];
+            let expects_lm = face.light_ofs >= 0
+                && (ti.flags & (SURF_SKY | SURF_WARP)) == 0
+                && face.styles[0] != 255;
+            if expects_lm {
+                match bsp.face_lightmap(fi) {
+                    Some(lm) => {
+                        let end = face.light_ofs as usize + lm.rgb_styles.len();
+                        lm_max_end = lm_max_end.max(end);
+                    }
+                    None => {
+                        println!("{name}: face {fi} expected lightmap (light_ofs={}) but failed to extract", face.light_ofs);
+                        problems += 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if lm_max_end != bsp.lighting.len() {
+            println!("{name}: lightmap max end {lm_max_end} != lighting lump len {}", bsp.lighting.len());
+            problems += 1;
         }
     }
 
