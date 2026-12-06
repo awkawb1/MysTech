@@ -460,7 +460,7 @@ fn as_records<const N: usize>(bytes: &[u8], count: usize, what: &'static str) ->
     if bytes.len() != count * N {
         return Err(CtcError::SectionOutOfBounds(what));
     }
-    Ok(bytes.chunks_exact(N).map(|c| c.try_into().unwrap()).collect())
+    Ok(bytes.as_chunks::<N>().0.to_vec())
 }
 
 impl CtcModel {
