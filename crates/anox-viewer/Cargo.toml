@@ -7,7 +7,9 @@ description = "wgpu-based renderer for Anachronox BSP map geometry"
 [dependencies]
 anox-bsp = { path = "../anox-bsp" }
 anox-adat = { path = "../anox-adat" }
+anox-entity = { path = "../anox-entity" }
 anox-md2 = { path = "../anox-md2" }
+anox-mda = { path = "../anox-mda" }
 wgpu = "0.19"
 glam = { version = "0.25", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }

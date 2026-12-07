@@ -38,10 +38,12 @@
 use std::collections::HashMap;
 
 use anox_adat::AdatArchive;
-use anox_bsp::BspFile;
+use anox_bsp::{parse_entities, BspFile};
+use anox_entity::EntityTable;
 use anox_md2::Md2Model;
+use anox_mda::{MdaFile, Statement};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -277,9 +279,12 @@ impl TexturedVertex {
 }
 
 /// One contiguous run of `indices` sharing a single texture (or no
-/// texture - `None` - for faces whose name didn't resolve/decode).
+/// texture - `None` - for faces whose name didn't resolve/decode) and
+/// surface opacity (`1.0` for opaque/alpha-cutout, `0.33` for `SURF_TRANS33`,
+/// `0.66` for `SURF_TRANS66`).
 pub struct DrawGroup {
     pub texture: Option<String>,
+    pub alpha: f32,
     pub index_start: u32,
     pub index_count: u32,
 }
@@ -394,8 +399,10 @@ fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture,
 pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTexture>) -> TexturedMesh {
     let light_dir = LIGHT_DIR.normalize();
     let mut vertices = Vec::new();
-    let mut group_order: Vec<Option<String>> = Vec::new();
-    let mut group_indices: HashMap<Option<String>, Vec<u32>> = HashMap::new();
+    // Group by `(texture_name, alpha_bucket)` where alpha_bucket is 100 (opaque),
+    // 66 (`SURF_TRANS66`), or 33 (`SURF_TRANS33`).
+    let mut group_order: Vec<(Option<String>, u8)> = Vec::new();
+    let mut group_indices: HashMap<(Option<String>, u8), Vec<u32>> = HashMap::new();
 
     let visible_faces: Vec<usize> = bsp
         .world_face_range()
@@ -425,7 +432,14 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         let n = face.num_edges as usize;
         let texinfo = &bsp.texinfo[face.texinfo as usize];
         let resolved_tex = textures.get(&texinfo.texture);
-        let key: Option<String> = resolved_tex.map(|_| texinfo.texture.clone());
+        let alpha_bucket: u8 = if (texinfo.flags & anox_bsp::SURF_TRANS33) != 0 {
+            33
+        } else if (texinfo.flags & anox_bsp::SURF_TRANS66) != 0 {
+            66
+        } else {
+            100
+        };
+        let key: (Option<String>, u8) = (resolved_tex.map(|_| texinfo.texture.clone()), alpha_bucket);
         let (tex_w, tex_h) = resolved_tex.map(|t| (t.width as f32, t.height as f32)).unwrap_or((1.0, 1.0));
 
         let mut loop_positions = Vec::with_capacity(n);
@@ -475,7 +489,12 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         let idxs = &group_indices[&key];
         let start = indices.len() as u32;
         indices.extend_from_slice(idxs);
-        groups.push(DrawGroup { texture: key, index_start: start, index_count: idxs.len() as u32 });
+        let alpha = match key.1 {
+            33 => 0.33,
+            66 => 0.66,
+            _ => 1.0,
+        };
+        groups.push(DrawGroup { texture: key.0, alpha, index_start: start, index_count: idxs.len() as u32 });
     }
 
     TexturedMesh { vertices, indices, groups, lightmap }
@@ -518,9 +537,244 @@ pub fn load_md2_skin(model_entry_name: &str, model: &Md2Model, archive: &mut Ada
 /// pipeline/vertex layout as [`TexturedMesh`] (reuses [`TexturedVertex`]).
 /// Unlike the BSP mesh, there's only ever one texture, so no [`DrawGroup`]
 /// subdivision is needed - just one vertex/index buffer pair.
+#[derive(Clone)]
 pub struct ModelMesh {
     pub vertices: Vec<TexturedVertex>,
     pub indices: Vec<u32>,
+}
+
+/// One placed model instance in a BSP scene (e.g. a prop or NPC loaded from
+/// `entity.dat` + `MODELS.dat`), ready for [`render_headless_models`].
+#[derive(Clone)]
+pub struct SceneModel {
+    pub mesh: ModelMesh,
+    pub texture: LoadedTexture,
+    pub transform: Mat4,
+    /// Per-instance linear RGB + alpha color multiplier (from BSP `"rgb"` key,
+    /// default `[1.0, 1.0, 1.0, 1.0]`).
+    pub tint: [f32; 4],
+}
+
+/// Builds a world-space transform matrix for a Quake II / Anachronox entity
+/// placed at `origin`, rotated by `angles_deg = (pitch, yaw, roll)` in degrees,
+/// and scaled by `scale`.
+///
+/// Rotation order matches Quake II's `AngleVectors` (`R_z(yaw) * R_y(pitch) *
+/// R_x(roll)`, where yaw rotates around +Z, positive pitch tilts +X toward -Z
+/// around +Y, and roll rotates around +X).
+pub fn entity_transform(origin: Vec3, angles_deg: Vec3, scale: Vec3) -> Mat4 {
+    let rot = Quat::from_rotation_z(angles_deg.y.to_radians())
+        * Quat::from_rotation_y(angles_deg.x.to_radians())
+        * Quat::from_rotation_x(angles_deg.z.to_radians());
+    Mat4::from_scale_rotation_translation(scale, rot, origin)
+}
+
+fn parse_vec3_field(s: &str) -> Option<Vec3> {
+    let mut parts = s.split_whitespace().map(str::parse::<f32>);
+    let x = parts.next()?.ok()?;
+    let y = parts.next()?.ok()?;
+    let z = parts.next()?.ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Vec3::new(x, y, z))
+}
+
+fn parse_scale_field(s: &str) -> Option<Vec3> {
+    let nums: Result<Vec<f32>, _> = s.split_whitespace().map(str::parse::<f32>).collect();
+    let nums = nums.ok()?;
+    match nums.as_slice() {
+        [u] => Some(Vec3::splat(*u)),
+        [x, y, z] => Some(Vec3::new(*x, *y, *z)),
+        _ => None,
+    }
+}
+
+fn strip_archive_prefix(path: &str, prefix: &str) -> String {
+    let norm = path.replace('/', "\\");
+    let trimmed = norm.trim_start_matches('\\');
+    if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        trimmed[prefix.len()..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn find_mda_profile_map(mda: &MdaFile, profile_name: Option<&str>) -> Option<String> {
+    let find_map_in_profile = |stmt: &Statement| -> Option<String> {
+        for skin in &stmt.body {
+            if !skin.name.eq_ignore_ascii_case("skin") {
+                continue;
+            }
+            for pass in &skin.body {
+                if !pass.name.eq_ignore_ascii_case("pass") {
+                    continue;
+                }
+                for dir in &pass.body {
+                    if dir.name.eq_ignore_ascii_case("map") || dir.name.eq_ignore_ascii_case("clampmap") {
+                        if let Some(path) = dir.args.first() {
+                            return Some(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(wanted) = profile_name {
+        for stmt in &mda.statements {
+            if stmt.name.eq_ignore_ascii_case("profile")
+                && stmt.args.first().is_some_and(|a| a.eq_ignore_ascii_case(wanted))
+            {
+                if let Some(m) = find_map_in_profile(stmt) {
+                    return Some(m);
+                }
+            }
+        }
+    }
+    for stmt in &mda.statements {
+        if stmt.name.eq_ignore_ascii_case("profile") {
+            if let Some(m) = find_map_in_profile(stmt) {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_mda_map_texture(
+    map_path: &str,
+    models_lookup: &HashMap<String, String>,
+    models_archive: &mut AdatArchive,
+    textures_lookup: &HashMap<String, String>,
+    textures_archive: &mut AdatArchive,
+) -> Option<LoadedTexture> {
+    let try_archive = |rel: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive| -> Option<LoadedTexture> {
+        let lower = rel.to_lowercase();
+        let resolved = lookup.get(&lower).cloned().or_else(|| {
+            let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
+            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+        })?;
+        let fmt = image_format_for(&resolved)?;
+        let bytes = archive.extract(&resolved).ok()?;
+        decode_texture(&bytes, fmt).ok()
+    };
+
+    let rel_model = strip_archive_prefix(map_path, "models\\");
+    if let Some(tex) = try_archive(&rel_model, models_lookup, models_archive) {
+        return Some(tex);
+    }
+    let rel_tex = strip_archive_prefix(map_path, "textures\\");
+    try_archive(&rel_tex, textures_lookup, textures_archive)
+}
+
+/// Resolves and loads every renderable `.md2` and `.mda`-backed entity listed
+/// in `bsp.entities` using `table` (`MODELS.dat :: entity.dat`), respecting
+/// each entity's `origin`, `angle`/`angles`, `scale`, and `rgb` tint.
+///
+/// Entities whose classname isn't in `table` (e.g. `light`, `target_speaker`,
+/// `path_corner`), lack a parseable `origin`, or reference `.ctc`/`.sp2`
+/// models not yet supported by the renderer are skipped. Decoded meshes and
+/// textures are cached per asset so repeated props decode only once.
+pub fn load_map_entities(
+    bsp: &BspFile,
+    table: &EntityTable,
+    models_archive: &mut AdatArchive,
+    textures_archive: &mut AdatArchive,
+) -> Vec<SceneModel> {
+    let models_lookup = texture_lookup(models_archive.entries().iter().map(|e| e.name.as_str()));
+    let textures_lookup = texture_lookup(textures_archive.entries().iter().map(|e| e.name.as_str()));
+
+    let mut mesh_cache: HashMap<String, Option<(ModelMesh, LoadedTexture)>> = HashMap::new();
+    let mut profile_tex_cache: HashMap<String, Option<LoadedTexture>> = HashMap::new();
+
+    let entities = parse_entities(&bsp.entities);
+    let mut out = Vec::new();
+
+    for ent in &entities {
+        let Some(classname) = ent.get("classname") else { continue };
+        let Some(def) = table.get(classname) else { continue };
+        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else { continue };
+
+        let angles = if let Some(s) = ent.get("angles") {
+            parse_vec3_field(s).unwrap_or(Vec3::ZERO)
+        } else if let Some(s) = ent.get("angle") {
+            Vec3::new(0.0, s.trim().parse::<f32>().unwrap_or(0.0), 0.0)
+        } else {
+            Vec3::ZERO
+        };
+
+        let def_scale = Vec3::from(def.scale);
+        let ent_scale = ent.get("scale").and_then(|s| parse_scale_field(s)).unwrap_or(Vec3::ONE);
+        let scale = def_scale * ent_scale;
+
+        let tint = if let Some(rgb) = ent.get("rgb").and_then(|s| parse_vec3_field(s)) {
+            [rgb.x, rgb.y, rgb.z, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+
+        let (_, profile) = def.model_and_profile();
+        let archive_rel = def.archive_model_path();
+        let ext = archive_rel.rsplit('.').next().unwrap_or("").to_lowercase();
+
+        let (md2_rel, mda_profile_map) = if ext == "md2" {
+            (archive_rel, None)
+        } else if ext == "mda" {
+            let Some(mda_entry) = models_lookup.get(&archive_rel.to_lowercase()).cloned() else {
+                continue;
+            };
+            let Ok(mda_bytes) = models_archive.extract(&mda_entry) else { continue };
+            let Ok(mda_text) = std::str::from_utf8(&mda_bytes) else { continue };
+            let Ok(mda) = MdaFile::parse(mda_text) else { continue };
+            let Some(base) = mda.basemodel.as_deref() else { continue };
+            let base_rel = strip_archive_prefix(base, "models\\");
+            let profile_map = find_mda_profile_map(&mda, profile);
+            (base_rel, profile_map)
+        } else {
+            continue;
+        };
+
+        let md2_key = md2_rel.to_lowercase();
+        let cached = mesh_cache.entry(md2_key.clone()).or_insert_with(|| {
+            let entry_name = models_lookup.get(&md2_key)?.clone();
+            let bytes = models_archive.extract(&entry_name).ok()?;
+            let model = Md2Model::parse(&bytes).ok()?;
+            if model.frames.is_empty() || model.triangles.is_empty() {
+                return None;
+            }
+            let mesh = build_model_mesh(&model, 0);
+            let skin = model
+                .skins
+                .first()
+                .and_then(|s| resolve_md2_skin_name(&entry_name, s, &models_lookup))
+                .and_then(|resolved| {
+                    let fmt = image_format_for(&resolved)?;
+                    let tex_bytes = models_archive.extract(&resolved).ok()?;
+                    decode_texture(&tex_bytes, fmt).ok()
+                })
+                .unwrap_or_else(LoadedTexture::white_1x1);
+            Some((mesh, skin))
+        });
+
+        let Some((mesh, default_skin)) = cached.clone() else { continue };
+
+        let texture = if let Some(map_path) = mda_profile_map {
+            let pkey = map_path.to_lowercase();
+            let ptex = profile_tex_cache.entry(pkey).or_insert_with(|| {
+                resolve_mda_map_texture(&map_path, &models_lookup, models_archive, &textures_lookup, textures_archive)
+            });
+            ptex.clone().unwrap_or(default_skin)
+        } else {
+            default_skin
+        };
+
+        let transform = entity_transform(origin, angles, scale);
+        out.push(SceneModel { mesh, texture, transform, tint });
+    }
+
+    out
 }
 
 /// Builds a flat-shaded mesh from one frame of a `.md2` model. Each
@@ -984,6 +1238,7 @@ struct TexturedPipeline {
     sampler: wgpu::Sampler,
     lm_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
 }
 
 fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> TexturedPipeline {
@@ -992,7 +1247,7 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             },
@@ -1097,7 +1352,43 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         multiview: None,
     });
 
-    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline }
+    let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("translucent pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[TexturedVertex::layout()] },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs_translucent",
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            // Quake II BSP surf_edges wind clockwise when viewed from the front
+            // (+normal) side; culling back faces on translucent brushes avoids
+            // double-blending both sides of a glass pane.
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    });
+
+    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline, translucent_pipeline }
 }
 
 fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1114,30 +1405,33 @@ fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str
     buffer
 }
 
-fn make_object_bind_group(
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct ObjectUniforms {
+    view_proj: [[f32; 4]; 4],
+    tint: [f32; 4],
+}
+
+fn make_object_bind_group_with_lm(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tp: &TexturedPipeline,
     mvp: Mat4,
-    lightmap: &LoadedTexture,
-) -> (wgpu::Buffer, wgpu::Texture, wgpu::BindGroup) {
-    let buffer = upload_buffer(device, queue, "uniforms", &[mvp.to_cols_array_2d()], wgpu::BufferUsages::UNIFORM);
-    // Quake II / Anachronox `qrad` lightmaps store linear radiosity values,
-    // so upload as `Rgba8Unorm` (linear) rather than `Rgba8UnormSrgb` — the
-    // `Rgba8UnormSrgb` render target then applies display gamma once to the
-    // `diffuse_linear * lightmap_linear` product instead of double-darkening
-    // shadows.
-    let (lm_texture, lm_view) = upload_gpu_texture(device, queue, lightmap, wgpu::TextureFormat::Rgba8Unorm);
+    tint: [f32; 4],
+    lm_view: &wgpu::TextureView,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let uniforms = ObjectUniforms { view_proj: mvp.to_cols_array_2d(), tint };
+    let buffer = upload_buffer(device, queue, "uniforms", &[uniforms], wgpu::BufferUsages::UNIFORM);
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("object bg"),
         layout: &tp.uniform_bgl,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lm_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lm_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&tp.lm_sampler) },
         ],
     });
-    (buffer, lm_texture, bind_group)
+    (buffer, bind_group)
 }
 
 async fn render_headless_textured_async(
@@ -1147,65 +1441,34 @@ async fn render_headless_textured_async(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    let (device, queue) = create_headless_device().await?;
-    let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
-    let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    render_headless_models_async(mesh, textures, &[], view_proj, width, height).await
+}
 
-    let vertex_buffer = upload_buffer(&device, &queue, "textured vertices", &mesh.vertices, wgpu::BufferUsages::VERTEX);
-    let index_buffer = upload_buffer(&device, &queue, "textured indices", &mesh.indices, wgpu::BufferUsages::INDEX);
-    // Workaround for an observed NVIDIA 535.288.01 + wgpu 0.19 headless Vulkan
-    // driver quirk: when a textured pass allocates only 3 GPU buffers (vertex,
-    // index, uniform) alongside the lightmap atlas, the draw pass silently
-    // produces 0 fragments (Lavapipe and Intel ANV render identically with or
-    // without this). A tiny 4th buffer avoids the driver bug deterministically.
-    let _nv_driver_workaround = upload_buffer(&device, &queue, "nv workaround", &[0u32; 4], wgpu::BufferUsages::UNIFORM);
+/// Same as [`render_headless_models`], but returns an error message instead of
+/// panicking if no usable wgpu adapter/device is found.
+pub fn try_render_headless_models(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, view_proj, width, height))
+}
 
-    let tp = build_textured_pipeline(&device, color_format);
-    let (_uniform_buffer, _lm_tex, object_bind_group) = make_object_bind_group(&device, &queue, &tp, view_proj, &mesh.lightmap);
-
-    // Upload each uniquely-referenced texture once (keyed the same way as
-    // `DrawGroup::texture`: `None` maps to a shared 1x1 white placeholder,
-    // so untextured groups just show their baked lighting unmodulated).
-    let mut bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
-    for group in &mesh.groups {
-        if bind_groups.contains_key(&group.texture) {
-            continue;
-        }
-        let bind_group = match &group.texture {
-            Some(name) => upload_texture(&device, &queue, &textures[name], &tp.texture_bgl, &tp.sampler),
-            None => upload_texture(&device, &queue, &white_placeholder(), &tp.texture_bgl, &tp.sampler),
-        };
-        bind_groups.insert(group.texture.clone(), bind_group);
-    }
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("textured main pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &color_view,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(&tp.pipeline);
-        pass.set_bind_group(0, &object_bind_group, &[]);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        for group in &mesh.groups {
-            pass.set_bind_group(1, &bind_groups[&group.texture], &[]);
-            pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
-        }
-    }
-
-    read_back_rgba(&device, &queue, encoder, &color_texture, width, height).await
+/// Renders the lightmapped BSP map together with any number of [`SceneModel`]
+/// instances (props, NPCs, pickups) into a single off-screen RGBA8 frame.
+pub fn render_headless_models(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> RenderedImage {
+    try_render_headless_models(map_mesh, map_textures, models, view_proj, width, height)
+        .expect("headless multi-model scene wgpu render failed")
 }
 
 /// Same as [`render_headless_scene`], but returns an error message
@@ -1221,16 +1484,13 @@ pub fn try_render_headless_scene(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_scene_async(
-        map_mesh,
-        map_textures,
-        model_mesh,
-        model_texture,
-        model_transform,
-        view_proj,
-        width,
-        height,
-    ))
+    let scene_model = SceneModel {
+        mesh: model_mesh.clone(),
+        texture: model_texture.clone(),
+        transform: model_transform,
+        tint: [1.0, 1.0, 1.0, 1.0],
+    };
+    try_render_headless_models(map_mesh, map_textures, &[scene_model], view_proj, width, height)
 }
 
 /// Renders the BSP map (see [`build_textured_mesh`]) and one `.md2` model
@@ -1257,13 +1517,10 @@ pub fn render_headless_scene(
         .expect("headless scene wgpu render failed")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn render_headless_scene_async(
+async fn render_headless_models_async(
     map_mesh: &TexturedMesh,
     map_textures: &HashMap<String, LoadedTexture>,
-    model_mesh: &ModelMesh,
-    model_texture: &LoadedTexture,
-    model_transform: Mat4,
+    models: &[SceneModel],
     view_proj: Mat4,
     width: u32,
     height: u32,
@@ -1274,14 +1531,31 @@ async fn render_headless_scene_async(
 
     let map_vertex_buffer = upload_buffer(&device, &queue, "map vertices", &map_mesh.vertices, wgpu::BufferUsages::VERTEX);
     let map_index_buffer = upload_buffer(&device, &queue, "map indices", &map_mesh.indices, wgpu::BufferUsages::INDEX);
-    let model_vertex_buffer = upload_buffer(&device, &queue, "model vertices", &model_mesh.vertices, wgpu::BufferUsages::VERTEX);
-    let model_index_buffer = upload_buffer(&device, &queue, "model indices", &model_mesh.indices, wgpu::BufferUsages::INDEX);
+    // Workaround for an observed NVIDIA 535.288.01 + wgpu 0.19 headless Vulkan
+    // driver quirk: when a textured pass allocates only 3 GPU buffers (vertex,
+    // index, uniform) alongside the lightmap atlas, the draw pass silently
+    // produces 0 fragments (Lavapipe and Intel ANV render identically with or
+    // without this). A tiny 4th buffer avoids the driver bug deterministically.
+    let _nv_driver_workaround = models
+        .is_empty()
+        .then(|| upload_buffer(&device, &queue, "nv workaround", &[0u32; 4], wgpu::BufferUsages::UNIFORM));
 
     let tp = build_textured_pipeline(&device, color_format);
-    let (_map_uniform_buffer, _map_lm_tex, map_object_bind_group) =
-        make_object_bind_group(&device, &queue, &tp, view_proj, &map_mesh.lightmap);
-    let (_model_uniform_buffer, _model_lm_tex, model_object_bind_group) =
-        make_object_bind_group(&device, &queue, &tp, view_proj * model_transform, &white_placeholder());
+    // Quake II / Anachronox `qrad` lightmaps store linear radiosity values,
+    // so upload as `Rgba8Unorm` (linear) rather than `Rgba8UnormSrgb` — the
+    // `Rgba8UnormSrgb` render target then applies display gamma once to the
+    // `diffuse_linear * lightmap_linear` product instead of double-darkening
+    // shadows.
+    let (_map_lm_tex, map_lm_view) = upload_gpu_texture(&device, &queue, &map_mesh.lightmap, wgpu::TextureFormat::Rgba8Unorm);
+    let (_map_ub_opaque, map_bg_opaque) =
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 1.0], &map_lm_view);
+    // Linear-space alpha values tuned so blending into an `Rgba8UnormSrgb`
+    // target matches Quake II's gamma-space `SURF_TRANS33` / `SURF_TRANS66`
+    // glass translucency without washing out darker interiors behind it.
+    let (_map_ub_t33, map_bg_t33) =
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.14], &map_lm_view);
+    let (_map_ub_t66, map_bg_t66) =
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.42], &map_lm_view);
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
     for group in &map_mesh.groups {
@@ -1294,7 +1568,21 @@ async fn render_headless_scene_async(
         };
         map_bind_groups.insert(group.texture.clone(), bind_group);
     }
-    let model_bind_group = upload_texture(&device, &queue, model_texture, &tp.texture_bgl, &tp.sampler);
+
+    let (_white_lm_tex, white_lm_view) =
+        upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
+    let mut gpu_models = Vec::with_capacity(models.len());
+    for m in models {
+        if m.mesh.indices.is_empty() {
+            continue;
+        }
+        let vb = upload_buffer(&device, &queue, "model vertices", &m.mesh.vertices, wgpu::BufferUsages::VERTEX);
+        let ib = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
+        let (ub, obj_bg) =
+            make_object_bind_group_with_lm(&device, &queue, &tp, view_proj * m.transform, m.tint, &white_lm_view);
+        let tex_bg = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
+        gpu_models.push((vb, ib, ub, obj_bg, tex_bg, m.mesh.indices.len() as u32));
+    }
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
@@ -1315,19 +1603,43 @@ async fn render_headless_scene_async(
         });
         pass.set_pipeline(&tp.pipeline);
 
-        pass.set_bind_group(0, &map_object_bind_group, &[]);
+        // Pass 1: opaque and alpha-cutout worldspawn faces.
+        pass.set_bind_group(0, &map_bg_opaque, &[]);
         pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
         pass.set_index_buffer(map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for group in &map_mesh.groups {
+            if group.alpha < 1.0 {
+                continue;
+            }
             pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
             pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
         }
 
-        pass.set_bind_group(0, &model_object_bind_group, &[]);
-        pass.set_bind_group(1, &model_bind_group, &[]);
-        pass.set_vertex_buffer(0, model_vertex_buffer.slice(..));
-        pass.set_index_buffer(model_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..model_mesh.indices.len() as u32, 0, 0..1);
+        // Pass 2: opaque entity models.
+        for (vb, ib, _ub, obj_bg, tex_bg, idx_count) in &gpu_models {
+            pass.set_bind_group(0, obj_bg, &[]);
+            pass.set_bind_group(1, tex_bg, &[]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..*idx_count, 0, 0..1);
+        }
+
+        // Pass 3: translucent world faces (SURF_TRANS33 / SURF_TRANS66) blended
+        // over opaque world + models without writing depth.
+        if map_mesh.groups.iter().any(|g| g.alpha < 1.0) {
+            pass.set_pipeline(&tp.translucent_pipeline);
+            pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
+            pass.set_index_buffer(map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            for group in &map_mesh.groups {
+                if group.alpha >= 1.0 {
+                    continue;
+                }
+                let bg = if group.alpha < 0.5 { &map_bg_t33 } else { &map_bg_t66 };
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
+                pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+            }
+        }
     }
 
     read_back_rgba(&device, &queue, encoder, &color_texture, width, height).await

@@ -75,6 +75,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-entity"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
 name = "anox-md2"
 version = "0.1.0"
 dependencies = [
@@ -94,7 +101,9 @@ version = "0.1.0"
 dependencies = [
  "anox-adat",
  "anox-bsp",
+ "anox-entity",
  "anox-md2",
+ "anox-mda",
  "bytemuck",
  "env_logger",
  "glam",

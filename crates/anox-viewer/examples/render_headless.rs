@@ -13,18 +13,33 @@
 //! default (disable with `--no-model`), at the map's `info_player_start`
 //! entity origin: `--model <MODELS.dat entry>` overrides which model
 //! (default `objects\health_box.md2`).
+//!
+//! Pass `--populate` with `--data-dir` to instead load `MODELS.dat :: entity.dat`
+//! and render every resolvable `.md2`/`.mda` prop and NPC entity defined in the
+//! map's `ENTITIES` lump. Optional `--eye x,y,z` and `--look-at x,y,z` override
+//! the camera explicitly.
 
 use std::path::PathBuf;
 
 use anox_adat::AdatArchive;
 use anox_bsp::{find_entity_origin, parse_entities, BspFile};
+use anox_entity::EntityTable;
 use anox_md2::Md2Model;
 use anox_viewer::{
-    bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, find_vantage, load_md2_skin,
-    load_textures_for_bsp, place_on_floor, render_headless, render_headless_scene, render_headless_textured, DrawGroup,
-    LoadedTexture, TexturedMesh,
+    bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, find_vantage, load_map_entities,
+    load_md2_skin, load_textures_for_bsp, place_on_floor, render_headless, render_headless_models,
+    render_headless_scene, render_headless_textured, DrawGroup, LoadedTexture, TexturedMesh,
 };
 use glam::{Mat4, Vec3};
+
+fn parse_csv_vec3(s: &str) -> Vec3 {
+    let parts: Vec<f32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f32>().unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}")))
+        .collect();
+    assert_eq!(parts.len(), 3, "expected x,y,z in {s:?}");
+    Vec3::new(parts[0], parts[1], parts[2])
+}
 
 fn default_bsp_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
@@ -41,8 +56,11 @@ fn main() {
     let mut map_name = "zordos.bsp".to_string();
     let mut model_name = "objects\\health_box.md2".to_string();
     let mut with_model = true;
+    let mut populate = false;
     let mut closeup = false;
     let mut model_only = false;
+    let mut custom_eye: Option<Vec3> = None;
+    let mut custom_look_at: Option<Vec3> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -53,8 +71,11 @@ fn main() {
             "--map" => map_name = args.next().expect("--map needs a MAPS.dat entry name"),
             "--model" => model_name = args.next().expect("--model needs a MODELS.dat entry name"),
             "--no-model" => with_model = false,
+            "--populate" => populate = true,
             "--closeup" => closeup = true,
             "--model-only" => model_only = true,
+            "--eye" => custom_eye = Some(parse_csv_vec3(&args.next().expect("--eye needs x,y,z"))),
+            "--look-at" => custom_look_at = Some(parse_csv_vec3(&args.next().expect("--look-at needs x,y,z"))),
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -99,6 +120,7 @@ fn main() {
             indices: model_mesh.indices.clone(),
             groups: vec![DrawGroup {
                 texture: Some("model".to_string()),
+                alpha: 1.0,
                 index_start: 0,
                 index_count: model_mesh.indices.len() as u32,
             }],
@@ -132,9 +154,48 @@ fn main() {
 
         let (min, max) = bounding_box(&bsp);
         println!("worldspawn bounds: {min:?} .. {max:?}");
-        let view_proj = camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32);
+        let view_proj = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
+            let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+            let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
+            println!("custom camera eye {eye:?} looking at {target:?}");
+            proj * view
+        } else {
+            camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32)
+        };
 
-        if with_model {
+        if populate {
+            let mut models_archive =
+                AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+            let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+            let table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+            let scene_models = load_map_entities(&bsp, &table, &mut models_archive, &mut textures_archive);
+            println!("populated {} entity models from entity.dat ({} defs)", scene_models.len(), table.len());
+
+            let scene_view_proj = if custom_eye.is_some() && custom_look_at.is_some() {
+                view_proj
+            } else if closeup {
+                let entities = parse_entities(&bsp.entities);
+                let start = find_entity_origin(&entities, "info_player_start")
+                    .map(|o| Vec3::new(o.x, o.y, o.z))
+                    .unwrap_or((min + max) * 0.5);
+                let eye = start + Vec3::new(0.0, 0.0, 48.0);
+                // Look toward the average position of populated models (or map center).
+                let target = if !scene_models.is_empty() {
+                    let sum: Vec3 = scene_models.iter().map(|m| m.transform.w_axis.truncate()).sum();
+                    sum / scene_models.len() as f32
+                } else {
+                    (min + max) * 0.5
+                };
+                println!("populated closeup eye {eye:?} looking at {target:?}");
+                let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+                let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
+                proj * view
+            } else {
+                view_proj
+            };
+
+            render_headless_models(&mesh, &textures, &scene_models, scene_view_proj, WIDTH, HEIGHT)
+        } else if with_model {
             let entities = parse_entities(&bsp.entities);
             let origin = find_entity_origin(&entities, "info_player_start")
                 .unwrap_or_else(|| panic!("no info_player_start entity with a parseable origin in {map_name}"));

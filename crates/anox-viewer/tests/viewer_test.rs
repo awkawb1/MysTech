@@ -5,9 +5,10 @@ use anox_bsp::BspFile;
 use anox_md2::Md2Model;
 use anox_viewer::{
     bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, decode_texture,
-    try_render_headless, try_render_headless_scene, try_render_headless_textured, LoadedTexture,
+    entity_transform, try_render_headless, try_render_headless_models, try_render_headless_scene,
+    try_render_headless_textured, LoadedTexture, SceneModel,
 };
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
@@ -251,4 +252,61 @@ fn zordos_lightmap_atlas_is_packed_and_excludes_trigger_faces() {
         .iter()
         .any(|px| px[0] != px[1] || px[1] != px[2]);
     assert!(has_colored_luxel, "expected colored RGB luxels in zordos lightmap atlas");
+}
+
+#[test]
+fn multi_model_scene_renders_multiple_instances_with_tint() {
+    let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/models");
+    let Ok(model_bytes) = std::fs::read(models_dir.join("health_box.md2")) else {
+        eprintln!("skipping: model fixtures not populated in this checkout");
+        return;
+    };
+    let skin_bytes = std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
+    let skin = decode_texture(&skin_bytes, image::ImageFormat::Tga).expect("decode healthbox.tga");
+
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let (min, max) = bounding_box(&bsp);
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+    let textures = zordos_texture_fixtures();
+    let map_mesh = build_textured_mesh(&bsp, &textures);
+
+    let model = Md2Model::parse(&model_bytes).expect("parse health_box.md2");
+    let model_mesh = build_model_mesh(&model, 0);
+
+    let center = (min + max) * 0.5;
+    let dir = Vec3::new(1.0, 1.0, 0.6).normalize();
+    let size = (max - min).length().max(1.0);
+    let p1 = center + dir * size * 0.8;
+    let p2 = center + dir * size * 0.95 + Vec3::new(120.0, -80.0, 40.0);
+
+    let one = vec![SceneModel {
+        mesh: model_mesh.clone(),
+        texture: skin.clone(),
+        transform: entity_transform(p1, Vec3::new(0.0, 45.0, 0.0), Vec3::splat(3.0)),
+        tint: [1.0, 1.0, 1.0, 1.0],
+    }];
+    let two = vec![
+        one[0].clone(),
+        SceneModel {
+            mesh: model_mesh,
+            texture: skin,
+            transform: entity_transform(p2, Vec3::new(0.0, 180.0, 0.0), Vec3::splat(3.0)),
+            tint: [0.0, 0.7, 0.9, 1.0],
+        },
+    ];
+
+    let img1 = match try_render_headless_models(&map_mesh, &textures, &one, view_proj, 320, 180) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+    let img2 = try_render_headless_models(&map_mesh, &textures, &two, view_proj, 320, 180)
+        .expect("two-model render should succeed");
+    assert!(
+        differing_pixel_count(&img1.rgba, &img2.rgba) > 0,
+        "adding a second tinted SceneModel should change rendered pixels"
+    );
 }
