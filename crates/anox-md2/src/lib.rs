@@ -12,27 +12,27 @@
 //!   the high 16 bits (`base_version = version & 0xFFFF`,
 //!   `flags = (version >> 16) & 0xFFFF`). Observed `base_version`:
 //!   15 (1944 files), 14 (9 files), 12 (1 file). Observed `flags`: 0, 1, 2.
-//! - The per-vertex record is **not** the vanilla 4 bytes. Its real size
-//!   varies per file and was confirmed, with zero exceptions across the
-//!   full corpus, to equal `(framesize - 40) / num_xyz` (where 40 is the
+//! - The per-vertex record is **not** the vanilla 4 bytes. Its total size
+//!   varies per file and was confirmed, with zero exceptions across all 1953
+//!   real files, to equal `(framesize - 40) / num_xyz` (where 40 is the
 //!   unchanged frame header: 12-byte scale + 12-byte translate + 16-byte
-//!   name). For `flags == 0/1/2` this divides out to 5/6/8 bytes
-//!   respectively - **except** the single `base_version == 12` file
-//!   (`objects/sphere.md2`), which has `flags == 1` but an 8-byte
-//!   vertex record (matching `flags == 2` elsewhere). Because of that
-//!   exception, this parser does not branch on `flags` at all: it always
-//!   derives the real per-vertex size arithmetically from `framesize` and
-//!   `num_xyz`, the same way the rest of this format's directory fields
-//!   are self-describing. If `(framesize - 40) % num_xyz != 0` for some
-//!   file we haven't seen, parsing fails loudly instead of guessing.
-//! - The first 3 bytes of every vertex record are always
-//!   `(x, y, z): (u8, u8, u8)`, dequantized the vanilla way
-//!   (`scale[i] * raw[i] + translate[i]`). Whatever trailing bytes exist
-//!   beyond that (2, 3, or 5 bytes depending on the file) are presumably
-//!   lighting/normal data in some widened encoding, but the exact
-//!   semantics were not reverse-engineered - they're preserved verbatim
-//!   as [`Vertex::extra`] rather than guessed at, since they don't affect
-//!   mesh geometry.
+//!   name). `flags` selects the quantized position encoding, followed by a
+//!   trailing normal/lighting payload (2 bytes in v14/v15; 4 bytes in the
+//!   single v12 outlier `objects\sphere.md2`):
+//!   - `flags == 0` (1,341 files, 5 bytes/vertex): 3 bytes `(u8, u8, u8)`
+//!     (`0..255` per axis) + 2-byte normal.
+//!   - `flags == 1` (539 files, 6 bytes/vertex in v14/v15; 8 bytes/vertex in
+//!     v12 `objects\sphere.md2`): 4-byte `u32` LE bitpacked **11-10-11**
+//!     (`x = p & 0x7FF`, `y = (p >> 11) & 0x3FF`, `z = (p >> 21) & 0x7FF`,
+//!     ranges `0..2047`, `0..1023`, `0..2047`) + trailing normal.
+//!   - `flags == 2` (73 files, 8 bytes/vertex): 6 bytes `[u16 LE; 3]`
+//!     (`0..65535` per axis) + 2-byte normal.
+//!
+//!   Confirmed across all 1953 real `.md2` files (including Ion Storm's own
+//!   precision test suite `objects\3sphere.md2` / `4sphere.md2` / `6sphere.md2`
+//!   / `sphere.md2`, all four of which decode to the exact same
+//!   `148.3 × 148.3 × 136.0` sphere under this rule). Any trailing bytes after
+//!   the quantized coordinates are preserved verbatim as [`Vertex::extra`].
 //! - Skins (64 bytes/entry), texcoords (4 bytes/entry: `i16 s, i16 t`),
 //!   and triangles (12 bytes/entry: `[u16; 3]` vertex indices + `[u16; 3]`
 //!   st indices) are byte-identical to vanilla MD2, confirmed with zero
@@ -317,12 +317,30 @@ impl Md2Model {
                     .map(|v| {
                         let voff = FRAME_HEADER_LEN + v * bytes_per_vertex;
                         let raw = &frame_bytes[voff..voff + bytes_per_vertex];
+                        let (qx, qy, qz, pos_bytes) = match header.flags {
+                            1 if raw.len() >= 4 => {
+                                let packed = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                                (
+                                    (packed & 0x7FF) as f32,
+                                    ((packed >> 11) & 0x3FF) as f32,
+                                    ((packed >> 21) & 0x7FF) as f32,
+                                    4usize,
+                                )
+                            }
+                            2 if raw.len() >= 6 => (
+                                read_u16(raw, 0) as f32,
+                                read_u16(raw, 2) as f32,
+                                read_u16(raw, 4) as f32,
+                                6usize,
+                            ),
+                            _ => (raw[0] as f32, raw[1] as f32, raw[2] as f32, 3usize),
+                        };
                         let position = [
-                            scale[0] * raw[0] as f32 + translate[0],
-                            scale[1] * raw[1] as f32 + translate[1],
-                            scale[2] * raw[2] as f32 + translate[2],
+                            scale[0] * qx + translate[0],
+                            scale[1] * qy + translate[1],
+                            scale[2] * qz + translate[2],
                         ];
-                        Vertex { position, extra: raw[3..].to_vec() }
+                        Vertex { position, extra: raw[pos_bytes..].to_vec() }
                     })
                     .collect();
 

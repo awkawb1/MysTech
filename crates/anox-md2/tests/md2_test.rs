@@ -35,7 +35,7 @@ fn psi_sphere_flags1_multiframe() {
     for frame in &model.frames {
         assert_eq!(frame.vertices.len(), model.header.num_xyz as usize);
         for v in &frame.vertices {
-            assert_eq!(v.extra.len(), 3); // 6-byte record - 3 position bytes
+            assert_eq!(v.extra.len(), 2); // 6-byte record - 4 packed 11-10-11 position bytes
             for c in v.position {
                 assert!(c.is_finite());
             }
@@ -52,8 +52,19 @@ fn sixsphere_flags2_8byte_vertex() {
     assert_eq!(model.header.flags, 2);
     assert_eq!(model.frames[0].vertices.len(), model.header.num_xyz as usize);
     for v in &model.frames[0].vertices {
-        assert_eq!(v.extra.len(), 5); // 8-byte record - 3 position bytes
+        assert_eq!(v.extra.len(), 2); // 8-byte record - 6 u16 position bytes
     }
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for v in &model.frames[0].vertices {
+        for i in 0..3 {
+            min[i] = min[i].min(v.position[i]);
+            max[i] = max[i].max(v.position[i]);
+        }
+    }
+    // 6sphere.md2 is Ion Storm's 16-bit precision test sphere (~148.3 x 148.3 x 136.0).
+    assert!((max[0] - min[0] - 148.3).abs() < 0.5);
+    assert!((max[1] - min[1] - 148.3).abs() < 0.5);
+    assert!((max[2] - min[2] - 136.0).abs() < 0.5);
 }
 
 #[test]
@@ -68,11 +79,22 @@ fn sphere_base_version_12_anomaly_still_parses() {
     assert_eq!(model.header.flags, 1);
     assert_eq!(model.frames[0].vertices.len(), model.header.num_xyz as usize);
     for v in &model.frames[0].vertices {
-        assert_eq!(v.extra.len(), 5); // real record is 8 bytes, like flags=2
+        assert_eq!(v.extra.len(), 4); // v12: 4-byte 11-10-11 position + 4-byte normal/extra
         for c in v.position {
             assert!(c.is_finite());
         }
     }
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for v in &model.frames[0].vertices {
+        for i in 0..3 {
+            min[i] = min[i].min(v.position[i]);
+            max[i] = max[i].max(v.position[i]);
+        }
+    }
+    // Decodes to the exact same ~148.3 x 148.3 x 136.0 sphere as 6sphere.md2.
+    assert!((max[0] - min[0] - 148.3).abs() < 0.5);
+    assert!((max[1] - min[1] - 148.3).abs() < 0.5);
+    assert!((max[2] - min[2] - 136.0).abs() < 0.5);
 }
 
 #[test]
