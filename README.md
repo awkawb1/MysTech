@@ -12,11 +12,12 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | --- | --- | --- |
 | `anox-adat` | `ADAT` archive container (`*.dat` files under `anoxdata/`) | Fully reverse-engineered, validated against all 10 real archives (18,645 entries) |
 | `anox-bsp` | `.bsp` maps (`MAPS.dat`) | Confirmed byte-identical to vanilla id Tech 2 `IBSP` v38 (including RGB8 lightmaps and `SURF_*` flags), validated against all 98 real maps |
-| `anox-md2` | `.md2` models (`MODELS.dat`) | Fully decoded (including a non-vanilla packed version/flags field and variable vertex size), validated against all 1953 real models |
+| `anox-md2` | `.md2` models (`MODELS.dat`) | Fully decoded (including non-vanilla packed version/flags, `u8×3` / `11-10-11` bitpacked `u32` / `u16×3` vertex precision formats, and variable vertex size), validated against all 1,953 real models |
 | `anox-mda` | `.mda` model-attachment/skin-profile scripts (`MODELS.dat`) | Fully parsed, including a custom base64-like armor encoding, validated against all 138 real files |
+| `anox-entity` | `entity.dat` entity-to-model table (`MODELS.dat`) | Fully parsed (2,089 classname-to-model/defaults definitions), validated against retail `MODELS.dat` |
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`) | Fully parsed, validated against all 88 real files |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Header, skins table, and several payload sections confirmed against all 140 real files; some sections still genuinely undecoded (see `MEMORY.md`) |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (filtering trigger/nodraw surfaces) plus a `.md2` model placed at a real entity origin |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (with alpha cutout and `SURF_TRANS33`/`SURF_TRANS66` translucent glass) plus full populated map scenes resolved via `entity.dat` and `.mda` skin profiles |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -30,8 +31,8 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | Untextured, flat-shaded map geometry | Real decoded textures applied |
 | ![Isolated model render](screenshots/03-barrel-model-isolated.png) | ![Model placed in scene](screenshots/04-zordos-with-model-in-scene.png) |
 | A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin (flat-lit, before filtering trigger submodels) |
-| ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | |
-| Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | |
+| ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | ![Populated interior scene](screenshots/06-zordos-populated.png) |
+| Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | Full populated map scene: 71 entities resolved via `entity.dat`/`.mda` + `11-10-11` MD2 vertex precision + alpha cutout & translucent display glass |
 
 ## Building
 
@@ -43,7 +44,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-atd`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
+Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-entity`, `anox-atd`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
 
 ## Trying it against real game data
 
@@ -54,9 +55,9 @@ cargo run --release --example validate -p anox-adat -- /path/to/anoxdata
 cargo run --release --example validate -p anox-bsp -- /path/to/anoxdata/MAPS.dat
 ```
 
-`anox-viewer`'s example can render a real map, with real textures, with a real model placed in it:
+`anox-viewer`'s example can render a real map with a single model or populate every entity in the map from `MODELS.dat :: entity.dat`:
 
 ```sh
 cargo run --release --example render_headless -p anox-viewer -- \
-  --data-dir /path/to/anoxdata --map zordos.bsp --model 'objects\barrel1.md2' --closeup --out render.png
+  --data-dir /path/to/anoxdata --map zordos.bsp --populate --closeup --out render.png
 ```

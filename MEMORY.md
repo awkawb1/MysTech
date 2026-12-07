@@ -14,13 +14,27 @@ entries once they're no longer relevant.
   stored uncompressed - read `decompressed_size` bytes directly, no
   zlib. Confirmed by reading the raw bytes at a failing entry's offset
   and finding a genuine PNG magic header. Fixed in `anox-adat::extract`.
-- **anox-md2: version field isn't a plain version number**: it packs a
-  base version (low 16 bits) + flags (high 16 bits), and the per-vertex
-  record size is not vanilla's fixed 4 bytes. Fixed by deriving the real
-  size arithmetically per file (`(framesize - 40) / num_xyz`) instead of
-  trusting a flags→size table - one real file (`objects/sphere.md2`,
-  `base_version=12, flags=1`) breaks the flags↔size correlation, and the
-  arithmetic approach handles it automatically.
+- **anox-md2: version field packs vertex precision flags (`u8×3` / `11-10-11` / `u16×3`)**:
+  the `version` field packs a base version (low 16 bits) + flags (high 16
+  bits), and the per-vertex record size is not vanilla's fixed 4 bytes.
+  Originally `anox-md2` derived the per-vertex stride arithmetically
+  (`(framesize - 40) / num_xyz`) to handle the single base-version-12
+  outlier (`objects/sphere.md2`, 8-byte stride), **but still read the
+  first 3 bytes as `[u8; 3]`** on every file — which silently garbled all
+  539 `flags == 1` models (shrinking NPCs to ~9 units tall and turning
+  `objects/health_box.md2` into a spiky abstract blob) and all 73
+  `flags == 2` models. Confirmed via Ion Storm's own precision test
+  spheres (`3sphere.md2`/`4sphere.md2`/`6sphere.md2`/`sphere.md2`, all
+  matching `148.3 × 148.3 × 136.0` bounds) and visually on
+  `health_box.md2` (now a crisp 3D red medical cross in a golden ring)
+  and full-height `zordos.bsp` NPCs:
+  - `flags == 0`: `[u8; 3]` (1,341 files)
+  - `flags == 1`: `u32` LE **11-10-11** bitpacked (`x = p & 0x7FF`,
+    `y = (p >> 11) & 0x3FF`, `z = (p >> 21) & 0x7FF`, 539 files +
+    `objects/sphere.md2`, which has a 4-byte trailing normal instead of
+    2-byte)
+  - `flags == 2`: `[u16; 3]` LE (73 files)
+  Validated against all 1,953/1,953 retail `.md2` models.
 - **anox-viewer: model placed at an entity origin rendered invisible**:
   traced through three compounding issues, each confirmed by actually
   rendering and looking at the output, not by reasoning alone:
@@ -76,6 +90,20 @@ entries once they're no longer relevant.
   gamma once to `diffuse_linear * lightmap_linear`, producing accurate neon
   lighting and shadow falloff (visually verified on `zordos.bsp` and
   `tubbys.bsp`).
+- **anox-viewer: opaque green display cases in `zordos.bsp` and white catwalk in `tubbys.bsp`**:
+  two separate transparency mechanisms were previously ignored:
+  1. 32-bit TGA textures with alpha cutouts (`bricks/empty` has `a = 0`
+     everywhere; `BRICKS/RAIL` and `tubbys.bsp`'s grated catwalk use
+     `a = 0` holes). Fixed by adding `if (c.a < 0.5) { discard; }` in
+     `fs_main`.
+  2. `SURF_TRANS33` / `SURF_TRANS66` world faces (e.g. `bricks/color9`
+     neon-green display-case glass in `zordos.bsp`, `flags = 0x11`).
+     Fixed by drawing translucent batches after opaque world + entity
+     models using a dedicated `translucent_pipeline` (`BlendState::ALPHA_BLENDING`,
+     `depth_write_enabled: false`, `FrontFace::Cw` + `cull_mode: Some(Face::Back)`
+     to match Quake II's CW front-face winding and prevent double-blending
+     both sides of glass panes). Visually verified on both `zordos.bsp`
+     and `tubbys.bsp`.
 
 ## Environment quirks
 
@@ -96,14 +124,21 @@ entries once they're no longer relevant.
   plain `nix-shell -p cargo rustc vulkan-loader --run '...'` and manually
   export `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` (see `AGENTS.md`'s build section
   and the comment above `flake.nix`'s `shellHook` for the exact values).
-- **NVIDIA 535.288.01 + `wgpu 0.19` headless Vulkan 3-buffer quirk**:
-  on this machine's GeForce 930MX (`nvidia_icd.json`),
-  `render_headless_textured_async` silently rasterized 0 fragments when
-  allocating only 3 GPU buffers (vertex, index, uniform) alongside the
-  lightmap atlas, while both Mesa Lavapipe (`lvp_icd`) and Intel ANV
-  (`intel_icd`) rendered the exact same code cleanly. Bisecting proved any
-  4th buffer on the device avoids the bug deterministically; kept as a
-  documented dummy uniform buffer in `render_headless_textured_async`.
+- **NVIDIA 535.288.01 + `wgpu 0.19` headless Vulkan driver bugs**:
+  on this machine's GeForce 930MX (`nvidia_icd.json`, Maxwell):
+  1. `render_headless_textured_async` silently rasterized 0 fragments
+     when allocating only 3 GPU buffers (vertex, index, uniform) alongside
+     the lightmap atlas; adding a 4th dummy uniform buffer avoids that
+     3-buffer bug deterministically.
+  2. When rendering populated scenes with many models (e.g. 71 entities in
+     `zordos.bsp`), `nvidia_icd.json` non-deterministically drops or zeroes
+     random GPU buffers/textures between runs (sometimes dropping the map
+     mesh, sometimes turning random armor props pure black). Both Mesa
+     Intel ANV (`VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json`)
+     and Mesa Lavapipe (`lvp_icd.x86_64.json`) render the exact same scene
+     identically and 100% deterministically. Use `intel_icd.x86_64.json`
+     (or `lvp_icd.x86_64.json`) when rendering multi-entity screenshots on
+     this host.
 - **Hit an account-level session usage limit mid-subagent-run once**
   (the first "models in scene" attempt) - the background worker was cut off
   mid-debugging with a real, not-yet-understood discrepancy between a
@@ -153,28 +188,14 @@ entries once they're no longer relevant.
   98/98 retail maps (`BspFile::face_lightmap`: 16-luxel step, 3-byte RGB8,
   `SURF_SKY`/`SURF_WARP` unlit with `light_ofs == 0`, max end matches
   `lighting.len()` exactly on 98/98 maps).
-- **Transparent / alpha surfaces (`SURF_TRANS33`/`SURF_TRANS66`)**: not yet
-  blended in `anox-viewer` (e.g. a bright white catwalk surface in
-  `tubbys.bsp`). Good next renderer milestone alongside multi-entity
-  placement and `.ctc` rendering.
-- **`health_box.md2` really does look like a spiky/abstract shape, not a
-  box - confirmed not a bug, not further investigated beyond that**:
-  traced in detail (frame 0 is `"amb_a_003"`, a mid-cycle ambient-
-  animation frame, not a rest pose; the dedicated `"s_health_box"` frame
-  looked equally unusual; the skin texture - a red core in crumpled
-  gold - matches the odd silhouette). Ruled out a systemic decode bug by
-  rendering `objects/barrel1.md2` (a simple single-frame prop) through
-  the identical pipeline and getting a correct, recognizable barrel.
-  Whether `health_box`'s true appearance is an intentional stylized
-  pickup icon or just the wrong animation frame for a "rest" screenshot
-  was never resolved either way - swapped to `barrel1.md2` for
-  screenshots instead rather than chase it further.
-- **Backface culling is intentionally off** in `anox-viewer` - the
-  camera sits outside BSP levels looking in for the current
-  establishing-shot framing, and Quake-style BSP winding is oriented for
-  interior viewpoints; enabling culling now would risk an empty frame
-  for reasons unrelated to whether geometry is actually correct. Revisit
-  once there's a real in-level camera.
+- **Backface culling is intentionally off for opaque passes** in
+  `anox-viewer` - the camera sits outside BSP levels looking in for the
+  default establishing-shot framing, and Quake-style BSP winding is CW for
+  interior viewpoints; enabling opaque culling now would risk an empty
+  frame on exterior shots. The translucent glass pass *does* enable
+  `FrontFace::Cw` + `Face::Back` culling to avoid double-blending both
+  sides of display glass. Revisit opaque culling once there's a real
+  in-level camera.
 - **`.ctc_new` (version 8) variant**: only one real example
   (`npcs/rowdy.ctc_new`), uses a different header layout entirely, not
   supported by `anox-ctc` (`CtcError::UnsupportedVersion`).
@@ -229,7 +250,7 @@ entries once they're no longer relevant.
 ## Design decisions worth remembering
 
 - One crate per file format (`anox-adat`, `anox-bsp`, `anox-md2`,
-  `anox-mda`, `anox-atd`, `anox-ctc`), each taking raw `&[u8]`/`&str`
+  `anox-mda`, `anox-entity`, `anox-atd`, `anox-ctc`), each taking raw `&[u8]`/`&str`
   rather than depending on `anox-adat` in the library itself - keeps
   every format crate testable/usable independently of the container
   format, and callers (`anox-viewer`, future game logic) decide how to
@@ -246,7 +267,8 @@ entries once they're no longer relevant.
 - `screenshots/` at the repo root holds representative renderer output,
   numbered in milestone order (`01-` flat-shaded, `02-` textured, `03-`
   isolated model, `04-` model placed in a map scene, `05-` baked RGB BSP
-  lightmaps + surface/submodel filtering) - swap a numbered
+  lightmaps + surface/submodel filtering, `06-` populated map scene with
+  `entity.dat`/`.mda` entities + alpha cutout & translucent glass) - swap a numbered
   file in place when a better/more-representative example replaces an
   earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
   `barrel1.md2`) rather than accumulating every intermediate attempt.

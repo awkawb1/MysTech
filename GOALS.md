@@ -14,7 +14,8 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [x] **`anox-adat`** — `ADAT` container format reverse-engineered and validated against all 10 retail archives (18,645 entries; zlib + stored-raw passthrough).
 - [x] **`anox-bsp` (geometry & entities)** — `IBSP` v38 confirmed byte-identical to vanilla Quake II across all 98 retail maps (`MAPS.dat`); BSP tree point solidity (`leaf_at`), worldspawn vs. submodel separation (`world_face_range`), and `ENTITIES` parsing.
 - [x] **`anox-bsp` (lightmaps & surface flags)** — `LIGHTING` lump (16-luxel RGB8) and `SURF_*` flags (`SURF_SKY`/`SURF_WARP`/`SURF_NODRAW`) decoded and validated across all 98/98 retail maps.
-- [x] **`anox-md2`** — Non-vanilla packed version/flags + arithmetic per-vertex record sizing decoded and validated against all 1,953 retail `.md2` models (`MODELS.dat`).
+- [x] **`anox-md2`** — Non-vanilla packed version/flags + vertex precision formats (`flags == 0`: `u8×3`, `flags == 1`: 11-10-11 bitpacked `u32`, `flags == 2`: `u16×3`) + arithmetic per-vertex record sizing decoded and validated against all 1,953 retail `.md2` models (`MODELS.dat`).
+- [x] **`anox-entity`** — `MODELS.dat :: entity.dat` entity classname-to-model/defaults definitions parsed and validated against all 2,089 retail entries.
 - [x] **`anox-mda`** — Attachment/skin-profile scripts + custom armor blob encoding decoded and validated against all 138 retail `.mda` files (`MODELS.dat`).
 - [x] **`anox-atd`** — Procedural/animated texture definitions (`animation`, `whitenoise`, `interform`) parsed and validated against all 88 `.atd` files in `MODELS.dat`.
 - [x] **`anox-ctc` (structural / skinning phase 1)** — `SMDL` v11 header, skins table, section boundaries, bone vertex-pair records, and `STGW` per-vertex blend-skinning weights confirmed across all 140 retail `.ctc` files (`MODELS.dat`).
@@ -25,15 +26,14 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [x] **Milestone 03 (`screenshots/03-barrel-model-isolated.png`)** — Isolated `.md2` prop model + skin rendering.
 - [x] **Milestone 04 (`screenshots/04-zordos-with-model-in-scene.png`)** — `.md2` model placed inside a BSP room at a real entity origin (`place_on_floor` + BSP-verified `find_vantage` camera).
 - [x] **Milestone 05 (`screenshots/05-zordos-lightmapped.png`)** — Shelf-packed linear RGB BSP lightmap atlas + worldspawn/surface filtering (removes invisible `trigger`/`clip`/`SURF_NODRAW` walls).
+- [x] **Milestone 06 (`screenshots/06-zordos-populated.png`)** — Full populated map scene: resolves all map entities via `anox-entity` + `anox-mda` skin profiles (respecting `origin`, `angle`/`angles`, `scale`, `rgb` tinting) plus alpha cutout (`c.a < 0.5`) and `SURF_TRANS33`/`SURF_TRANS66` translucent glass rendering (71 entities rendered in Zordo's Gun Shop).
 
 ---
 
 ## Near-Term Goals (Next Up)
 
 ### Full-Scene World Rendering
-- [ ] **Object definitions (`anox-gdb` for `OBJECTS.dat` — 107 `.gdb` files)** — Reverse-engineer `.gdb` object definitions that map BSP entity `classname`s (e.g. `ob_zgun1`, `ob_zcrate`, `npc_zordo`) to `.md2`/`.mda`/`.ctc` model paths, skins, and defaults.
-- [ ] **Milestone 06 — Full populated map scene** — Parse all prop entities in a BSP (respecting `origin`, `angle`/`angles`, `scale`, `rgb`) via `OBJECTS.dat` and render an entire populated room (e.g. Zordo's Gun Shop with its crates, weapons, signs, and props) instead of a single hardcoded model.
-- [ ] **Transparent & alpha surfaces (`SURF_TRANS33` / `SURF_TRANS66` / alpha-tested textures)** — Support alpha blending/cutout and sorted transparent draw passes in `anox-viewer` (fixes solid-white transparent catwalks/glass like in `tubbys.bsp`), plus visible non-trigger brush submodels (`func_door`, `func_wall`, etc.).
+- [ ] **Visible brush submodels (`func_door`, `func_wall`, etc.)** — Render non-trigger entity brush submodels (`models[1..]`) in `anox-viewer` with their entity `origin`/`angles` and surface flags.
 - [ ] **Animated / procedural textures (`.atd`) & skyboxes** — Validate `anox-atd` against all `.atd` files across `TEXTURES.dat` (53), `GAMEFLOW.dat` (44), and `GRAPHICS.dat` (10), and resolve/render the ~1% currently-unresolved `.atd` map textures + skybox rendering for `SURF_SKY` faces.
 
 ### Character Models & Animation
@@ -51,6 +51,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ### Remaining Retail Asset Formats
 Inventory from full `anoxdata/` corpus (18,645 entries across 10 archives):
+- [ ] **RPG / Game Database (`OBJECTS.dat` — 107 `.gdb` files)** — Reverse-engineer and parse Anachronox's RPG object database (items, quests, MyStech, battle skills, chests, and stats — distinct from `MODELS.dat :: entity.dat`).
 - [ ] **Scripts (`SCRIPTS.dat` — 1,617 `.s` files)** — Reverse-engineer and parse Anachronox's scene/cinematic script format (`sequence` references from BSP entities).
 - [ ] **Gameflow & Dialogue (`GAMEFLOW.dat` — 137 `.ape`, 50 `.txt`, `.pcx`/`.tga`/`.png`)** — Reverse-engineer the `APE` scripting/dialogue/window format and `.pcx` image decoding for UI/menus.
 - [ ] **Particles (`PARTICLES.dat` — 854 `.apd`, 141 `.png`)** — Parse `.apd` particle definitions and render particle emitters.
