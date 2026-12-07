@@ -1,6 +1,7 @@
 /target
 crates/anox-adat/tests/fixtures/*.dat
 crates/anox-bsp/tests/fixtures/*.bsp
+crates/anox-entity/tests/fixtures/*.dat
 crates/anox-md2/tests/fixtures/*.md2
 crates/anox-mda/tests/fixtures/*.mda
 crates/anox-atd/tests/fixtures/*.atd

@@ -1,0 +1,8 @@
+[package]
+name = "anox-entity"
+version = "0.1.0"
+edition = "2021"
+description = "Parser for Anachronox's entity.dat classname-to-model table (MODELS.dat)"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
