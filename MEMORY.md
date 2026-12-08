@@ -104,6 +104,22 @@ entries once they're no longer relevant.
      to match Quake II's CW front-face winding and prevent double-blending
      both sides of glass panes). Visually verified on both `zordos.bsp`
      and `tubbys.bsp`.
+- **anox-atd: `GAMEFLOW.dat :: hivegame\shot\hiveshot.atd` uses `//` comments**:
+  validating `anox-atd` beyond `MODELS.dat` (88 files) to `TEXTURES.dat`
+  (53), `GAMEFLOW.dat` (44), and `GRAPHICS.dat` (10) caught a single file
+  using `// frame index 16` instead of `#`. Accepting both `#` and `//`
+  comments brought validation to 195/195 across all 4 archives.
+- **anox-viewer: brush submodel UV/lightmap coordinates & `func_door` `angle`**:
+  in Quake II BSPs, `func_door`'s `"angle"` key is its slide direction
+  (`-2`/`-1`/`0`/`90`/`180`/`270`), NOT a mesh rotation, and brush
+  submodels with an `"origin"` key (e.g. `func_door_rotating`) have their
+  `texinfo.vecs` and `qrad` lightmaps computed in untranslated local
+  vertex space before adding `origin`. Confirmed visually on
+  `onegatestn.bsp` (78 visible brush submodels).
+- **anox-viewer: skyboxes live in `GRAPHICS.dat :: sky\<name>{rt,lf,bk,ft,up,dn}.*`**:
+  68/68 retail maps with a `worldspawn` `"sky"` key resolve all 6 faces in
+  `GRAPHICS.dat` (NOT `TEXTURES.dat` or `env\`). Uses vanilla Quake II
+  `gl_warp.c` `st_to_vec` face ordering and `ClampToEdge` sampling.
 - **anox-ctc (`SMDL`) exploded bind poses & orientation**:
   raw `vertex_block_a` vertices have `-Z` pointing up (matching
   `inv_bind_matrix`'s `(-1, 1, -1)` diagonal) AND several main characters
@@ -285,7 +301,8 @@ entries once they're no longer relevant.
   lightmaps + surface/submodel filtering, `06-` populated map scene with
   `entity.dat`/`.mda` entities + alpha cutout & translucent glass, `07-`
   skeletally skinned `.ctc` party characters inside populated Zordo's Gun
-  Shop) - swap a numbered
+  Shop, `08-` OneGate Shuttle Station with 6-face skybox, visible brush
+  submodels, and `.atd` animated/procedural textures) - swap a numbered
   file in place when a better/more-representative example replaces an
   earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
   `barrel1.md2`) rather than accumulating every intermediate attempt.

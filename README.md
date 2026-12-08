@@ -15,9 +15,9 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-md2` | `.md2` models (`MODELS.dat`) | Fully decoded (including non-vanilla packed version/flags, `u8×3` / `11-10-11` bitpacked `u32` / `u16×3` vertex precision formats, and variable vertex size), validated against all 1,953 real models |
 | `anox-mda` | `.mda` model-attachment/skin-profile scripts (`MODELS.dat`) | Fully parsed, including a custom base64-like armor encoding, validated against all 138 real files |
 | `anox-entity` | `entity.dat` entity-to-model table (`MODELS.dat`) | Fully parsed (2,089 classname-to-model/defaults definitions), validated against retail `MODELS.dat` |
-| `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`) | Fully parsed, validated against all 88 real files |
+| `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, `GRAPHICS.dat`) | Fully parsed (including `//` comments), validated against all 195 real files across all 4 archives |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, and facial morph targets decoded and validated against all 140 real `version == 11` files |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (with alpha cutout and translucent glass), populated `.md2`/`.mda`/`.ctc` map scenes, and skeletally skinned `.ctc` character models |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped static world + visible brush submodels, 6-face cubemap skyboxes (`GRAPHICS.dat`), `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, and skeletally skinned `.ctc` character models |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -33,8 +33,8 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin (flat-lit, before filtering trigger submodels) |
 | ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | ![Populated interior scene](screenshots/06-zordos-populated.png) |
 | Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | Full populated map scene: 71 entities resolved via `entity.dat`/`.mda` + `11-10-11` MD2 vertex precision + alpha cutout & translucent display glass |
-| ![Skinned CTC characters in scene](screenshots/07-ctc-characters-in-scene.png) | |
-| Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | |
+| ![Skinned CTC characters in scene](screenshots/07-ctc-characters-in-scene.png) | ![OneGate skybox, submodels, and ATD textures](screenshots/08-onegate-skybox-submodels-atd.png) |
+| Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | OneGate Shuttle Station (`onegatestn.bsp`): 6-face cubemap skybox (`GRAPHICS.dat`), 78 visible brush submodels, and `.atd` animated/procedural textures (`ANACHRONOX TOURS`, `POOPER`, `myst_proc1`) |
 
 ## Building
 
