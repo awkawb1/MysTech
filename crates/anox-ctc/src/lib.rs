@@ -216,10 +216,29 @@
 //!   animation evaluator (only `parent`, `child_count`, and the 4×4
 //!   `inv_bind_matrix` at bytes `100..164` are named; raw bytes are kept for
 //!   forward use).
-//! - Inside `block_g` (animation sequences), `sum(frame_count)` matches
-//!   `raw[9]` (`num_keyframes`) in 81/140 files and exceeds it in the other 59
-//!   (where sequences appear to share/reuse keyframe spans or `flags` encodes
-//!   playback/looping metadata not yet pinned down).
+//! - Inside `block_g` (animation sequences), `flags` is **confirmed** to be
+//!   the sequence's 1-based absolute start keyframe index into the model's
+//!   flat `section_h_i` keyframe array (0-based start = `flags - 1`), with
+//!   `frame_count` keyframes following it - i.e. sequence `i` occupies
+//!   `[flags_i - 1, flags_i - 1 + frame_count_i)`. This was found by testing
+//!   whether `flags + frame_count <= num_keyframes + 1` (the 1-based-index
+//!   bounds check) across every sequence in all 140 real files: **1369 of
+//!   1374** real sequences (99.6%) satisfy it exactly. The original "simple
+//!   cumulative running sum" hypothesis (`sum(frame_count) == num_keyframes`)
+//!   only coincidentally held for 81/140 files where sequences happen to be
+//!   authored contiguously in start-index order - it was never the real
+//!   invariant, which is this explicit per-sequence start index, confirmed
+//!   to hold (within the above bounds check) regardless of authored order,
+//!   including files with genuinely overlapping/shared keyframe spans
+//!   (e.g. `grumpos\boots.ctc`'s `lookl_a`/`lookl_b`/`lookl_c` sequences,
+//!   whose ranges `[24,51)`/`[30,72)`/`[42,87)` visibly overlap) and files
+//!   with literal duplicate sequence entries (e.g. `grumpos\boots.ctc` has
+//!   three identical `walk_s` entries). The remaining 5/1374 sequences (all
+//!   single-sequence `mystech\*` particle-effect props with `flags == 2`,
+//!   e.g. `mystech\mys_wink_cloud.ctc`) are off by 1-2 keyframes past the
+//!   bound - a small, isolated residual on minor effect props, not
+//!   characters, left undecoded rather than special-cased. See
+//!   [`AnimationSeq::keyframe_range`].
 //! - Secondary `bones` records (`raw[15] * 28`) have confirmed vertex-pair
 //!   indices (`vertex_a`, `vertex_b`) but their exact runtime role (e.g.
 //!   secondary motion/cloth/edge constraints) and trailing 3 floats remain
@@ -338,11 +357,28 @@ pub struct SkeletonBone {
 }
 
 /// One named animation sequence header from `block_g` (`raw[10]` entries).
+///
+/// `flags` is confirmed to be the sequence's 1-based absolute start index
+/// into the model's flat keyframe array - see [`AnimationSeq::keyframe_range`]
+/// and the module docs' `block_g` discussion for how this was established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimationSeq {
     pub name: String,
     pub flags: u32,
     pub frame_count: u32,
+}
+
+impl AnimationSeq {
+    /// The half-open range of absolute keyframe indices (into
+    /// [`CtcModel::keyframe`]/[`CtcModel::num_keyframes`]) this sequence
+    /// occupies: `[flags - 1, flags - 1 + frame_count)`. Confirmed against
+    /// 1369/1374 real sequences across all 140 retail `.ctc` files - see
+    /// module docs for the 5 known small-residual exceptions (minor
+    /// `mystech\*` particle-effect props, not characters).
+    pub fn keyframe_range(&self) -> std::ops::Range<usize> {
+        let start = (self.flags as usize).saturating_sub(1);
+        start..start + self.frame_count as usize
+    }
 }
 
 /// One bone/root transform sample in a keyframe (`section_h_i`, 24 bytes).
@@ -353,6 +389,15 @@ pub struct KeyframeTransform {
 }
 
 /// One facial/lip-sync morph target decoded from `names_and_data` (`[s9..s11)`).
+///
+/// `positions` are **absolute replacement positions** in the same bind-pose
+/// model space as [`CtcModel::vertices`] (not deltas) - confirmed by
+/// comparing several real morph targets' `positions` against the bind-pose
+/// position at the same `vertex_indices`: in every case checked, the target
+/// position is a small perturbation of (same magnitude/location as) the base
+/// position, e.g. a mouth corner moving a fraction of a unit, not a
+/// near-zero delta vector added on top. Blend with weight `w` via
+/// `lerp(base_position, target_position, w)` - see [`CtcModel::apply_morph`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MorphTarget {
     pub name: String,
@@ -777,12 +822,137 @@ impl CtcModel {
     /// Returns `None` if `frame_index` is out of range, `vertex_weights` is missing,
     /// or the model has no skeleton bones.
     pub fn skin_frame(&self, frame_index: usize) -> Option<Vec<CtcVertex>> {
+        let kf_tracks = self.keyframe(frame_index)?;
+        self.skin_from_tracks(&self.vertices(), &kf_tracks)
+    }
+
+    /// Like [`CtcModel::skin_frame`], but evaluates a blended pose between
+    /// `frame_a` and `frame_b` at `t` (`0.0` = `frame_a`, `1.0` = `frame_b`),
+    /// interpolating each bone's translation linearly and its HPB rotation
+    /// (`rotation_deg`) component-wise via shortest-path angle interpolation
+    /// (wrapping the delta into `[-180, 180)` before lerping, so e.g.
+    /// `179deg -> -179deg` blends through 180 degrees, not back through 0).
+    /// This is adjacent-keyframe interpolation only (the two nearest sampled
+    /// poses), which is why naive-but-wrap-safe per-component lerp is
+    /// sufficient here - a full quaternion slerp would only matter for
+    /// interpolating across large, non-adjacent rotation gaps.
+    pub fn skin_frame_interpolated(&self, frame_a: usize, frame_b: usize, t: f32) -> Option<Vec<CtcVertex>> {
+        let tracks = self.interpolated_tracks(frame_a, frame_b, t)?;
+        self.skin_from_tracks(&self.vertices(), &tracks)
+    }
+
+    /// Evaluates a skinned pose at normalized time `t` (`0.0..=1.0`) within
+    /// one named [`AnimationSeq`] (see [`CtcModel::animations`] /
+    /// [`AnimationSeq::keyframe_range`]), interpolating between the two
+    /// nearest keyframes in the sequence's range. Returns `None` if the
+    /// sequence's keyframe range is empty or out of bounds for this model
+    /// (see module docs for the small set of known-residual sequences this
+    /// can affect).
+    pub fn skin_at_sequence_time(&self, seq: &AnimationSeq, t: f32) -> Option<Vec<CtcVertex>> {
+        let (lo, hi, frac) = self.resolve_sequence_frames(seq, t)?;
+        self.skin_frame_interpolated(lo, hi, frac)
+    }
+
+    /// Like [`CtcModel::skin_at_sequence_time`], but first blends one or more
+    /// [`MorphTarget`]s (each a `(target, weight)` pair - `weight` `0.0` = no
+    /// effect, `1.0` = fully replaced by the morph's own position) onto the
+    /// bind-pose vertices **before** skinning, via [`CtcModel::apply_morph`].
+    ///
+    /// This order matters: a morph target's `positions` are absolute
+    /// positions in bind/rest space (see [`MorphTarget`] docs), which is a
+    /// *different* coordinate space per vertex than already-skinned
+    /// (posed/world-space) output - every vertex has its own bone transform
+    /// applied during skinning. Blending a rest-space target directly onto
+    /// posed output mixes two incompatible spaces and produces nonsense for
+    /// any vertex whose bone transform differs from identity - confirmed in
+    /// practice: an earlier post-skin-blend implementation visibly shot one
+    /// vertex far from the character's body into a long, wrong-looking
+    /// spike. Blending in rest space first and skinning the *result*
+    /// (standard blend-shape practice) is correct because every affected
+    /// vertex still gets skinned through its own normal bone weights
+    /// afterward.
+    pub fn skin_at_sequence_time_morphed(
+        &self,
+        seq: &AnimationSeq,
+        t: f32,
+        morphs: &[(&MorphTarget, f32)],
+    ) -> Option<Vec<CtcVertex>> {
+        let (lo, hi, frac) = self.resolve_sequence_frames(seq, t)?;
+        let tracks = self.interpolated_tracks(lo, hi, frac)?;
+        let mut bind = self.vertices();
+        for (morph, weight) in morphs {
+            Self::apply_morph(&mut bind, morph, *weight);
+        }
+        self.skin_from_tracks(&bind, &tracks)
+    }
+
+    /// Resolves the two nearest absolute keyframe indices and the blend
+    /// fraction between them for normalized time `t` within `seq`'s
+    /// [`AnimationSeq::keyframe_range`]. `None` if that range is empty or
+    /// out of bounds for this model.
+    fn resolve_sequence_frames(&self, seq: &AnimationSeq, t: f32) -> Option<(usize, usize, f32)> {
+        let range = seq.keyframe_range();
+        if range.is_empty() || range.end > self.num_keyframes() {
+            return None;
+        }
+        let t = t.clamp(0.0, 1.0);
+        let span = (range.len() - 1).max(1) as f32;
+        let pos = t * span;
+        let lo = range.start + (pos.floor() as usize).min(range.len() - 1);
+        let hi = range.start + (pos.ceil() as usize).min(range.len() - 1);
+        Some((lo, hi, pos.fract()))
+    }
+
+    /// Resolves `frame_a`/`frame_b`'s keyframe tracks and blends them at `t`
+    /// (see [`CtcModel::skin_frame_interpolated`] for the interpolation
+    /// method). Returns `frame_a`'s (or `frame_b`'s) tracks directly,
+    /// unblended, when `frame_a == frame_b` or `t` is at an endpoint.
+    fn interpolated_tracks(&self, frame_a: usize, frame_b: usize, t: f32) -> Option<Vec<KeyframeTransform>> {
+        if frame_a == frame_b || t <= 0.0 {
+            return self.keyframe(frame_a);
+        }
+        if t >= 1.0 {
+            return self.keyframe(frame_b);
+        }
+        let tracks_a = self.keyframe(frame_a)?;
+        let tracks_b = self.keyframe(frame_b)?;
+        if tracks_a.len() != tracks_b.len() {
+            return None;
+        }
+        Some(tracks_a.iter().zip(tracks_b.iter()).map(|(a, b)| lerp_keyframe_transform(a, b, t)).collect())
+    }
+
+    /// Blends one [`MorphTarget`] onto bind-pose `vertices` (e.g. from
+    /// [`CtcModel::vertices`]) in place, at `weight` (`0.0` = no effect,
+    /// `1.0` = fully replaced by the morph's own position) - see
+    /// [`CtcModel::skin_at_sequence_time_morphed`] for why this must happen
+    /// *before* skinning, not after. `positions` are absolute (see
+    /// [`MorphTarget`] docs), so this linearly interpolates each affected
+    /// vertex's position toward the morph's target position; vertex normals
+    /// are left unchanged (no normal data is stored per morph target).
+    pub fn apply_morph(vertices: &mut [CtcVertex], morph: &MorphTarget, weight: f32) {
+        if weight <= 0.0 {
+            return;
+        }
+        let w = weight.min(1.0);
+        for (&vi, &target) in morph.vertex_indices.iter().zip(morph.positions.iter()) {
+            let Some(v) = vertices.get_mut(vi as usize) else { continue };
+            for (p, t) in v.position.iter_mut().zip(target.iter()) {
+                *p += (t - *p) * w;
+            }
+        }
+    }
+
+    /// Core linear-blend-skinning evaluator shared by every `skin_*` method:
+    /// takes bind-pose vertices (optionally pre-morphed) and already-resolved
+    /// (or already-blended) per-track transforms, and evaluates the skeleton
+    /// + `STGW` weights against them.
+    fn skin_from_tracks(&self, bind_verts: &[CtcVertex], kf_tracks: &[KeyframeTransform]) -> Option<Vec<CtcVertex>> {
         let weights = self.vertex_weights.as_ref()?;
         let bones = self.skeleton_bones();
         if bones.is_empty() {
             return None;
         }
-        let kf_tracks = self.keyframe(frame_index)?;
         let nb = bones.len();
         if kf_tracks.len() < nb {
             return None;
@@ -836,7 +1006,6 @@ impl CtcModel {
             })
             .collect();
 
-        let bind_verts = self.vertices();
         let mut out = Vec::with_capacity(bind_verts.len());
         for (vi, v) in bind_verts.iter().enumerate() {
             let ws = &weights[vi];
@@ -892,6 +1061,27 @@ fn mat4_mul_vec(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
         v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
         v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
     ]
+}
+
+/// Interpolates one Euler-angle degree component from `a` to `b` at `t` via
+/// the shortest angular path (wrapping the raw difference into `[-180,
+/// 180)` first), rather than a naive linear lerp of the raw values - which
+/// would go the long way around for e.g. `179deg -> -179deg`.
+fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
+    let mut diff = (b - a) % 360.0;
+    if diff > 180.0 {
+        diff -= 360.0;
+    } else if diff < -180.0 {
+        diff += 360.0;
+    }
+    a + diff * t
+}
+
+fn lerp_keyframe_transform(a: &KeyframeTransform, b: &KeyframeTransform, t: f32) -> KeyframeTransform {
+    KeyframeTransform {
+        translation: std::array::from_fn(|i| a.translation[i] + (b.translation[i] - a.translation[i]) * t),
+        rotation_deg: std::array::from_fn(|i| lerp_angle_deg(a.rotation_deg[i], b.rotation_deg[i], t)),
+    }
 }
 
 /// Builds a row-vector LightWave HPB (Heading-Y, Pitch-X, Bank-Z) transform

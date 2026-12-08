@@ -41,6 +41,12 @@ fn main() -> ExitCode {
     let mut keyframes_ok = 0u64;
     let mut morphs_ok = 0u64;
     let mut skinning_ok = 0u64;
+    let mut anim_seqs_total = 0u64;
+    let mut anim_seqs_in_bounds = 0u64;
+    let mut anim_interp_ok = 0u64;
+    let mut anim_interp_checked = 0u64;
+    let mut morph_blend_ok = 0u64;
+    let mut morph_blend_checked = 0u64;
 
     for name in &names {
         let data = archive.extract(name).expect("extract entry");
@@ -158,6 +164,55 @@ fn main() -> ExitCode {
                     println!("{name}: MORPH CHECK FAILED (got={} expected={morph_expected})", morphs.len());
                 }
 
+                // Animation sequence keyframe-range bounds (flags = 1-based start index)
+                let anims = model.animations();
+                let kf_count = model.num_keyframes();
+                for seq in &anims {
+                    anim_seqs_total += 1;
+                    let range = seq.keyframe_range();
+                    if range.end <= kf_count && !range.is_empty() {
+                        anim_seqs_in_bounds += 1;
+
+                        // Mid-sequence interpolation produces finite positions
+                        anim_interp_checked += 1;
+                        if let Some(skinned) = model.skin_at_sequence_time(seq, 0.5) {
+                            if skinned.len() == verts.len() && skinned.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                                anim_interp_ok += 1;
+                            } else {
+                                println!("{name}: seq {:?} interpolated skin non-finite/length mismatch", seq.name);
+                            }
+                        } else {
+                            println!("{name}: seq {:?} skin_at_sequence_time(0.5) returned None", seq.name);
+                        }
+                    } else {
+                        println!(
+                            "{name}: seq {:?} keyframe_range {:?} out of bounds (num_keyframes={kf_count})",
+                            seq.name, range
+                        );
+                    }
+                }
+
+                // Morph blending at weight 0.5 stays finite and actually moves vertices
+                for morph in &morphs {
+                    morph_blend_checked += 1;
+                    let mut blended = verts.clone();
+                    CtcModel::apply_morph(&mut blended, morph, 0.5);
+                    let finite = blended.iter().all(|v| v.position.iter().all(|c| c.is_finite()));
+                    let changed = morph.vertex_indices.iter().enumerate().all(|(k, &vi)| {
+                        let Some(bv) = verts.get(vi as usize) else { return false };
+                        let Some(mv) = blended.get(vi as usize) else { return false };
+                        let base = bv.position;
+                        let target = morph.positions[k];
+                        let expected: [f32; 3] = std::array::from_fn(|c| base[c] + (target[c] - base[c]) * 0.5);
+                        (0..3).all(|c| (mv.position[c] - expected[c]).abs() < 1e-3)
+                    });
+                    if finite && changed {
+                        morph_blend_ok += 1;
+                    } else {
+                        println!("{name}: morph {:?} blend check failed (finite={finite} changed={changed})", morph.name);
+                    }
+                }
+
                 // Frame-0 skeletal skinning produces finite positions for every vertex
                 if let Some(skinned) = model.skin_frame(0) {
                     if skinned.len() == verts.len() && skinned.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
@@ -194,6 +249,9 @@ fn main() -> ExitCode {
     println!("keyframe tracks valid: {keyframes_ok}/{ok}");
     println!("morph targets valid: {morphs_ok}/{ok}");
     println!("frame-0 skeletal skinning valid: {skinning_ok}/{ok}");
+    println!("animation seq keyframe_range in-bounds: {anim_seqs_in_bounds}/{anim_seqs_total}");
+    println!("animation mid-sequence interpolation valid: {anim_interp_ok}/{anim_interp_checked}");
+    println!("morph blend-at-0.5 valid: {morph_blend_ok}/{morph_blend_checked}");
 
     println!(
         "checked {} entries: ok={ok} unsupported_version={unsupported_version} other_failures={other_failures}",
