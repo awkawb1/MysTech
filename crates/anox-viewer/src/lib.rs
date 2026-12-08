@@ -39,6 +39,7 @@ use std::collections::HashMap;
 
 use anox_adat::AdatArchive;
 use anox_bsp::{parse_entities, BspFile};
+use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
 use anox_md2::Md2Model;
 use anox_mda::{MdaFile, Statement};
@@ -533,8 +534,175 @@ pub fn load_md2_skin(model_entry_name: &str, model: &Md2Model, archive: &mut Ada
     decode_texture(&bytes, format).ok()
 }
 
+/// Resolves a `.ctc` model's skin filename (e.g. `"stiletto3.bmp"`,
+/// `"Boots1.tga"`) to a real `MODELS.dat` entry. Tries the `.ctc`'s own
+/// sibling directory first (same rule as [`resolve_md2_skin_name`]), then
+/// falls back to the shortest matching basename anywhere in `MODELS.dat`
+/// (needed for models like `grumpos\boots.ctc` whose skins live under
+/// `boots\boots1.png` / `boots\boots2.tga`).
+pub fn resolve_ctc_skin_name(model_entry_name: &str, skin: &str, lookup: &HashMap<String, String>) -> Option<String> {
+    if skin.is_empty() {
+        return None;
+    }
+    if let Some(hit) = resolve_md2_skin_name(model_entry_name, skin, lookup) {
+        return Some(hit);
+    }
+    let base = skin.rsplit(['/', '\\']).next().unwrap_or(skin);
+    let base_noext = base.rsplit_once('.').map(|(b, _)| b).unwrap_or(base).to_lowercase();
+    for ext in ["tga", "png", "bmp"] {
+        let exact = format!("{base_noext}.{ext}");
+        if let Some(hit) = lookup.get(&exact) {
+            return Some(hit.clone());
+        }
+        let suffix = format!("\\{exact}");
+        if let Some((_, best)) = lookup
+            .iter()
+            .filter(|(k, _)| k.ends_with(&suffix))
+            .min_by_key(|(k, _)| (k.len(), k.as_str()))
+        {
+            return Some(best.clone());
+        }
+    }
+    None
+}
+
+/// Loads and decodes all resolvable skins referenced by a `.ctc` model out of
+/// `MODELS.dat`, keyed by skin index (`0..model.skins.len()`).
+pub fn load_ctc_skins(
+    model_entry_name: &str,
+    model: &CtcModel,
+    archive: &mut AdatArchive,
+) -> HashMap<usize, LoadedTexture> {
+    let lookup = texture_lookup(archive.entries().iter().map(|e| e.name.as_str()));
+    let mut out = HashMap::new();
+    let mut decoded_cache: HashMap<String, LoadedTexture> = HashMap::new();
+    for (i, skin) in model.skins.iter().enumerate() {
+        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else { continue };
+        if let Some(cached) = decoded_cache.get(&resolved) {
+            out.insert(i, cached.clone());
+            continue;
+        }
+        let Some(format) = image_format_for(&resolved) else { continue };
+        let Ok(bytes) = archive.extract(&resolved) else { continue };
+        let Ok(tex) = decode_texture(&bytes, format) else { continue };
+        decoded_cache.insert(resolved, tex.clone());
+        out.insert(i, tex);
+    }
+    out
+}
+
+/// Builds per-skin-group meshes from a `.ctc` (`SMDL`) model at `frame_index`
+/// using linear blend skinning ([`CtcModel::skin_frame`]), falling back to
+/// upright bind-pose vertices (`(-x, y, -z)`) if the model has no keyframes or
+/// skinning weights.
+///
+/// Evaluating a real keyframe (e.g. frame `0`) is essential for characters
+/// authored with LightWave "exploded" bind poses (such as `grumpos\boots.ctc`,
+/// `grumpos\grumpos.ctc`, and `rho\rho.ctc`), where parts like the head or
+/// beard are pulled apart in `vertex_block_a` for weight painting and only
+/// snap together once skinned. Smooth vertex normals drive directional
+/// lighting, falling back to triangle face normals if any normal is zero or
+/// non-finite (e.g. `objects\commbaseflare1.ctc`).
+pub fn build_ctc_meshes_at_frame(model: &CtcModel, frame_index: usize) -> Vec<(usize, ModelMesh)> {
+    let light_dir = LIGHT_DIR.normalize();
+    let verts = model.skin_frame(frame_index).unwrap_or_else(|| {
+        model
+            .vertices()
+            .into_iter()
+            .map(|v| anox_ctc::CtcVertex {
+                position: [-v.position[0], v.position[1], -v.position[2]],
+                normal: [-v.normal[0], v.normal[1], -v.normal[2]],
+            })
+            .collect()
+    });
+    let tris = model.triangles();
+
+    let mut per_skin: Vec<(Vec<TexturedVertex>, Vec<u32>)> =
+        (0..model.skins.len().max(1)).map(|_| (Vec::new(), Vec::new())).collect();
+
+    for tri in &tris {
+        let skin_idx = tri.skin_index.min(per_skin.len() - 1);
+        let (out_verts, out_indices) = &mut per_skin[skin_idx];
+
+        let positions: [Vec3; 3] = std::array::from_fn(|i| Vec3::from(verts[tri.vertex_indices[i] as usize].position));
+        let face_normal = (positions[1] - positions[0]).cross(positions[2] - positions[0]).normalize_or_zero();
+
+        for (i, position) in positions.iter().enumerate() {
+            let raw_n = Vec3::from(verts[tri.vertex_indices[i] as usize].normal);
+            let normal = if raw_n.is_finite() && raw_n.length_squared() > 1e-6 {
+                raw_n.normalize()
+            } else if face_normal.length_squared() > 1e-6 {
+                face_normal
+            } else {
+                Vec3::Z
+            };
+            let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
+            let uv = tri.uvs[i];
+            out_indices.push(out_verts.len() as u32);
+            out_verts.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
+        }
+    }
+
+    per_skin
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, idx))| !idx.is_empty())
+        .map(|(skin_idx, (vertices, indices))| (skin_idx, ModelMesh { vertices, indices }))
+        .collect()
+}
+
+/// Convenience wrapper for [`build_ctc_meshes_at_frame`] at frame `0`.
+pub fn build_ctc_meshes(model: &CtcModel) -> Vec<(usize, ModelMesh)> {
+    build_ctc_meshes_at_frame(model, 0)
+}
+
+/// Combines a `.ctc` model's per-skin parts into a single [`TexturedMesh`]
+/// (with draw groups keyed `"skin_0"`, `"skin_1"`, ...) and a matching
+/// texture map, suitable for isolated rendering via
+/// [`render_headless_textured`].
+pub fn build_ctc_textured_mesh(
+    model: &CtcModel,
+    skins: &HashMap<usize, LoadedTexture>,
+) -> (TexturedMesh, HashMap<String, LoadedTexture>) {
+    let parts = build_ctc_meshes(model);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut groups = Vec::new();
+    let mut textures = HashMap::new();
+
+    for (skin_idx, part) in parts {
+        let base_v = vertices.len() as u32;
+        let index_start = indices.len() as u32;
+        vertices.extend(part.vertices);
+        indices.extend(part.indices.into_iter().map(|i| base_v + i));
+        let index_count = indices.len() as u32 - index_start;
+        let key = format!("skin_{skin_idx}");
+        let texture = if let Some(tex) = skins.get(&skin_idx) {
+            textures.insert(key.clone(), tex.clone());
+            Some(key)
+        } else {
+            None
+        };
+        groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
+    }
+
+    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1() }, textures)
+}
+
+/// Computes the combined axis-aligned bounding box of a slice of [`ModelMesh`] parts.
+pub fn model_parts_bounds(parts: &[(usize, ModelMesh)]) -> (Vec3, Vec3) {
+    let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for (_, mesh) in parts {
+        for v in &mesh.vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+        }
+    }
+    (min, max)
+}
+
 /// A `.md2` model's single-frame mesh, ready to render with the same
-/// pipeline/vertex layout as [`TexturedMesh`] (reuses [`TexturedVertex`]).
 /// Unlike the BSP mesh, there's only ever one texture, so no [`DrawGroup`]
 /// subdivision is needed - just one vertex/index buffer pair.
 #[derive(Clone)]
@@ -687,6 +855,7 @@ pub fn load_map_entities(
     let textures_lookup = texture_lookup(textures_archive.entries().iter().map(|e| e.name.as_str()));
 
     let mut mesh_cache: HashMap<String, Option<(ModelMesh, LoadedTexture)>> = HashMap::new();
+    let mut ctc_cache: HashMap<String, Option<Vec<(ModelMesh, LoadedTexture)>>> = HashMap::new();
     let mut profile_tex_cache: HashMap<String, Option<LoadedTexture>> = HashMap::new();
 
     let entities = parse_entities(&bsp.entities);
@@ -721,6 +890,44 @@ pub fn load_map_entities(
 
         let (md2_rel, mda_profile_map) = if ext == "md2" {
             (archive_rel, None)
+        } else if ext == "ctc" {
+            let ctc_key = archive_rel.to_lowercase();
+            let cached_parts = ctc_cache.entry(ctc_key.clone()).or_insert_with(|| {
+                let entry_name = models_lookup.get(&ctc_key)?.clone();
+                let bytes = models_archive.extract(&entry_name).ok()?;
+                let model = CtcModel::parse(&bytes).ok()?;
+                let parts = build_ctc_meshes(&model);
+                if parts.is_empty() {
+                    return None;
+                }
+                let mut skins = HashMap::new();
+                for (i, skin_name) in model.skins.iter().enumerate() {
+                    if let Some(resolved) = resolve_ctc_skin_name(&entry_name, skin_name, &models_lookup) {
+                        if let Some(fmt) = image_format_for(&resolved) {
+                            if let Ok(tex_bytes) = models_archive.extract(&resolved) {
+                                if let Ok(tex) = decode_texture(&tex_bytes, fmt) {
+                                    skins.insert(i, tex);
+                                }
+                            }
+                        }
+                    }
+                }
+                let out_parts = parts
+                    .into_iter()
+                    .map(|(skin_idx, mesh)| {
+                        let tex = skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1);
+                        (mesh, tex)
+                    })
+                    .collect();
+                Some(out_parts)
+            });
+            if let Some(parts) = cached_parts.clone() {
+                let transform = entity_transform(origin, angles, scale);
+                for (mesh, texture) in parts {
+                    out.push(SceneModel { mesh, texture, transform, tint });
+                }
+            }
+            continue;
         } else if ext == "mda" {
             let Some(mda_entry) = models_lookup.get(&archive_rel.to_lowercase()).cloned() else {
                 continue;

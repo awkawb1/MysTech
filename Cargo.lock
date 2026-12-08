@@ -101,6 +101,7 @@ version = "0.1.0"
 dependencies = [
  "anox-adat",
  "anox-bsp",
+ "anox-ctc",
  "anox-entity",
  "anox-md2",
  "anox-mda",

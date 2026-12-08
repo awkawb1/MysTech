@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anox_bsp::BspFile;
+use anox_ctc::CtcModel;
 use anox_md2::Md2Model;
 use anox_viewer::{
-    bounding_box, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj, decode_texture,
-    entity_transform, try_render_headless, try_render_headless_models, try_render_headless_scene,
+    bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj,
+    decode_texture, entity_transform, try_render_headless, try_render_headless_models, try_render_headless_scene,
     try_render_headless_textured, LoadedTexture, SceneModel,
 };
 use glam::{Mat4, Vec3};
@@ -309,4 +310,38 @@ fn multi_model_scene_renders_multiple_instances_with_tint() {
         differing_pixel_count(&img1.rgba, &img2.rgba) > 0,
         "adding a second tinted SceneModel should change rendered pixels"
     );
+}
+
+#[test]
+fn ctc_character_renders_non_background_pixels() {
+    let ctc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-ctc/tests/fixtures/stiletto.ctc");
+    let Ok(bytes) = std::fs::read(&ctc_path) else {
+        eprintln!("skipping: stiletto.ctc fixture not present in this checkout");
+        return;
+    };
+    let model = CtcModel::parse(&bytes).expect("parse stiletto.ctc");
+    let skins = HashMap::from([
+        (0usize, LoadedTexture::white_1x1()),
+        (1usize, LoadedTexture::white_1x1()),
+    ]);
+    let (mesh, textures) = build_ctc_textured_mesh(&model, &skins);
+    assert_eq!(mesh.groups.len(), 2, "expected 2 skin draw groups for stiletto.ctc");
+    assert_eq!(mesh.indices.len(), 674 * 3);
+
+    let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for v in &mesh.vertices {
+        let p = Vec3::from(v.position);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+    let image = match try_render_headless_textured(&mesh, &textures, view_proj, 320, 180) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+    let frac = image.non_background_fraction(image.background_sample());
+    assert!(frac > 0.01 && frac < 0.8, "expected visible Stiletto character silhouette, got {frac:.4}");
 }
