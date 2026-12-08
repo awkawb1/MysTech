@@ -6,8 +6,9 @@ use anox_ctc::CtcModel;
 use anox_md2::Md2Model;
 use anox_viewer::{
     bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj,
-    decode_texture, entity_transform, try_render_headless, try_render_headless_models, try_render_headless_scene,
-    try_render_headless_textured, LoadedTexture, SceneModel,
+    decode_texture, entity_transform, try_render_headless, try_render_headless_models,
+    try_render_headless_models_with_sky, try_render_headless_scene, try_render_headless_textured, LoadedTexture,
+    SceneModel, Skybox,
 };
 use glam::{Mat4, Vec3};
 
@@ -344,4 +345,41 @@ fn ctc_character_renders_non_background_pixels() {
     };
     let frac = image.non_background_fraction(image.background_sample());
     assert!(frac > 0.01 && frac < 0.8, "expected visible Stiletto character silhouette, got {frac:.4}");
+}
+
+#[test]
+fn skybox_paints_background_behind_map_geometry() {
+    let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let (min, max) = bounding_box(&bsp);
+    let center = (min + max) * 0.5;
+    let size = (max - min).length().max(1.0);
+    let eye = center + Vec3::new(1.0, 1.0, 0.6).normalize() * size * 1.5;
+    let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
+
+    let textures = zordos_texture_fixtures();
+    let map_mesh = build_textured_mesh(&bsp, &textures);
+
+    let no_sky = match try_render_headless_models(&map_mesh, &textures, &[], view_proj, 320, 180) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+
+    // Synthetic bright orange 1x1 6-face skybox: every background pixel (including
+    // top-left corner) should switch from dark-blue BACKGROUND to bright orange.
+    let orange = LoadedTexture { width: 1, height: 1, rgba: vec![255, 128, 0, 255] };
+    let sky = Skybox { faces: std::array::from_fn(|_| orange.clone()), name: "synthetic".to_string() };
+    let with_sky = try_render_headless_models_with_sky(&map_mesh, &textures, &[], Some((&sky, eye)), view_proj, 320, 180)
+        .expect("skybox render should succeed");
+
+    let corner_no_sky = no_sky.background_sample();
+    let corner_with_sky = with_sky.background_sample();
+    assert_ne!(corner_no_sky, corner_with_sky, "skybox should replace default background clear color");
+    assert!(
+        corner_with_sky[0] > 200 && corner_with_sky[2] < 30,
+        "expected orange skybox corner pixel, got {corner_with_sky:?}"
+    );
 }

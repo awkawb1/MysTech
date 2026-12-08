@@ -100,6 +100,7 @@ name = "anox-viewer"
 version = "0.1.0"
 dependencies = [
  "anox-adat",
+ "anox-atd",
  "anox-bsp",
  "anox-ctc",
  "anox-entity",

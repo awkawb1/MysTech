@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 
 use anox_adat::AdatArchive;
+use anox_atd::AtdFile;
 use anox_bsp::{parse_entities, BspFile};
 use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
@@ -74,17 +75,60 @@ const LIGHT_DIR: Vec3 = Vec3::new(0.4, -0.6, 0.7);
 const BASE_COLOR: Vec3 = Vec3::new(0.75, 0.75, 0.72);
 const AMBIENT: f32 = 0.25;
 
-/// Triangulates every face in the BSP's `FACES` lump into a flat,
-/// per-vertex-lit mesh. Each face's vertex loop is walked via its
-/// `SURFEDGES` run (signed edge indices - positive means
-/// `edges[i].v[0]`, negative means `edges[-i].v[1]`, the standard
-/// Quake-family convention), then fan-triangulated.
+/// Returns `(model_index, origin_offset)` for every visible brush submodel
+/// (`models[1..]`) referenced by `"model" "*N"` in `bsp.entities`.
+///
+/// Skips invisible volume entities (`trigger_*`, `func_fog`, `func_particle`)
+/// and `func_wall` brushes with `spawnflags & 1` (`TRIGGER_SPAWN`, hidden
+/// until triggered). Submodels without an `"origin"` key (most `func_wall`
+/// and `func_door` brushes) are already baked at their world coordinates, so
+/// their offset is `Vec3::ZERO`.
+pub fn visible_brush_submodels(bsp: &BspFile) -> Vec<(usize, Vec3)> {
+    let mut out = Vec::new();
+    for ent in parse_entities(&bsp.entities) {
+        let Some(model_str) = ent.get("model") else { continue };
+        let Some(rest) = model_str.strip_prefix('*') else { continue };
+        let Ok(model_idx) = rest.parse::<usize>() else { continue };
+        if model_idx == 0 || model_idx >= bsp.models.len() {
+            continue;
+        }
+        let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
+        if classname.starts_with("trigger_") || classname == "func_fog" || classname == "func_particle" {
+            continue;
+        }
+        if classname == "func_wall" {
+            let spawnflags = ent.get("spawnflags").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+            if (spawnflags & 1) != 0 {
+                continue;
+            }
+        }
+        let offset = ent.get("origin").and_then(|s| parse_vec3_field(s)).unwrap_or(Vec3::ZERO);
+        out.push((model_idx, offset));
+    }
+    out
+}
+
+/// Triangulates every visible static worldspawn face (`models[0]`) and visible
+/// brush submodel face (`models[1..]`) into a flat, per-vertex-lit mesh. Each
+/// face's vertex loop is walked via its `SURFEDGES` run (signed edge indices -
+/// positive means `edges[i].v[0]`, negative means `edges[-i].v[1]`, the
+/// standard Quake-family convention), then fan-triangulated.
 pub fn build_mesh(bsp: &BspFile) -> Mesh {
     let light_dir = LIGHT_DIR.normalize();
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    for face_index in bsp.world_face_range() {
+    let mut face_entries: Vec<(usize, Vec3)> = bsp.world_face_range().map(|fi| (fi, Vec3::ZERO)).collect();
+    for (model_idx, offset) in visible_brush_submodels(bsp) {
+        let m = &bsp.models[model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        for fi in start..end {
+            face_entries.push((fi, offset));
+        }
+    }
+
+    for (face_index, offset) in face_entries {
         let face = &bsp.faces[face_index];
         if face.texinfo >= 0 && (bsp.texinfo[face.texinfo as usize].flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
             continue;
@@ -105,7 +149,7 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
             let se = bsp.surf_edges[face.first_edge as usize + i];
             let vi = if se >= 0 { bsp.edges[se as usize].v[0] } else { bsp.edges[(-se) as usize].v[1] };
             let v = bsp.vertices[vi as usize];
-            loop_positions.push(Vec3::new(v.x, v.y, v.z));
+            loop_positions.push(Vec3::new(v.x, v.y, v.z) + offset);
         }
 
         let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
@@ -232,12 +276,162 @@ pub fn resolve_texture_name(texinfo_name: &str, lookup: &HashMap<String, String>
     ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{key}.{ext}")).cloned())
 }
 
+/// Decodes an image referenced inside an `.atd` definition (stripping a
+/// leading `"textures\\"` / `"models\\"` / `"graphics\\"` prefix if present)
+/// from `archive`.
+fn decode_atd_image(path: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive) -> Option<LoadedTexture> {
+    let norm = path.replace('/', "\\");
+    let trimmed = norm.trim_start_matches('\\');
+    let mut candidates = vec![trimmed.to_lowercase()];
+    for prefix in ["textures\\", "models\\", "graphics\\"] {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            candidates.push(trimmed[prefix.len()..].to_lowercase());
+        }
+    }
+    let resolved = candidates.iter().find_map(|c| {
+        lookup.get(c).cloned().or_else(|| {
+            let stem = c.rsplit_once('.').map(|(b, _)| b).unwrap_or(c);
+            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+        })
+    })?;
+    let format = image_format_for(&resolved)?;
+    let bytes = archive.extract(&resolved).ok()?;
+    decode_texture(&bytes, format).ok()
+}
+
+/// Evaluates an `.atd` procedural/animated texture (`animation`, `interform`,
+/// or `whitenoise`) into a static frame-0 [`LoadedTexture`].
+pub fn evaluate_atd_texture(
+    atd: &AtdFile,
+    lookup: &HashMap<String, String>,
+    archive: &mut AdatArchive,
+) -> Option<LoadedTexture> {
+    let kind = atd.get("type")?.to_lowercase();
+    let target_w = atd.get("width").and_then(|s| s.parse::<u32>().ok());
+    let target_h = atd.get("height").and_then(|s| s.parse::<u32>().ok());
+
+    match kind.as_str() {
+        "animation" => {
+            let bitmaps: Vec<_> = atd.sections_named("bitmap").collect();
+            if bitmaps.is_empty() {
+                return None;
+            }
+            let first_frame = atd.sections_named("frame").next();
+            let bm_idx = first_frame
+                .and_then(|f| f.get("bitmap"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(bitmaps.len() - 1);
+            let file = bitmaps[bm_idx].get("file")?;
+            let img = decode_atd_image(file, lookup, archive)?;
+
+            // If frame 0 specifies an (x, y) sub-rectangle crop with target dimensions, apply it.
+            let crop_x = first_frame.and_then(|f| f.get("x")).and_then(|s| s.parse::<u32>().ok());
+            let crop_y = first_frame.and_then(|f| f.get("y")).and_then(|s| s.parse::<u32>().ok());
+            if let (Some(cx), Some(cy), Some(tw), Some(th)) = (crop_x, crop_y, target_w, target_h) {
+                if tw > 0 && th > 0 && cx + tw <= img.width && cy + th <= img.height {
+                    let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
+                    for row in 0..th {
+                        let start = (((cy + row) * img.width + cx) * 4) as usize;
+                        rgba.extend_from_slice(&img.rgba[start..start + (tw * 4) as usize]);
+                    }
+                    return Some(LoadedTexture { width: tw, height: th, rgba });
+                }
+            }
+            Some(img)
+        }
+        "interform" => {
+            let mother = decode_atd_image(atd.get("mother")?, lookup, archive)?;
+            let father = decode_atd_image(atd.get("father")?, lookup, archive)?;
+            let palette = decode_atd_image(atd.get("palette")?, lookup, archive)?;
+            let w = target_w.unwrap_or(mother.width).max(1);
+            let h = target_h.unwrap_or(mother.height).max(1);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let my = (y * mother.height / h).min(mother.height - 1);
+                let fy = (y * father.height / h).min(father.height - 1);
+                for x in 0..w {
+                    let mx = (x * mother.width / w).min(mother.width - 1);
+                    let fx = (x * father.width / w).min(father.width - 1);
+                    let m_off = ((my * mother.width + mx) * 4) as usize;
+                    let f_off = ((fy * father.width + fx) * 4) as usize;
+                    let m_lum = mother.rgba[m_off] as u32;
+                    let f_lum = father.rgba[f_off] as u32;
+                    let idx = ((m_lum + f_lum) / 2).min(255);
+                    let px = (idx * palette.width / 256).min(palette.width - 1);
+                    let p_off = (px * 4) as usize;
+                    let dst = ((y * w + x) * 4) as usize;
+                    rgba[dst..dst + 4].copy_from_slice(&palette.rgba[p_off..p_off + 4]);
+                }
+            }
+            Some(LoadedTexture { width: w, height: h, rgba })
+        }
+        "whitenoise" => {
+            let w = target_w.unwrap_or(64).max(1);
+            let h = target_h.unwrap_or(64).max(1);
+            let mut state = 0x1234_5678u32;
+            let mut rgba = vec![255u8; (w * h * 4) as usize];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (state >> 24) as u8;
+                px[0] = v;
+                px[1] = v;
+                px[2] = v;
+                px[3] = 255;
+            }
+            Some(LoadedTexture { width: w, height: h, rgba })
+        }
+        _ => None,
+    }
+}
+
+/// A 6-face Quake II / Anachronox cubemap skybox loaded from `GRAPHICS.dat`
+/// (`sky\<name>{rt,lf,bk,ft,up,dn}.{tga,png,bmp}`).
+#[derive(Debug, Clone)]
+pub struct Skybox {
+    /// Ordered `[rt (+X), lf (-X), bk (+Y), ft (-Y), up (+Z), dn (-Z)]`
+    /// matching Quake II `gl_warp.c`'s `st_to_vec` face order.
+    pub faces: [LoadedTexture; 6],
+    pub name: String,
+}
+
+/// Loads the map's 6-face cubemap skybox from `GRAPHICS.dat` using the
+/// `worldspawn` entity's `"sky"` key (e.g. `"blue4"` ->
+/// `sky\blue4{rt,lf,bk,ft,up,dn}.tga`). Returns `None` if the map has no
+/// `"sky"` key or any of the 6 faces cannot be resolved/decoded.
+pub fn load_skybox_for_bsp(bsp: &BspFile, graphics_archive: &mut AdatArchive) -> Option<Skybox> {
+    let sky_name = parse_entities(&bsp.entities)
+        .into_iter()
+        .find(|e| e.get("classname").is_some_and(|c| c.eq_ignore_ascii_case("worldspawn")))
+        .and_then(|e| e.get("sky").cloned())?;
+    if sky_name.is_empty() {
+        return None;
+    }
+
+    let lookup = texture_lookup(graphics_archive.entries().iter().map(|e| e.name.as_str()));
+    let suffixes = ["rt", "lf", "bk", "ft", "up", "dn"];
+    let mut loaded = Vec::with_capacity(6);
+    for suf in suffixes {
+        let key_prefix = format!("sky\\{}{suf}", sky_name.to_lowercase());
+        let resolved = ["tga", "png", "bmp"]
+            .iter()
+            .find_map(|ext| lookup.get(&format!("{key_prefix}.{ext}")).cloned())?;
+        let fmt = image_format_for(&resolved)?;
+        let bytes = graphics_archive.extract(&resolved).ok()?;
+        let tex = decode_texture(&bytes, fmt).ok()?;
+        loaded.push(tex);
+    }
+    let faces: [LoadedTexture; 6] = loaded.try_into().ok()?;
+    Some(Skybox { faces, name: sky_name })
+}
+
 /// Loads and decodes every real texture referenced by `bsp`'s `texinfo`
 /// lump out of a live `TEXTURES.dat` archive, keyed by the exact
 /// `texinfo.texture` string (not the resolved file name) so
-/// [`build_textured_mesh`] can look textures up directly. Names that
-/// don't resolve (see module docs - procedural/animated textures, out of
-/// scope) or fail to decode are silently omitted; callers should treat an
+/// [`build_textured_mesh`] can look textures up directly. Tries static
+/// `.tga`/`.png`/`.bmp` first, then falls back to evaluating `.atd`
+/// animated/procedural texture definitions (`anox-atd`). Names that still
+/// don't resolve or fail to decode are silently omitted; callers treat an
 /// absent key as "no texture, fall back to flat lighting only".
 pub fn load_textures_for_bsp(bsp: &BspFile, archive: &mut AdatArchive) -> HashMap<String, LoadedTexture> {
     let lookup = texture_lookup(archive.entries().iter().map(|e| e.name.as_str()));
@@ -248,11 +442,28 @@ pub fn load_textures_for_bsp(bsp: &BspFile, archive: &mut AdatArchive) -> HashMa
 
     let mut out = HashMap::new();
     for name in unique_names {
-        let Some(resolved) = resolve_texture_name(name, &lookup) else { continue };
-        let Some(format) = image_format_for(&resolved) else { continue };
-        let Ok(bytes) = archive.extract(&resolved) else { continue };
-        let Ok(tex) = decode_texture(&bytes, format) else { continue };
-        out.insert(name.to_string(), tex);
+        if let Some(resolved) = resolve_texture_name(name, &lookup) {
+            if let Some(format) = image_format_for(&resolved) {
+                if let Ok(bytes) = archive.extract(&resolved) {
+                    if let Ok(tex) = decode_texture(&bytes, format) {
+                        out.insert(name.to_string(), tex);
+                        continue;
+                    }
+                }
+            }
+        }
+        // Fallback: check for a procedural/animated `.atd` texture definition.
+        let atd_key = format!("{}.atd", name.replace('/', "\\").to_lowercase());
+        if let Some(atd_entry) = lookup.get(&atd_key).cloned() {
+            if let Ok(bytes) = archive.extract(&atd_entry) {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Ok(atd) = AtdFile::parse(&text) {
+                    if let Some(tex) = evaluate_atd_texture(&atd, &lookup, archive) {
+                        out.insert(name.to_string(), tex);
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -405,24 +616,35 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
     let mut group_order: Vec<(Option<String>, u8)> = Vec::new();
     let mut group_indices: HashMap<(Option<String>, u8), Vec<u32>> = HashMap::new();
 
-    let visible_faces: Vec<usize> = bsp
-        .world_face_range()
-        .filter(|&fi| {
+    let mut visible_face_entries: Vec<(usize, Vec3)> = Vec::new();
+    let mut push_model_faces = |range: std::ops::Range<usize>, offset: Vec3| {
+        for fi in range {
             let face = &bsp.faces[fi];
             if face.num_edges < 3 || face.texinfo < 0 {
-                return false;
+                continue;
             }
             let ti = &bsp.texinfo[face.texinfo as usize];
-            (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) == 0
-        })
-        .collect();
+            if (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
+                continue;
+            }
+            visible_face_entries.push((fi, offset));
+        }
+    };
+    push_model_faces(bsp.world_face_range(), Vec3::ZERO);
+    for (model_idx, offset) in visible_brush_submodels(bsp) {
+        let m = &bsp.models[model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        push_model_faces(start..end, offset);
+    }
 
+    let visible_faces: Vec<usize> = visible_face_entries.iter().map(|&(fi, _)| fi).collect();
     let (lightmap, lm_placements) = pack_lightmap_atlas(bsp, &visible_faces);
     let atlas_w = lightmap.width as f32;
     let atlas_h = lightmap.height as f32;
     let white_lm_uv = [1.0 / atlas_w, 1.0 / atlas_h];
 
-    for face_index in visible_faces {
+    for (face_index, offset) in visible_face_entries {
         let face = &bsp.faces[face_index];
         let plane = &bsp.planes[face.plane_num as usize];
         let mut normal = Vec3::new(plane.normal.x, plane.normal.y, plane.normal.z);
@@ -459,6 +681,9 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
 
         let base_index = vertices.len() as u32;
         for p in &loop_positions {
+            // Compute diffuse UVs and lightmap texel coords from the brush's
+            // untranslated BSP coordinates (matching qrad/qbsp), then translate
+            // the emitted vertex into world space by `offset`.
             let vecs = texinfo.vecs;
             let raw_s = p.x * vecs[0][0] + p.y * vecs[0][1] + p.z * vecs[0][2] + vecs[0][3];
             let raw_t = p.x * vecs[1][0] + p.y * vecs[1][1] + p.z * vecs[1][2] + vecs[1][3];
@@ -470,7 +695,7 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
                 }
                 None => white_lm_uv,
             };
-            vertices.push(TexturedVertex { position: p.to_array(), uv, lm_uv, lighting });
+            vertices.push(TexturedVertex { position: (*p + offset).to_array(), uv, lm_uv, lighting });
         }
 
         let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
@@ -1446,6 +1671,7 @@ struct TexturedPipeline {
     lm_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     translucent_pipeline: wgpu::RenderPipeline,
+    skybox_pipeline: wgpu::RenderPipeline,
 }
 
 fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> TexturedPipeline {
@@ -1595,7 +1821,74 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         multiview: None,
     });
 
-    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline, translucent_pipeline }
+    let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("skybox pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[TexturedVertex::layout()] },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: "fs_main",
+            targets: &[Some(wgpu::ColorTargetState { format: color_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    });
+
+    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline, translucent_pipeline, skybox_pipeline }
+}
+
+/// Builds 6 quads (36 vertices, 6 per face) for a unit skybox cube matching
+/// Quake II's `gl_warp.c` `st_to_vec` face order (`[rt, lf, bk, ft, up, dn]`).
+fn build_skybox_vertices(half_extent: f32) -> Vec<TexturedVertex> {
+    // Quake II st_to_vec[axis] maps (s, t, 1) -> (x, y, z):
+    //   0 rt: (+1, -s, +t)
+    //   1 lf: (-1, +s, +t)
+    //   2 bk: (+s, +1, +t)
+    //   3 ft: (-s, -1, +t)
+    //   4 up: (-t, -s, +1)
+    //   5 dn: (+t, -s, -1)
+    let make_pt = |face: usize, s: f32, t: f32| -> [f32; 3] {
+        let p = match face {
+            0 => [1.0, -s, t],
+            1 => [-1.0, s, t],
+            2 => [s, 1.0, t],
+            3 => [-s, -1.0, t],
+            4 => [-t, -s, 1.0],
+            _ => [t, -s, -1.0],
+        };
+        [p[0] * half_extent, p[1] * half_extent, p[2] * half_extent]
+    };
+
+    let mut verts = Vec::with_capacity(36);
+    for face in 0..6 {
+        let corners = [
+            (-1.0f32, 1.0f32, [0.0f32, 0.0f32]),
+            (1.0, 1.0, [1.0, 0.0]),
+            (1.0, -1.0, [1.0, 1.0]),
+            (-1.0, -1.0, [0.0, 1.0]),
+        ];
+        for idx in [0usize, 1, 2, 0, 2, 3] {
+            let (s, t, uv) = corners[idx];
+            verts.push(TexturedVertex { position: make_pt(face, s, t), uv, lm_uv: [0.5, 0.5], lighting: 1.0 });
+        }
+    }
+    verts
 }
 
 fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1648,7 +1941,7 @@ async fn render_headless_textured_async(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    render_headless_models_async(mesh, textures, &[], view_proj, width, height).await
+    render_headless_models_async(mesh, textures, &[], None, view_proj, width, height).await
 }
 
 /// Same as [`render_headless_models`], but returns an error message instead of
@@ -1661,7 +1954,7 @@ pub fn try_render_headless_models(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, view_proj, width, height))
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, view_proj, width, height))
 }
 
 /// Renders the lightmapped BSP map together with any number of [`SceneModel`]
@@ -1676,6 +1969,38 @@ pub fn render_headless_models(
 ) -> RenderedImage {
     try_render_headless_models(map_mesh, map_textures, models, view_proj, width, height)
         .expect("headless multi-model scene wgpu render failed")
+}
+
+/// Same as [`render_headless_models_with_sky`], returning an error instead of
+/// panicking if no usable wgpu adapter/device is found.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, view_proj, width, height))
+}
+
+/// Renders the lightmapped BSP map, optional 6-face cubemap [`Skybox`]
+/// centered at the camera `eye`, and any number of [`SceneModel`] instances
+/// into a single off-screen RGBA8 frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> RenderedImage {
+    try_render_headless_models_with_sky(map_mesh, map_textures, models, skybox, view_proj, width, height)
+        .expect("headless multi-model skybox scene wgpu render failed")
 }
 
 /// Same as [`render_headless_scene`], but returns an error message
@@ -1728,6 +2053,7 @@ async fn render_headless_models_async(
     map_mesh: &TexturedMesh,
     map_textures: &HashMap<String, LoadedTexture>,
     models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
     view_proj: Mat4,
     width: u32,
     height: u32,
@@ -1778,6 +2104,27 @@ async fn render_headless_models_async(
 
     let (_white_lm_tex, white_lm_view) =
         upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
+
+    // Optional Pass 0 resources: 6-face cubemap skybox centered at camera eye.
+    let gpu_skybox = skybox.map(|(sky, eye)| {
+        let sky_verts = build_skybox_vertices(128.0);
+        let sky_vb = upload_buffer(&device, &queue, "skybox vertices", &sky_verts, wgpu::BufferUsages::VERTEX);
+        let (sky_ub, sky_obj_bg) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            view_proj * Mat4::from_translation(eye),
+            [1.0, 1.0, 1.0, 1.0],
+            &white_lm_view,
+        );
+        let face_bgs: Vec<wgpu::BindGroup> = sky
+            .faces
+            .iter()
+            .map(|face| upload_texture(&device, &queue, face, &tp.texture_bgl, &tp.lm_sampler))
+            .collect();
+        (sky_vb, sky_ub, sky_obj_bg, face_bgs)
+    });
+
     let mut gpu_models = Vec::with_capacity(models.len());
     for m in models {
         if m.mesh.indices.is_empty() {
@@ -1808,9 +2155,21 @@ async fn render_headless_models_async(
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        // Pass 0: optional skybox cubemap (no depth write, behind everything).
+        if let Some((sky_vb, _sky_ub, sky_obj_bg, face_bgs)) = &gpu_skybox {
+            pass.set_pipeline(&tp.skybox_pipeline);
+            pass.set_bind_group(0, sky_obj_bg, &[]);
+            pass.set_vertex_buffer(0, sky_vb.slice(..));
+            for (face_idx, face_bg) in face_bgs.iter().enumerate() {
+                pass.set_bind_group(1, face_bg, &[]);
+                let start = (face_idx * 6) as u32;
+                pass.draw(start..start + 6, 0..1);
+            }
+        }
+
         pass.set_pipeline(&tp.pipeline);
 
-        // Pass 1: opaque and alpha-cutout worldspawn faces.
+        // Pass 1: opaque and alpha-cutout worldspawn + visible brush submodel faces.
         pass.set_bind_group(0, &map_bg_opaque, &[]);
         pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
         pass.set_index_buffer(map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);

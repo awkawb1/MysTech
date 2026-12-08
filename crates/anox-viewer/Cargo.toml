@@ -7,6 +7,7 @@ description = "wgpu-based renderer for Anachronox BSP map geometry"
 [dependencies]
 anox-bsp = { path = "../anox-bsp" }
 anox-adat = { path = "../anox-adat" }
+anox-atd = { path = "../anox-atd" }
 anox-ctc = { path = "../anox-ctc" }
 anox-entity = { path = "../anox-entity" }
 anox-md2 = { path = "../anox-md2" }

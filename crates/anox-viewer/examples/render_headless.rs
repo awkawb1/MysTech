@@ -31,9 +31,9 @@ use anox_md2::Md2Model;
 use anox_viewer::{
     bounding_box, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh, build_model_mesh,
     build_textured_mesh, camera_view_proj, entity_transform, find_vantage, load_ctc_skins, load_map_entities,
-    load_md2_skin, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
-    render_headless_models, render_headless_scene, render_headless_textured, DrawGroup, LoadedTexture, SceneModel,
-    TexturedMesh,
+    load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
+    render_headless_models_with_sky, render_headless_scene, render_headless_textured, DrawGroup, LoadedTexture,
+    SceneModel, TexturedMesh,
 };
 use glam::{Mat4, Vec3};
 
@@ -224,15 +224,27 @@ fn main() {
             mesh.groups.len()
         );
 
+        let skybox = AdatArchive::open(format!("{data_dir}/GRAPHICS.dat"))
+            .ok()
+            .and_then(|mut ga| load_skybox_for_bsp(&bsp, &mut ga));
+        if let Some(ref sky) = skybox {
+            println!("loaded skybox {:?}", sky.name);
+        }
+
         let (min, max) = bounding_box(&bsp);
         println!("worldspawn bounds: {min:?} .. {max:?}");
-        let view_proj = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
+        let default_eye = {
+            let center = (min + max) * 0.5;
+            let size = (max - min).length().max(1.0);
+            center + Vec3::new(1.0, 1.0, 0.6).normalize() * size * 1.5
+        };
+        let (view_proj, base_eye) = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
             let view = Mat4::look_at_rh(eye, target, Vec3::Z);
             let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
             println!("custom camera eye {eye:?} looking at {target:?}");
-            proj * view
+            (proj * view, eye)
         } else {
-            camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32)
+            (camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32), default_eye)
         };
 
         if populate {
@@ -275,8 +287,8 @@ fn main() {
                 println!("placed {pm_name} at {pm_pos:?} yaw={pm_yaw}");
             }
 
-            let scene_view_proj = if custom_eye.is_some() && custom_look_at.is_some() {
-                view_proj
+            let (scene_view_proj, scene_eye) = if custom_eye.is_some() && custom_look_at.is_some() {
+                (view_proj, base_eye)
             } else if closeup {
                 let entities = parse_entities(&bsp.entities);
                 let start = find_entity_origin(&entities, "info_player_start")
@@ -293,12 +305,20 @@ fn main() {
                 println!("populated closeup eye {eye:?} looking at {target:?}");
                 let view = Mat4::look_at_rh(eye, target, Vec3::Z);
                 let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
-                proj * view
+                (proj * view, eye)
             } else {
-                view_proj
+                (view_proj, base_eye)
             };
 
-            render_headless_models(&mesh, &textures, &scene_models, scene_view_proj, WIDTH, HEIGHT)
+            render_headless_models_with_sky(
+                &mesh,
+                &textures,
+                &scene_models,
+                skybox.as_ref().map(|s| (s, scene_eye)),
+                scene_view_proj,
+                WIDTH,
+                HEIGHT,
+            )
         } else if with_model {
             let entities = parse_entities(&bsp.entities);
             let origin = find_entity_origin(&entities, "info_player_start")
@@ -327,8 +347,8 @@ fn main() {
                     })
                     .collect();
 
-                let scene_view_proj = if custom_eye.is_some() && custom_look_at.is_some() {
-                    view_proj
+                let (scene_view_proj, scene_eye) = if custom_eye.is_some() && custom_look_at.is_some() {
+                    (view_proj, base_eye)
                 } else if closeup {
                     let center = origin + Vec3::new(0.0, 0.0, (model_max.z - model_min.z) * 0.5);
                     let min_distance = (model_max - model_min).length().max(24.0) * 1.8;
@@ -336,12 +356,20 @@ fn main() {
                     let view = Mat4::look_at_rh(eye, center, Vec3::Z);
                     let proj = Mat4::perspective_rh(60f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
                     println!("closeup eye {eye:?} looking at {center:?}");
-                    proj * view
+                    (proj * view, eye)
                 } else {
-                    view_proj
+                    (view_proj, base_eye)
                 };
 
-                render_headless_models(&mesh, &textures, &scene_models, scene_view_proj, WIDTH, HEIGHT)
+                render_headless_models_with_sky(
+                    &mesh,
+                    &textures,
+                    &scene_models,
+                    skybox.as_ref().map(|s| (s, scene_eye)),
+                    scene_view_proj,
+                    WIDTH,
+                    HEIGHT,
+                )
             } else {
                 let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
                 let skin = load_md2_skin(&model_name, &model, &mut models_archive)
@@ -381,7 +409,15 @@ fn main() {
                 render_headless_scene(&mesh, &textures, &model_mesh, &skin, model_transform, scene_view_proj, WIDTH, HEIGHT)
             }
         } else {
-            render_headless_textured(&mesh, &textures, view_proj, WIDTH, HEIGHT)
+            render_headless_models_with_sky(
+                &mesh,
+                &textures,
+                &[],
+                skybox.as_ref().map(|s| (s, base_eye)),
+                view_proj,
+                WIDTH,
+                HEIGHT,
+            )
         }
     } else {
         let raw = std::fs::read(&bsp_path).unwrap_or_else(|e| panic!("reading {}: {e}", bsp_path.display()));
