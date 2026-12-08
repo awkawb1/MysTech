@@ -38,3 +38,12 @@ fn animation_bitmap_and_frame_sections() {
     assert_eq!(frames[1].get("x"), Some("68"));
     assert_eq!(frames[5].get("next"), Some("0"));
 }
+
+#[test]
+fn accepts_slash_slash_comments() {
+    let text = "ATD1\n# hash comment\n// frame index 16\ntype = whitenoise\nwidth = 32\nheight = 32\n";
+    let atd = AtdFile::parse(text).unwrap();
+    assert_eq!(atd.get("type"), Some("whitenoise"));
+    assert_eq!(atd.get("width"), Some("32"));
+    assert_eq!(atd.get("height"), Some("32"));
+}

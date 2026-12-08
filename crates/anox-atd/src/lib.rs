@@ -1,16 +1,18 @@
-//! Parser for Anachronox's `.atd` format (88 real files, all inside
-//! `MODELS.dat`): plaintext descriptions of procedurally-generated
+//! Parser for Anachronox's `.atd` format (195 real files across
+//! `MODELS.dat` (88), `TEXTURES.dat` (53), `GAMEFLOW.dat` (44), and
+//! `GRAPHICS.dat` (10)): plaintext descriptions of procedurally-generated
 //! textures (animated sprite sheets, cross-fade "interform" blends, and
 //! static noise).
 //!
 //! One real file, `boots\boots1.atd`, is itself the authors' own format
 //! documentation (comments explaining every key), which this grammar is
-//! transcribed from directly, then confirmed against all 88 real files.
+//! transcribed from directly, then confirmed against all 195 real files.
 //!
 //! # Grammar
 //!
 //! - First non-empty line must be exactly `ATD1`.
-//! - `#` starts a line comment (whole-line only, as in `.mda`).
+//! - `#` or `//` starts a whole-line comment (`//` appears in
+//!   `GAMEFLOW.dat :: hivegame\shot\hiveshot.atd`).
 //! - Blank lines are ignored anywhere.
 //! - Every other line is one of:
 //!   - a **property**: `key = value` (whitespace around `=` is
@@ -125,7 +127,7 @@ impl AtdFile {
         let mut sections: Vec<AtdSection> = Vec::new();
 
         for line in lines {
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
             if let Some(name) = line.strip_prefix('!') {
