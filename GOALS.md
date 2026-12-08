@@ -18,7 +18,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [x] **`anox-entity`** — `MODELS.dat :: entity.dat` entity classname-to-model/defaults definitions parsed and validated against all 2,089 retail entries.
 - [x] **`anox-mda`** — Attachment/skin-profile scripts + custom armor blob encoding decoded and validated against all 138 retail `.mda` files (`MODELS.dat`).
 - [x] **`anox-atd`** — Procedural/animated texture definitions (`animation`, `whitenoise`, `interform`) parsed and validated against all 88 `.atd` files in `MODELS.dat`.
-- [x] **`anox-ctc` (structural / skinning phase 1)** — `SMDL` v11 header, skins table, section boundaries, bone vertex-pair records, and `STGW` per-vertex blend-skinning weights confirmed across all 140 retail `.ctc` files (`MODELS.dat`).
+- [x] **`anox-ctc` (`SMDL` geometry, skinning & morphs)** — `SMDL` v11 fully decoded for rendering across all 140/140 retail `.ctc` files (`MODELS.dat`): bind-pose vertices/normals, 4-byte-padded triangle indices, per-corner UVs, per-skin triangle groups (`skin_tri_counts` + `skin_groups`), primary skeleton hierarchy + inverse bind matrices (`block_164`), `STGW` per-vertex blend-skinning weights, animation headers, LightWave HPB keyframe tracks + linear blend skinning (`skin_frame`), facial/lip-sync morph targets, and optional per-corner vertex colors.
 
 ### Renderer (`anox-viewer`)
 - [x] **Milestone 01 (`screenshots/01-zordos-flat-shaded.png`)** — Headless wgpu flat-shaded BSP geometry render.
@@ -27,6 +27,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [x] **Milestone 04 (`screenshots/04-zordos-with-model-in-scene.png`)** — `.md2` model placed inside a BSP room at a real entity origin (`place_on_floor` + BSP-verified `find_vantage` camera).
 - [x] **Milestone 05 (`screenshots/05-zordos-lightmapped.png`)** — Shelf-packed linear RGB BSP lightmap atlas + worldspawn/surface filtering (removes invisible `trigger`/`clip`/`SURF_NODRAW` walls).
 - [x] **Milestone 06 (`screenshots/06-zordos-populated.png`)** — Full populated map scene: resolves all map entities via `anox-entity` + `anox-mda` skin profiles (respecting `origin`, `angle`/`angles`, `scale`, `rgb` tinting) plus alpha cutout (`c.a < 0.5`) and `SURF_TRANS33`/`SURF_TRANS66` translucent glass rendering (71 entities rendered in Zordo's Gun Shop).
+- [x] **Milestone 07 (`screenshots/07-ctc-characters-in-scene.png`)** — Decoded `SMDL` (`.ctc`) geometry, multi-skin groups, skeleton hierarchy, and LightWave HPB linear blend skinning; rendered Anachronox's main party (Sly Boots, Stiletto Anyway, Grumpos Matavastros) in-pose inside populated Zordo's Gun Shop (and verified Dr. Rho Bowman, Boots, Grumpos, and Stiletto in isolation).
 
 ---
 
@@ -37,9 +38,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [ ] **Animated / procedural textures (`.atd`) & skyboxes** — Validate `anox-atd` against all `.atd` files across `TEXTURES.dat` (53), `GAMEFLOW.dat` (44), and `GRAPHICS.dat` (10), and resolve/render the ~1% currently-unresolved `.atd` map textures + skybox rendering for `SURF_SKY` faces.
 
 ### Character Models & Animation
-- [ ] **Finish `anox-ctc` (`SMDL`) geometry & animation decoding** — Decode vertex positions/UVs (`vertex_block_a`/`b`), triangle indices (`tri_block`, `section_c`), animation `frames`, and remaining opaque chunks (`block_164`, `block_g`, `section_h_i`, `names_and_data`), validated across all 140 `.ctc` files.
-- [ ] **Milestone 07 — Render a `.ctc` character model** — Render a main character/NPC (e.g. Boots, Stiletto, Zordo) in isolation and placed in a map scene, then hook up `.mda` head attachments/skin profiles (`anox-mda`).
-- [ ] **`.md2` & `.ctc` skeletal/keyframe animation** — Interpolate animation frames cleanly and verify multi-frame poses.
+- [ ] **`.mda` head attachments & `.ctc` animation playback/morphs** — Hook up `.mda` head attachments (`headtri`) and `.ctc` multi-frame animation sequence interpolation (pinning down `block_g.flags` / shared keyframe spans) plus facial/lip-sync morph blending (`morph_targets`).
 
 ---
 

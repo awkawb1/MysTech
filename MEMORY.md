@@ -104,6 +104,21 @@ entries once they're no longer relevant.
      to match Quake II's CW front-face winding and prevent double-blending
      both sides of glass panes). Visually verified on both `zordos.bsp`
      and `tubbys.bsp`.
+- **anox-ctc (`SMDL`) exploded bind poses & orientation**:
+  raw `vertex_block_a` vertices have `-Z` pointing up (matching
+  `inv_bind_matrix`'s `(-1, 1, -1)` diagonal) AND several main characters
+  (`grumpos\boots.ctc`, `grumpos\grumpos.ctc`, `rho\rho.ctc`) were authored
+  with LightWave "exploded" bind poses (neck/beard/legs pulled apart in
+  bind pose so weight falloff boxes wouldn't bleed). Caught immediately
+  by visually inspecting isolated renders (`boots_iso.png`, `grumpos_iso.png`,
+  `rho_iso.png`). Fixed by decoding the primary skeleton (`block_164` parent
+  index + 4×4 row-vector `inv_bind_matrix`) and LightWave HPB keyframe
+  tracks (`section_h_i`, skipping the optional leading LightWave Y-up root
+  track when `tracks == num_bones + 1`) and evaluating linear blend skinning
+  (`CtcModel::skin_frame(0)`), which snaps every character cleanly into
+  upright Z-up animated pose. Also discovered one retail vertex normal
+  (`objects\commbaseflare1.ctc` vertex 70) is `[NaN, NaN, NaN]` from the
+  exporter — guarded with face-normal fallback in `anox-viewer`.
 
 ## Environment quirks
 
@@ -157,19 +172,19 @@ entries once they're no longer relevant.
   (compressed) bytes, CRC-32 of the entry name, Adler-32 of decompressed
   bytes, the zlib stream's own trailing Adler-32 (both byte orders).
   Zero matches for all of them, on every entry. Exposed but unused.
-- **anox-ctc (`SMDL`/`.ctc`) still has real gaps**: `section_c`,
-  `section_h_i`, most of `stgw_chunk`'s and `names_and_data`'s internals,
-  and almost every individual field *within* the confirmed fixed-stride
-  records (`vertex_block_a/b`, `tri_block`, `block_164`, `block_g`,
-  `per_skin_extra`, most of `bones`, `frames`) remain undecoded - only
-  region boundaries/counts are confirmed for most of these. `section_c`
-  has a specific narrowed lead: `len == 2*tri_block.len()` for 107/140
-  files, off by exactly `+2` for the other 33. The `.mda`
-  `$BONE`/`$ANIP`/`$MRPH` cross-reference (a character's decoded `.mda`
-  blob vs. its `.ctc` bone data) was tried as a shortcut and didn't pan
-  out for the one case checked (`stiletto.mda`'s blob targets a
-  different base asset than `stiletto.ctc`) - worth retrying on a
-  character where the base asset actually matches.
+- **anox-ctc (`SMDL`/`.ctc`) remaining minor unknowns**: all rendering-critical
+  sections (`vertex_block_a/b`, `section_c` 4-byte-padded triangles,
+  `tri_block` UVs, `block_164` skeleton hierarchy + `inv_bind_matrix`,
+  `stgw_chunk` weights indexing `block_164`, `block_g` animation names,
+  `section_h_i` LightWave HPB keyframe tracks, `names_and_data` facial
+  morph targets, `per_skin_extra` skin triangle counts + groups, and
+  `frame_tail` per-corner vertex colors) are now decoded and validated
+  140/140. Still unconfirmed: rest-pose floats in `block_164[16..100]`,
+  exact semantics of `block_g.flags` / why `sum(anim.frame_count)` exceeds
+  `num_keyframes` in 59/140 files (likely shared/looped keyframe spans),
+  and the runtime role of the secondary vertex-pair `bones` records
+  (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
+  remains separate (targets `.md2` head-attachment rigs, not `.ctc`).
 - **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
   encoding (digit-first base64-style alphabet) was fully cracked and
   validated on 152/153 real blobs across 54 files - this one specific
@@ -268,7 +283,9 @@ entries once they're no longer relevant.
   numbered in milestone order (`01-` flat-shaded, `02-` textured, `03-`
   isolated model, `04-` model placed in a map scene, `05-` baked RGB BSP
   lightmaps + surface/submodel filtering, `06-` populated map scene with
-  `entity.dat`/`.mda` entities + alpha cutout & translucent glass) - swap a numbered
+  `entity.dat`/`.mda` entities + alpha cutout & translucent glass, `07-`
+  skeletally skinned `.ctc` party characters inside populated Zordo's Gun
+  Shop) - swap a numbered
   file in place when a better/more-representative example replaces an
   earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
   `barrel1.md2`) rather than accumulating every intermediate attempt.

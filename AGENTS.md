@@ -63,7 +63,7 @@ anox-adat   (ADAT archive container — everything else lives inside one of thes
   ├─ anox-entity (entity.dat classname-to-model table, inside MODELS.dat)
   ├─ anox-atd    (.atd procedural-texture defs, inside MODELS.dat)
   └─ anox-ctc    (.ctc / SMDL models, inside MODELS.dat)
-anox-viewer   (wgpu renderer; depends on anox-adat + anox-bsp + anox-md2 + anox-mda + anox-entity)
+anox-viewer   (wgpu renderer; depends on anox-adat + anox-bsp + anox-ctc + anox-md2 + anox-mda + anox-entity)
 ```
 
 Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't depend on `anox-adat` in the library itself (only as a `dev-dependency`, to pull real bytes for fixtures/tests). Callers are expected to extract bytes via `AdatArchive::extract` themselves and hand them to `parse`. This keeps each crate testable/usable independently of the container format.
@@ -96,20 +96,23 @@ Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't 
 
 ### anox-ctc — the other model format (SMDL)
 
-`.ctc` entries inside `MODELS.dat` (140 files, used for main characters/NPCs and "mystech" effects) are a **wholly proprietary** format with no Quake II lineage at all, unlike `.bsp`/`.md2` — magic `SMDL`, reverse-engineered the same way `ADAT` was (hex inspection, embedded-string cross-referencing, arithmetic validation across the full corpus). `CtcModel::parse(&[u8])` exposes a 144-byte header, a skins table, and several confirmed payload sections (vertex blocks, a triangle block, bone records with per-vertex blend-skinning weights, animation frames) via `CtcModel::sections`. Several sections remain genuinely undecoded (`section_c`, `section_h_i`, parts of `stgw_chunk`/`names_and_data`) — this is recorded precisely in the module docs rather than guessed at; don't assume silence means "solved."
+`.ctc` entries inside `MODELS.dat` (140 `version == 11` files, used for main characters/NPCs and "mystech" effects) are a **wholly proprietary** format with no Quake II lineage at all, unlike `.bsp`/`.md2` — magic `SMDL`, reverse-engineered from scratch and validated across all 140/140 real files. `CtcModel::parse(&[u8])` exposes both the raw payload sections (`CtcModel::sections`) and decoded accessors:
+- `vertices()` (`vertex_block_a`: `[pos: [f32; 3], normal: [f32; 3]]`), `triangles()` (`section_c` 4-byte-padded `u16` vertex indices + `tri_block` per-corner UVs + `skin_groups()` skin index), and optional `corner_colors()` (`frame_tail`).
+- `skeleton_bones()` (`block_164`: parent index, child count, 4×4 row-vector `inv_bind_matrix`), `vertex_weights` (`stgw_chunk`: `STGW` linear blend-skinning weights indexing into `skeleton_bones()`), `animations()` (`block_g`), `keyframe(i)` (`section_h_i`: LightWave HPB bone transforms), `skin_frame(i)` (evaluates upright Z-up linear blend skinning, collapsing LightWave "exploded" bind poses cleanly), and `morph_targets()` (`names_and_data` facial/lip-sync presets).
+- Remaining opaque pieces (rest-pose fields inside `block_164[16..100]`, exact `block_g.flags` / shared keyframe spans, secondary vertex-pair `bones` records, and the single `version == 8` outlier `npcs\rowdy.ctc_new`) are documented explicitly in `src/lib.rs`.
 
 ### anox-viewer — the renderer
 
 A headless (no window) wgpu renderer, used to visually verify the format parsers are actually correct — several real bugs (MD2 vertex decoding, model Z-pivot placement, entity-lump parsing, a naive camera landing inside wall geometry) were only caught by actually rendering output and looking at it, not by structural/unit tests alone. Key pieces:
 - `build_mesh`/`build_textured_mesh` turn a `BspFile`'s static worldspawn geometry (`world_face_range()`, skipping `SURF_NODRAW`/`SURF_SKY` and entity brush submodels) into a GPU vertex/index buffer, triangulating each face's edge loop as a fan. `build_textured_mesh` also shelf-packs all baked RGB BSP lightmaps into a linear `Rgba8Unorm` lightmap atlas (falling back to directional per-vertex lighting on unlit faces) and tags `SURF_TRANS33`/`SURF_TRANS66` draw batches for a separate backface-culled translucent pass (while opaque faces discard 32-bit alpha cutouts at `a < 0.5`).
-- `build_model_mesh` does the same for one `Md2Model` frame.
-- `load_textures_for_bsp`/`load_md2_skin` resolve texture/skin name references into real files inside `TEXTURES.dat`/`MODELS.dat` (forward-slash → backslash, case-insensitive, try `.tga`/`.png`/`.bmp` in that order) and decode them.
-- `load_map_entities` + `entity_transform` resolve all entities in a BSP via `anox-entity` and `anox-mda` skin profiles into `SceneModel` instances (respecting `origin`, Quake II `angle`/`angles`, `scale`, and `rgb` tinting), caching shared meshes and textures.
+- `build_model_mesh` builds one `Md2Model` frame; `build_ctc_meshes` / `build_ctc_meshes_at_frame` / `build_ctc_textured_mesh` skin a `CtcModel` at a given keyframe via `CtcModel::skin_frame` and split it into per-skin-group meshes.
+- `load_textures_for_bsp`/`load_md2_skin`/`load_ctc_skins` resolve texture/skin name references into real files inside `TEXTURES.dat`/`MODELS.dat` (forward-slash → backslash, case-insensitive, try `.tga`/`.png`/`.bmp` in that order; `.ctc` skins fall back to shortest matching basename across `MODELS.dat` for cross-directory references like `grumpos\boots.ctc` -> `boots\boots1.png`) and decode them.
+- `load_map_entities` + `entity_transform` resolve all `.md2`, `.mda`, and `.ctc` entities in a BSP via `anox-entity` and `anox-mda` skin profiles into `SceneModel` instances (respecting `origin`, Quake II `angle`/`angles`, `scale`, and `rgb` tinting), caching shared meshes and textures.
 - `place_on_floor` — an `.md2`'s local mesh pivot is not guaranteed to be at its own base; this aligns a model's lowest vertex to a target origin instead of translating its raw pivot there (confirmed necessary: a bare translation buried a real model underground, invisible behind the floor's depth buffer).
 - `find_vantage(bsp, target, min_distance)` — finds a camera eye position near `target` that's genuinely open space (via `BspFile::leaf_at`) with a clear sightline back to it, biased toward at least `min_distance` away so the object being framed isn't bigger than the gap to the nearest wall. A blind fixed-offset camera is not reliable — it has landed inside solid geometry in practice.
 - `render_headless`/`render_headless_textured`/`render_headless_scene`/`render_headless_models` (and `try_`-prefixed non-panicking variants) render to an off-screen texture and read back RGBA8 — no window/surface/`winit` involved, which is what makes this runnable without a live GUI session.
 
-`examples/render_headless.rs` is the main interactive entry point for trying this out: it can render a bare `.bsp` fixture, a full map + textures from a live `anoxdata/TEXTURES.dat`, a map + one `.md2` model, or a fully populated map via `--populate` (`--closeup` switches to an interior vantage point, and `--eye`/`--look-at` override camera placement directly). Read its module doc for exact flags.
+`examples/render_headless.rs` is the main interactive entry point for trying this out: it can render a bare `.bsp` fixture, a full map + textures from a live `anoxdata/TEXTURES.dat`, a map + one `.md2`/`.ctc` model (or isolated via `--model-only`), or a fully populated map via `--populate` (with optional `--place <model@x,y,z,yaw>`, `--frame N`, `--closeup`, `--eye`, and `--look-at`). Read its module doc for exact flags.
 
 ## Fixtures
 

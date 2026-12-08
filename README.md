@@ -16,8 +16,8 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-mda` | `.mda` model-attachment/skin-profile scripts (`MODELS.dat`) | Fully parsed, including a custom base64-like armor encoding, validated against all 138 real files |
 | `anox-entity` | `entity.dat` entity-to-model table (`MODELS.dat`) | Fully parsed (2,089 classname-to-model/defaults definitions), validated against retail `MODELS.dat` |
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`) | Fully parsed, validated against all 88 real files |
-| `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Header, skins table, and several payload sections confirmed against all 140 real files; some sections still genuinely undecoded (see `MEMORY.md`) |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (with alpha cutout and `SURF_TRANS33`/`SURF_TRANS66` translucent glass) plus full populated map scenes resolved via `entity.dat` and `.mda` skin profiles |
+| `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, and facial morph targets decoded and validated against all 140 real `version == 11` files |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped, textured static world geometry (with alpha cutout and translucent glass), populated `.md2`/`.mda`/`.ctc` map scenes, and skeletally skinned `.ctc` character models |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -33,6 +33,8 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | A `.md2` prop model rendered on its own | The same model placed in the map at a real `info_player_start` entity origin (flat-lit, before filtering trigger submodels) |
 | ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | ![Populated interior scene](screenshots/06-zordos-populated.png) |
 | Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | Full populated map scene: 71 entities resolved via `entity.dat`/`.mda` + `11-10-11` MD2 vertex precision + alpha cutout & translucent display glass |
+| ![Skinned CTC characters in scene](screenshots/07-ctc-characters-in-scene.png) | |
+| Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | |
 
 ## Building
 
