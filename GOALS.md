@@ -29,13 +29,14 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 - [x] **Milestone 06 (`screenshots/06-zordos-populated.png`)** — Full populated map scene: resolves all map entities via `anox-entity` + `anox-mda` skin profiles (respecting `origin`, `angle`/`angles`, `scale`, `rgb` tinting) plus alpha cutout (`c.a < 0.5`) and `SURF_TRANS33`/`SURF_TRANS66` translucent glass rendering (71 entities rendered in Zordo's Gun Shop).
 - [x] **Milestone 07 (`screenshots/07-ctc-characters-in-scene.png`)** — Decoded `SMDL` (`.ctc`) geometry, multi-skin groups, skeleton hierarchy, and LightWave HPB linear blend skinning; rendered Anachronox's main party (Sly Boots, Stiletto Anyway, Grumpos Matavastros) in-pose inside populated Zordo's Gun Shop (and verified Dr. Rho Bowman, Boots, Grumpos, and Stiletto in isolation).
 - [x] **Milestone 08 (`screenshots/08-onegate-skybox-submodels-atd.png`)** — Visible brush submodels (`func_wall`, `func_door`, `func_door_rotating`, etc. with real lightmaps and entity origins), 6-face cubemap skyboxes (`GRAPHICS.dat :: sky\<name>{rt,lf,bk,ft,up,dn}.*`, 68/68 maps resolved), and `.atd` procedural/animated map textures (`animation`, `interform`, `whitenoise`) rendered together in OneGate Shuttle Station (`onegatestn.bsp`).
+- [x] **Milestone 09 (`screenshots/09-ctc-animation-playback-and-morph.png`)** — `.ctc` multi-frame animation sequence playback and facial morph blending: `block_g.flags` confirmed as each sequence's 1-based absolute start keyframe index (`AnimationSeq::keyframe_range`, 1369/1374 real sequences across all 140 retail files), adjacent-keyframe interpolation (`skin_frame_interpolated`/`skin_at_sequence_time`, wrap-safe HPB angle lerp), and morph-target blending performed correctly in bind/rest space *before* skinning (`skin_at_sequence_time_morphed` - blending post-skin, the first implementation, mixes incompatible coordinate spaces and visibly breaks geometry). Rendered Sly Boots (`grumpos\boots.ctc`) mid-`talk_a` animation with the `1_Mouth_A` morph blended in, both in isolation and placed in Zordo's Gun Shop.
 
 ---
 
 ## Near-Term Goals (Next Up)
 
 ### Character Models & Animation
-- [ ] **`.mda` head attachments & `.ctc` animation playback/morphs** — Hook up `.mda` head attachments (`headtri`) and `.ctc` multi-frame animation sequence interpolation (pinning down `block_g.flags` / shared keyframe spans) plus facial/lip-sync morph blending (`morph_targets`).
+- [ ] **`.mda` head attachment** — `headtri`'s purpose is still unconfirmed. One real lead (a `"HEAD"`-tagged coordinate-frame-shaped record table inside `stiletto.mda`'s decoded `$BONE` blob) was investigated further but not resolved - see `anox-mda`'s module docs for exactly what was tried and ruled out (`headtri`'s own indices exceed `stiletto_dance.md2`'s vertex count, so they aren't even valid indices into the currently-resolved basemodel file). `.ctc` animation playback/morphs (the other half of the old combined goal) is now done - see Milestone 09.
 
 ---
 

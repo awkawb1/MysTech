@@ -147,6 +147,38 @@ entries once they're no longer relevant.
   upright Z-up animated pose. Also discovered one retail vertex normal
   (`objects\commbaseflare1.ctc` vertex 70) is `[NaN, NaN, NaN]` from the
   exporter — guarded with face-normal fallback in `anox-viewer`.
+- **anox-ctc: `block_g.flags` is the sequence's 1-based absolute start
+  keyframe index, not a bitmask or a shared-span marker**: validated by
+  testing `flags + frame_count <= num_keyframes + 1` across every sequence
+  in all 140 real files - holds for 1369/1374 (99.6%), with only 5 small
+  `mystech\*` particle-effect sequences (not characters) slightly over.
+  The old "`sum(frame_count) == num_keyframes`" hypothesis only
+  coincidentally held for 81/140 files where sequences happen to be
+  authored contiguously; it was never the real invariant, which explains
+  genuinely overlapping sequences (`grumpos\boots.ctc`'s
+  `lookl_a`/`lookl_b`/`lookl_c` ranges visibly overlap) and literal
+  duplicate sequence entries (three identical `walk_s` entries in the same
+  file) that broke the cumulative-sum model. See
+  `AnimationSeq::keyframe_range`.
+- **anox-ctc: morph target blending must happen in bind/rest space,
+  *before* skinning, not on already-skinned output**: a first
+  implementation blended a `MorphTarget`'s absolute target position
+  directly onto already-skinned (posed) vertices. This is wrong because
+  skinning applies a *different* transform per vertex (depending on that
+  vertex's bone weights) - mixing a rest-space target position into
+  world-space posed output visibly shot one affected vertex far from the
+  character's body (e.g. a 60+-unit-long stray "pole" hanging off
+  `grumpos\boots.ctc` when blending the `1_Mouth_A` morph onto an
+  animated frame). Fixed by blending the morph onto the bind-pose vertices
+  first (`CtcModel::apply_morph` on `self.vertices()`), then skinning the
+  *result* through the normal per-vertex bone weights - standard blend-
+  shape practice, and the only way every affected vertex still gets
+  skinned through its own correct transform. See
+  `CtcModel::skin_at_sequence_time_morphed`'s docs for the full
+  explanation. Caught by rendering and looking at the output, not by the
+  validation suite (which only checked numeric finite-ness/blend-amount,
+  not plausibility of the resulting silhouette) - another case for
+  "screenshots must actually be inspected," see "Workflow conventions."
 
 ## Environment quirks
 
@@ -207,12 +239,28 @@ entries once they're no longer relevant.
   `section_h_i` LightWave HPB keyframe tracks, `names_and_data` facial
   morph targets, `per_skin_extra` skin triangle counts + groups, and
   `frame_tail` per-corner vertex colors) are now decoded and validated
-  140/140. Still unconfirmed: rest-pose floats in `block_164[16..100]`,
-  exact semantics of `block_g.flags` / why `sum(anim.frame_count)` exceeds
-  `num_keyframes` in 59/140 files (likely shared/looped keyframe spans),
-  and the runtime role of the secondary vertex-pair `bones` records
+  140/140, and - as of the animation-playback work - `block_g.flags` is
+  now also resolved (see "Known bugs fixed": it's a 1-based start keyframe
+  index). Still unconfirmed: rest-pose floats in `block_164[16..100]`, and
+  the runtime role of the secondary vertex-pair `bones` records
   (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
-  remains separate (targets `.md2` head-attachment rigs, not `.ctc`).
+  remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
+  the `.mda` head-attachment entry below for what was found there.
+- **`.mda` `headtri`/head-attachment mechanism still unconfirmed**:
+  investigated further via `stiletto.mda`'s decoded `$BONE` blob, which
+  contains a `"HEAD"`-tagged table of 64-byte records each shaped like a
+  rigid coordinate frame (`[w=1,x,y,z]` point + three `[w=0,x,y,z]` basis
+  vectors), with values varying smoothly record-to-record - plausibly one
+  per animation frame of a precomputed head-attachment transform. Could
+  not confirm against `stiletto_dance.md2` (the `.mda`'s own `basemodel`):
+  its 455 frames / 364 vertices / 674 triangles don't match the ~594-595
+  record count, and `headtri`'s own indices (`633, 462, 482`) **exceed**
+  that file's 364 vertices - they aren't valid indices into the
+  currently-resolved basemodel at all. Either a version/resolution
+  mismatch or `headtri` indexes something other than the `.md2` directly.
+  See `anox-mda`'s module docs for the full writeup; a future attempt
+  should start by figuring out why `headtri` doesn't fit the resolved
+  basemodel before going further.
 - **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
   encoding (digit-first base64-style alphabet) was fully cracked and
   validated on 152/153 real blobs across 54 files - this one specific
