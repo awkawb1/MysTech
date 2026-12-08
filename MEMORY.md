@@ -226,6 +226,27 @@ entries once they're no longer relevant.
 
 ## Open / unverified
 
+- **`anox-ape` (`.ape` dialogue/script format) remaining unknowns**: the
+  core string encoding (see `GOALS.md`) is fully confirmed across all
+  137/137 real `GAMEFLOW.dat` files, but several things weren't pinned
+  down: (1) the file header's two values beyond their constant observed
+  values (`magic=317`, `field1=-1` - no other format in this project uses
+  317 as a magic, so this isn't a cross-reference to anything else known);
+  (2) a repeating ~48-byte binary sub-record appears between tag strings
+  in every dialogue block (observed 3x identically = 144 bytes in one
+  gap), containing what look like embedded `f32` values - plausibly
+  camera or timing data, not decoded at the field level; (3) no explicit
+  "number of player choices" field was found, so `ApeFile::dialogue_lines`
+  detects a block's end heuristically (next occurrence of a
+  non-empty/non-empty/`"left"`-or-`"right"` triple) rather than from a
+  confirmed count - this works on every sampled file but isn't proven
+  universal; (4) whether the 38 `.ape` files inside `BATTLE.dat` (as
+  opposed to the 137 in `GAMEFLOW.dat`, which is all that was checked)
+  use the identical format was not investigated. Checked against the
+  still-open `.mda` head-attachment mystery (see below) on the chance
+  dialogue data referenced a separate head model somewhere: it doesn't -
+  `.ape`'s `picture` field is a flat 2D UI portrait texture (`.pcx`), not
+  a 3D head mesh reference, so this didn't advance that question.
 - **ADAT directory `checksum` field**: algorithm unidentified despite
   exhausting every obvious hypothesis across the full 18,645-entry
   corpus - CRC-32 (IEEE) of decompressed bytes, CRC-32 of on-disk

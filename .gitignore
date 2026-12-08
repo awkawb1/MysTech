@@ -7,6 +7,7 @@ crates/anox-mda/tests/fixtures/*.mda
 crates/anox-atd/tests/fixtures/*.atd
 crates/anox-ctc/tests/fixtures/*.ctc
 crates/anox-ctc/tests/fixtures/*.ctc_new
+crates/anox-ape/tests/fixtures/*.ape
 crates/anox-viewer/tests/fixtures/textures/*.tga
 crates/anox-viewer/tests/fixtures/textures/*.png
 crates/anox-viewer/tests/fixtures/textures/*.bmp

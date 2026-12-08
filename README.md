@@ -17,6 +17,7 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-entity` | `entity.dat` entity-to-model table (`MODELS.dat`) | Fully parsed (2,089 classname-to-model/defaults definitions), validated against retail `MODELS.dat` |
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, `GRAPHICS.dat`) | Fully parsed (including `//` comments), validated against all 195 real files across all 4 archives |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, named animation sequences with adjacent-keyframe interpolation, and facial morph blending (in bind space, before skinning) decoded and validated against all 140 real `version == 11` files |
+| `anox-ape` | `.ape` dialogue/script format (`GAMEFLOW.dat`) | Reverse-engineered from scratch (no public spec): universal length-prefixed string encoding + best-effort dialogue-line grouping (speaker, text, portrait side, tags, picture, player choices), validated against all 137 real files (259,360 strings, 6,489 dialogue lines) |
 | `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped static world + visible brush submodels, 6-face cubemap skyboxes (`GRAPHICS.dat`), `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, and skeletally skinned `.ctc` character models |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
@@ -48,7 +49,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-entity`, `anox-atd`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
+Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-entity`, `anox-atd`, `anox-ape`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
 
 ## Trying it against real game data
 
