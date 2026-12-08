@@ -142,6 +142,40 @@
 //! never cleaned up, rather than a gap in the decoder. `decode()`
 //! reports this case as [`ArmorError::InvalidChar`] rather than
 //! guessing at a byte value.
+//!
+//! ## `headtri`/head-attachment investigation (inconclusive - a lead, not a resolution)
+//!
+//! `headtri`'s purpose (what separate head mesh it attaches, and how that
+//! mesh is referenced) is still unconfirmed. One real lead was followed
+//! further without reaching a conclusion: `stiletto\stiletto.mda`'s
+//! decoded `$BONE` blob (`basemodel = models/stiletto/stiletto_dance.md2`,
+//! `headtri = [633, 462, 482]`) contains, after a 20-byte opaque header, a
+//! `"HEAD"`-tagged 64-byte record followed by ~594 further 64-byte records.
+//! Each of those records decodes cleanly as four `[w: f32, x: f32, y: f32,
+//! z: f32]` quads - the first quad always `w = 1.0` (a homogeneous point)
+//! and the next three always `w = 0.0` (homogeneous vectors) - i.e. the
+//! shape of a rigid coordinate frame (one origin + three basis axes).
+//! Values change smoothly from one record to the next (e.g. record 0's
+//! `y ≈ 0.981` vs. record 4's `y ≈ 1.185`), consistent with one frame per
+//! some per-index animation table - a plausible fit for "the `headtri`
+//! triangle's rigid attachment frame, precomputed per animation frame so
+//! the engine doesn't need to re-derive it from the (bone-less) `.md2` at
+//! runtime."
+//!
+//! This could **not** be confirmed against `stiletto_dance.md2` itself:
+//! that file (as currently resolved from a live retail install) has 455
+//! frames, 364 vertices, and 674 triangles - none of which is ~594/595.
+//! More tellingly, `headtri`'s own indices (`633`, `462`, `482`) **exceed**
+//! `stiletto_dance.md2`'s vertex count (`364`) - they aren't even valid
+//! indices into this file. Either `headtri` indexes into a different/
+//! larger mesh than the one currently resolved by this crate's basemodel
+//! lookup (a version mismatch, a different file this name happens to also
+//! match, or a vertex space the `$BONE` blob's own data defines
+//! internally rather than referencing `.md2` at all), or there's a
+//! resolution bug in how `basemodel` paths get mapped to real `MODELS.dat`
+//! entries. Recorded here, unresolved, so a future attempt starts from
+//! this point rather than re-discovering the coordinate-frame pattern
+//! from scratch.
 
 use std::fmt;
 
