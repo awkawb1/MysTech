@@ -111,29 +111,26 @@
 //! | region | span | size formula | confirmed how |
 //! |---|---|---|---|
 //! | skins | `[144, s0)` | `num_skins * 64` | existing invariant, 140/140 |
-//! | `vertex_block_a` | `[s0, s1)` | `raw[5] * 24` | 140/140 |
-//! | `vertex_block_b` | `[s1, s2)` | `raw[5] * 24` | 140/140 (parallel array, same count as `a`) |
-//! | `section_c` | `[s2, s3)` | not decoded | only ~88% match to any single-field formula; exposed as raw bytes |
-//! | `tri_block` | `[s3, s4)` | `raw[6] * 8` | 140/140 (`raw[6] == raw[17]` whenever `raw[17] != 0`) |
-//! | `block_164` | `[s4, s5)` | `raw[11] * 164` | 140/140 |
-//! | `stgw_chunk` | `[s5, s6)` | not decoded | starts with its own 4-byte magic `b"STGW"` in every file checked (5/5 sampled, including non-character props) — a nested sub-format with its own self-describing length, not explained by any outer-header count |
-//! | `block_g` | `[s6, s7)` | `raw[10] * 24` | 140/140 |
-//! | `section_h_i` | `[s7, s9)` (skips the opaque `s8`) | not decoded | best single-field match only 46/140; genuinely unexplained |
-//! | `names_and_data` | `[s9, s10)` | not decoded | contains a short prefix of real NUL-terminated ASCII names (e.g. `stiletto\stiletto.ctc` has `1_Mouth_A`..`1_Mouth_I`, `1_MouthClosed`, `4_Expr_1`..`4_Expr_8`, matching Anachronox's known lip-sync/facial-expression tech referenced from `.mda`), followed by binary data that isn't further decoded. Size doesn't correlate with any header count — likely genuinely variable-length content, not a fixed-stride array. |
-//! | `per_skin_extra` | `[s11, s12)` | `raw[4] * 16` | 140/140 (same count as `num_skins`; `s11` is the physically-reordered entry described above) |
-//! | `bones` | `[s12, s13)` | `raw[15] * 28` | 140/140. See "`bones` record fields" below — two of its seven `u32`s are now decoded |
-//! | `frames` | `[s13, frame_end)`, `frame_end = s13 + raw[7]*40` | `raw[7] * 40` | 140/140 by total-size arithmetic. **Tested and refuted**: despite 40 bytes being exactly vanilla MD2's `scale(12)+translate(12)+name[16]` frame-header size, a sample record's trailing 16 bytes do **not** contain a clean padded ASCII name (checked by hand on `stiletto\stiletto.ctc`) — so this is NOT simply reused MD2 frame-header layout, just a same-sized record of undecoded fields |
-//! | `frame_tail` | `[frame_end, EOF)` | `raw[17] * 4` | 140/140; `frame_end + raw[17]*4 == section_table[15]` (file length) holds in every file, which is what makes `frame_end` trustworthy in place of the sometimes-bogus `section_table[14]` |
+//! | `vertex_block_a` | `[s0, s1)` | `raw[5] * 24` | 140/140 — `[position: [f32; 3], normal: [f32; 3]]` (all positions finite; normals unit or zero in 139/140, with 1 `NaN` normal vertex in `objects\commbaseflare1.ctc`) |
+//! | `vertex_block_b` | `[s1, s2)` | `raw[5] * 24` | 140/140 — byte-identical copy of `vertex_block_a` across all 140/140 retail files |
+//! | `section_c` | `[s2, s3)` | `((raw[6] * 2) + 3) & !3` | 140/140 — `raw[7]` triangles of `[u16; 3]` vertex indices (`raw[6] == 3 * raw[7]`, all `< raw[5]`), padded by 2 bytes to a 4-byte boundary whenever `raw[7]` is odd (107 exact + 33 `+2` = 140/140) |
+//! | `tri_block` | `[s3, s4)` | `raw[6] * 8` | 140/140 — per-triangle-corner `[u: f32, v: f32]` texture coordinates (3 per triangle, all finite) |
+//! | `block_164` | `[s4, s5)` | `raw[11] * 164` | 140/140 — skeletal bone hierarchy (`parent_1based: u32`, `child_count: u32`, rest lengths/offsets, and a 4×4 inverse bind matrix `[f32; 16]` at bytes `100..164`) |
+//! | `stgw_chunk` | `[s5, s6)` | `b"STGW"` + variable | 140/140 — per-vertex blend-skinning weights `[count: u32, (bone_index: u32, weight: f32) * count]`, with `bone_index < raw[11]` (`block_164.len()`) across all 140/140 files |
+//! | `block_g` | `[s6, s7)` | `raw[10] * 24` | 140/140 — named animation sequences (`[name: [u8; 16], flags: u32, frame_count: u32]`) |
+//! | `section_h_i` | `[s7, s9)` (skips opaque `s8`) | `raw[9] * tracks * 24` | 140/140 — keyframe bone transforms (`[translation: [f32; 3], rotation_deg: [f32; 3]]`), where `tracks` is `raw[11] + 1` (120/140 files, track 0 is root motion) or `raw[11]` (20/140 files, bones directly) |
+//! | `names_and_data` | `[s9, s11)` | `raw[12]` morph targets | 140/140 — facial/lip-sync morph targets: empty when `raw[12] == 0` (87/87); when `raw[12] > 0` (53/53 exact), `raw[12] * 32` header records (`name[16]`, `num_verts: u32`, reserved/exporter pointers) followed by each morph's `[vertex_indices: [u32; num_verts], positions: [[f32; 3]; num_verts]]` |
+//! | `per_skin_extra` | `[s11, s10)` + `[s10, s12)` | `raw[4] * 4 + raw[4] * 12` | 140/140 — `[s11..s10)` holds `skin_tri_counts: [u32; num_skins]` (sum == `raw[7]`, 140/140); `[s10..s12)` holds `num_skins` 12-byte group descriptors `[name: [u8; 8], end_tri_index: u32]` matching cumulative `skin_tri_counts` (140/140). This explains why `s11 < s10` in the table! |
+//! | `bones` | `[s12, s13)` | `raw[15] * 28` | 140/140 — secondary vertex-pair records (`vertex_a`, `vertex_b`, `reserved[8]`, `unknown[3]`), distinct from the primary `block_164` skeleton |
+//! | `frames` | `[s13, frame_end)`, `frame_end = s13 + raw[7]*40` | `raw[7] * 40` | 140/140 — per-triangle runtime/exporter struct slots, byte-identical across every triangle in all 140/140 files (leftover exporter memory, not animation frames) |
+//! | `frame_tail` | `[frame_end, EOF)` | `raw[17] * 4` | 140/140 — optional per-triangle-corner `[u8; 4]` vertex colors (`raw[17] == 0` or `raw[17] == raw[6]` in all 140/140 files) |
 //!
-//! Past the region boundaries above, two record-level internal layouts are
-//! now decoded (`bones`, and `stgw_chunk` via [`CtcModel::vertex_weights`])
-//! by cross-referencing against `vertex_block_a`'s own count and, for
-//! `stgw_chunk`, an exact byte-for-byte structural parse validated across
-//! the whole corpus (see below). The rest (`tri_block`, `block_164`,
-//! `block_g`, `per_skin_extra`, `frames`, `section_h_i`, `names_and_data`)
-//! remain undecoded at the individual-field level — see "What's NOT
-//! confirmed" below for exactly which, plus a documented near-miss on
-//! `section_c`.
+//! All core mesh geometry (`vertices`, `triangles` with per-corner UVs and
+//! per-skin group assignments, optional `corner_colors`), skeleton hierarchy
+//! (`skeleton_bones`), per-vertex skinning weights (`vertex_weights`),
+//! animation headers (`animations`), keyframe bone transforms (`keyframe`),
+//! and facial morph targets (`morph_targets`) are now decoded and exposed via
+//! typed methods on [`CtcModel`].
 //!
 //! ## `bones` record fields (confirmed: 2 of 7 `u32`s, across 139/140 real
 //! character files with a nonempty `bones` array)
@@ -200,41 +197,12 @@
 //! every `version == 11` file); it would only be `None` if a future file
 //! outside this corpus doesn't match the structure.
 //!
-//! `bone_index` above was checked only for a plausible range (no more
-//! than 32 influences per vertex, each weight in `[0, 1.0001]`) - it was
-//! *not* independently bound-checked against `bones.len()` or
-//! `vertex_block_a.len()` in the shipped parser, because doing so turned
-//! out to reject real files for no good reason: an earlier, more
-//! conservative version of this check required `bone_index < bones.len()`,
-//! which incorrectly rejected two real files that have zero `bones`
-//! entirely - `mystech\hexaura_inner.ctc` and `_outer.ctc` - even though
-//! their `stgw_chunk` parses and sums correctly under the looser check
-//! this crate actually ships. So `bone_index`'s exact target (the `bones`
-//! array vs. something else) remains unconfirmed - only the structural
-//! parse and the weight-sum-to-1 invariant are.
-//!
-//! ## `section_c` — a documented near-miss, not a confirmed decode
-//!
-//! `section_c.len() == 2 * tri_block.len()` holds exactly for 107 of 140
-//! real files (and the values, read as `u16` LE, fall in a plausible small
-//! range — e.g. `0..363` for `stiletto.ctc` against its 364-entry
-//! `vertex_block_a`, suggesting a per-triangle vertex/material/smoothing-
-//! group index). The other 33 files are off by **exactly** `+2` bytes
-//! (never any other amount), e.g. `grumpos\grumpos.ctc` has
-//! `section_c.len() == 4052` against an expected `4050`. This precise,
-//! constant discrepancy is a solid lead (a 1-entry/2-byte header, or an
-//! extra trailing record present in some files but not others) but was not
-//! resolved — documented here rather than guessed at further.
-//!
-//! `stgw_chunk`'s own bytes `4..8` (right after the `"STGW"` magic, before
-//! the per-vertex entries) were seen as small integers like `2`, possibly
-//! a version or stride field, but were not decoded — the per-vertex parse
-//! above starts right after `stgw_chunk[4..8)` is consumed as part of the
-//! first entry's own `count` field, so this doesn't affect that parse's
-//! correctness, only whether those 4 bytes mean anything on their own.
-//!
-//! `section_h_i` and `names_and_data` (beyond its name-string prefix) were
-//! not further decoded.
+//! `bone_index` above is now **confirmed** to index into the primary skeleton
+//! (`block_164`, length `raw[11]`): `bone_index < block_164.len()` holds for
+//! every single influence across all **140/140** real `version == 11` files
+//! (including `mystech\hexaura_inner.ctc` and `_outer.ctc`, which have 0
+//! secondary `bones` records at `raw[15]` but nonzero `block_164` skeleton
+//! bones at `raw[11]`).
 //!
 //! # What's NOT confirmed / explicitly out of scope
 //!
@@ -242,13 +210,20 @@
 //!   it in the retail data) uses a different header layout entirely — its
 //!   skins table is not at a fixed byte 144, and this crate does not parse
 //!   it. [`CtcModel::parse`] returns [`CtcError::UnsupportedVersion`] for it.
-//! - `tri_block`, `block_164`, `block_g`, `per_skin_extra`, and `frames`:
-//!   record size and count confirmed, no individual field decoded.
-//! - `section_c` (see the documented near-miss above), `section_h_i`, and
-//!   `names_and_data` (beyond its name-string prefix) have no confirmed
-//!   internal structure at all, just confirmed byte ranges.
-//! - Most of [`CtcHeader::raw`]'s unlabeled fields: real counts, but
-//!   unconfirmed which count means what beyond the ones named above.
+//! - Inside `block_164` (skeleton bones), bytes `16..100` contain bone rest
+//!   offsets/lengths/angles that are partially observed (`f[8]` matches child
+//!   rest offset `f[5]`) but not yet evaluated into a full forward-kinematics
+//!   animation evaluator (only `parent`, `child_count`, and the 4×4
+//!   `inv_bind_matrix` at bytes `100..164` are named; raw bytes are kept for
+//!   forward use).
+//! - Inside `block_g` (animation sequences), `sum(frame_count)` matches
+//!   `raw[9]` (`num_keyframes`) in 81/140 files and exceeds it in the other 59
+//!   (where sequences appear to share/reuse keyframe spans or `flags` encodes
+//!   playback/looping metadata not yet pinned down).
+//! - Secondary `bones` records (`raw[15] * 28`) have confirmed vertex-pair
+//!   indices (`vertex_a`, `vertex_b`) but their exact runtime role (e.g.
+//!   secondary motion/cloth/edge constraints) and trailing 3 floats remain
+//!   unconfirmed.
 //! - A cross-reference against `anox-mda`'s decoded `$BONE`/`$ANIP`/`$MRPH`
 //!   armor blobs (three real characters — `fatima`, `mystech\hexaura`, and
 //!   `stiletto` — have both a `.ctc` and a `.mda` with these blobs) was
@@ -320,6 +295,69 @@ pub struct CtcModel {
 pub struct BoneWeight {
     pub bone_index: u32,
     pub weight: f32,
+}
+
+/// One decoded bind-pose vertex from `vertex_block_a` (`[pos: [f32; 3], normal: [f32; 3]]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CtcVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+}
+
+/// One decoded triangle with vertex indices into [`CtcModel::vertices`],
+/// per-corner UV texture coordinates, and the assigned skin index into
+/// [`CtcModel::skins`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CtcTriangle {
+    pub vertex_indices: [u16; 3],
+    pub uvs: [[f32; 2]; 3],
+    pub skin_index: usize,
+}
+
+/// One skin-assigned triangle range decoded from `per_skin_extra` (`[s11..s10)` + `[s10..s12)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkinGroup {
+    pub name: String,
+    pub skin_index: usize,
+    pub first_triangle: usize,
+    pub triangle_count: usize,
+}
+
+/// One decoded primary skeleton bone from `block_164` (`raw[11]` entries).
+#[derive(Debug, Clone)]
+pub struct SkeletonBone {
+    /// Zero-based parent bone index (`None` for the root bone, whose on-disk
+    /// 1-based parent field is `0`).
+    pub parent: Option<usize>,
+    /// Number of direct children of this bone in the skeleton hierarchy.
+    pub child_count: u32,
+    /// 4×4 inverse bind matrix stored at bytes `100..164` of the 164-byte record.
+    pub inv_bind_matrix: [f32; 16],
+    /// Raw 164-byte record preserved for undecoded rest-pose fields.
+    pub raw: [u8; 164],
+}
+
+/// One named animation sequence header from `block_g` (`raw[10]` entries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimationSeq {
+    pub name: String,
+    pub flags: u32,
+    pub frame_count: u32,
+}
+
+/// One bone/root transform sample in a keyframe (`section_h_i`, 24 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyframeTransform {
+    pub translation: [f32; 3],
+    pub rotation_deg: [f32; 3],
+}
+
+/// One facial/lip-sync morph target decoded from `names_and_data` (`[s9..s11)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphTarget {
+    pub name: String,
+    pub vertex_indices: Vec<u32>,
+    pub positions: Vec<[f32; 3]>,
 }
 
 /// The `.ctc` payload subdivided into its confirmed regions. See the
@@ -443,6 +481,19 @@ fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
 }
 
+fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
+}
+
+fn read_f32_le(buf: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+}
+
+fn read_cstr(slot: &[u8]) -> String {
+    let nul = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
+    String::from_utf8_lossy(&slot[..nul]).into_owned()
+}
+
 /// Slices `data[start..end)` and errors (rather than panicking) if the
 /// range is backwards or out of bounds — secondary sections are not as
 /// rock-solid-confirmed as the core container, so malformed-looking real
@@ -524,6 +575,341 @@ impl CtcModel {
             vertex_weights,
         })
     }
+
+    /// Number of triangles in this model (`header.raw[7]`).
+    pub fn num_triangles(&self) -> usize {
+        self.header.raw[7] as usize
+    }
+
+    /// Number of keyframes stored in `sections.section_h_i` (`header.raw[9]`).
+    pub fn num_keyframes(&self) -> usize {
+        self.header.raw[9] as usize
+    }
+
+    /// Decodes all bind-pose vertices (position + normal) from `sections.vertex_block_a`.
+    pub fn vertices(&self) -> Vec<CtcVertex> {
+        self.sections
+            .vertex_block_a
+            .iter()
+            .map(|b| CtcVertex {
+                position: [read_f32_le(b, 0), read_f32_le(b, 4), read_f32_le(b, 8)],
+                normal: [read_f32_le(b, 12), read_f32_le(b, 16), read_f32_le(b, 20)],
+            })
+            .collect()
+    }
+
+    /// Decodes the per-skin triangle ranges from `sections.per_skin_extra`
+    /// (`[s11..s10)` triangle counts + `[s10..s12)` 12-byte group headers).
+    pub fn skin_groups(&self) -> Vec<SkinGroup> {
+        let num_skins = self.skins.len();
+        let flat: Vec<u8> = self.sections.per_skin_extra.iter().flatten().copied().collect();
+        if flat.len() != num_skins * 16 {
+            return Vec::new();
+        }
+        let counts_bytes = &flat[..num_skins * 4];
+        let groups_bytes = &flat[num_skins * 4..];
+
+        let mut out = Vec::with_capacity(num_skins);
+        let mut cursor = 0usize;
+        for i in 0..num_skins {
+            let count = read_u32_le(counts_bytes, i * 4) as usize;
+            let grp = &groups_bytes[i * 12..(i + 1) * 12];
+            let name = read_cstr(&grp[..8]);
+            out.push(SkinGroup { name, skin_index: i, first_triangle: cursor, triangle_count: count });
+            cursor += count;
+        }
+        out
+    }
+
+    /// Decodes all triangles (`section_c` vertex indices + `tri_block` per-corner
+    /// UVs + `skin_groups` skin index assignment).
+    pub fn triangles(&self) -> Vec<CtcTriangle> {
+        let num_tris = self.num_triangles();
+        let groups = self.skin_groups();
+        let mut skin_for_tri = vec![0usize; num_tris];
+        for g in &groups {
+            let end = (g.first_triangle + g.triangle_count).min(num_tris);
+            for slot in &mut skin_for_tri[g.first_triangle..end] {
+                *slot = g.skin_index;
+            }
+        }
+
+        let mut out = Vec::with_capacity(num_tris);
+        for (t, &skin_index) in skin_for_tri.iter().enumerate() {
+            let c0 = t * 3;
+            let v0 = read_u16_le(&self.sections.section_c, c0 * 2);
+            let v1 = read_u16_le(&self.sections.section_c, (c0 + 1) * 2);
+            let v2 = read_u16_le(&self.sections.section_c, (c0 + 2) * 2);
+
+            let uv = |corner: usize| {
+                let b = &self.sections.tri_block[corner];
+                [read_f32_le(b, 0), read_f32_le(b, 4)]
+            };
+
+            out.push(CtcTriangle {
+                vertex_indices: [v0, v1, v2],
+                uvs: [uv(c0), uv(c0 + 1), uv(c0 + 2)],
+                skin_index,
+            });
+        }
+        out
+    }
+
+    /// Decodes the primary skeletal bone hierarchy from `sections.block_164`.
+    pub fn skeleton_bones(&self) -> Vec<SkeletonBone> {
+        self.sections
+            .block_164
+            .iter()
+            .map(|b| {
+                let parent_1based = read_u32_le(b, 0) as usize;
+                let parent = if parent_1based == 0 { None } else { Some(parent_1based - 1) };
+                let child_count = read_u32_le(b, 4);
+                let mut inv_bind_matrix = [0.0f32; 16];
+                for (i, slot) in inv_bind_matrix.iter_mut().enumerate() {
+                    *slot = read_f32_le(b, 100 + i * 4);
+                }
+                SkeletonBone { parent, child_count, inv_bind_matrix, raw: *b }
+            })
+            .collect()
+    }
+
+    /// Decodes all named animation sequence headers from `sections.block_g`.
+    pub fn animations(&self) -> Vec<AnimationSeq> {
+        self.sections
+            .block_g
+            .iter()
+            .map(|b| AnimationSeq {
+                name: read_cstr(&b[..16]),
+                flags: read_u32_le(b, 16),
+                frame_count: read_u32_le(b, 20),
+            })
+            .collect()
+    }
+
+    /// Number of 24-byte transform tracks per keyframe in `sections.section_h_i`:
+    /// either `skeleton_bones.len() + 1` (track 0 is root motion, 120/140 retail
+    /// files) or `skeleton_bones.len()` (bones directly, 20/140 retail files).
+    pub fn keyframe_tracks_per_frame(&self) -> usize {
+        let kf = self.num_keyframes();
+        if kf == 0 {
+            return 0;
+        }
+        self.sections.section_h_i.len() / (kf * 24)
+    }
+
+    /// Returns all transform tracks for `frame_index` (`0..self.num_keyframes()`).
+    pub fn keyframe(&self, frame_index: usize) -> Option<Vec<KeyframeTransform>> {
+        let kf = self.num_keyframes();
+        let tracks = self.keyframe_tracks_per_frame();
+        if frame_index >= kf || tracks == 0 {
+            return None;
+        }
+        let base = frame_index * tracks * 24;
+        let end = base + tracks * 24;
+        let slice = self.sections.section_h_i.get(base..end)?;
+        let mut out = Vec::with_capacity(tracks);
+        for t in 0..tracks {
+            let b = &slice[t * 24..(t + 1) * 24];
+            out.push(KeyframeTransform {
+                translation: [read_f32_le(b, 0), read_f32_le(b, 4), read_f32_le(b, 8)],
+                rotation_deg: [read_f32_le(b, 12), read_f32_le(b, 16), read_f32_le(b, 20)],
+            });
+        }
+        Some(out)
+    }
+
+    /// Decodes all facial/lip-sync morph targets from `sections.names_and_data`.
+    pub fn morph_targets(&self) -> Vec<MorphTarget> {
+        let num_morphs = self.header.raw[12] as usize;
+        if num_morphs == 0 {
+            return Vec::new();
+        }
+        let data = &self.sections.names_and_data;
+        if data.len() < num_morphs * 32 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(num_morphs);
+        let mut body_off = num_morphs * 32;
+        for i in 0..num_morphs {
+            let h = &data[i * 32..(i + 1) * 32];
+            let name = read_cstr(&h[..16]);
+            let count = read_u32_le(h, 16) as usize;
+            let needed = count * 16;
+            if body_off + needed > data.len() {
+                break;
+            }
+            let body = &data[body_off..body_off + needed];
+            let mut vertex_indices = Vec::with_capacity(count);
+            for k in 0..count {
+                vertex_indices.push(read_u32_le(body, k * 4));
+            }
+            let pos_base = count * 4;
+            let mut positions = Vec::with_capacity(count);
+            for k in 0..count {
+                let p = pos_base + k * 12;
+                positions.push([read_f32_le(body, p), read_f32_le(body, p + 4), read_f32_le(body, p + 8)]);
+            }
+            out.push(MorphTarget { name, vertex_indices, positions });
+            body_off += needed;
+        }
+        out
+    }
+
+    /// Optional per-triangle-corner RGBA/BGRA vertex colors (`sections.frame_tail`),
+    /// present when `header.raw[17] == 3 * num_triangles()` (`None` when empty).
+    pub fn corner_colors(&self) -> Option<Vec<[u8; 4]>> {
+        if self.sections.frame_tail.is_empty() {
+            None
+        } else {
+            Some(self.sections.frame_tail.clone())
+        }
+    }
+
+    /// Evaluates linear blend skinning for `frame_index` (`0..self.num_keyframes()`),
+    /// returning skinned vertices (positions + normals) in upright Z-up model space.
+    ///
+    /// Uses the `skeleton_bones()` hierarchy and `inv_bind_matrix`, `vertex_weights`
+    /// (`STGW`), and `keyframe(frame_index)` LightWave HPB bone transforms (skipping
+    /// the optional leading LightWave Y-up root track when `tracks == num_bones + 1`
+    /// so both `tracks == num_bones` and `tracks == num_bones + 1` models evaluate
+    /// directly in Z-up character space).
+    ///
+    /// Returns `None` if `frame_index` is out of range, `vertex_weights` is missing,
+    /// or the model has no skeleton bones.
+    pub fn skin_frame(&self, frame_index: usize) -> Option<Vec<CtcVertex>> {
+        let weights = self.vertex_weights.as_ref()?;
+        let bones = self.skeleton_bones();
+        if bones.is_empty() {
+            return None;
+        }
+        let kf_tracks = self.keyframe(frame_index)?;
+        let nb = bones.len();
+        if kf_tracks.len() < nb {
+            return None;
+        }
+        // When `kf_tracks.len() == nb + 1` (120/140 retail files), track 0 is
+        // the LightWave scene root node (typically pitch -90° for Y-up); the
+        // trailing `nb` tracks are bones `0..nb` directly in Z-up space.
+        let track_offset = kf_tracks.len() - nb;
+
+        let mut world = vec![[[0.0f32; 4]; 4]; nb];
+        let mut computed = vec![false; nb];
+
+        // Resolve in topological order (parents may occasionally appear after
+        // children, though in practice most skeletons are parent-first).
+        let mut remaining = nb;
+        while remaining > 0 {
+            let mut progressed = false;
+            for i in 0..nb {
+                if computed[i] {
+                    continue;
+                }
+                let parent_ready = bones[i].parent.is_none_or(|p| p < nb && computed[p]);
+                if !parent_ready {
+                    continue;
+                }
+                let t = kf_tracks[track_offset + i];
+                let local = hpb_translation_matrix(t.translation, t.rotation_deg);
+                world[i] = match bones[i].parent {
+                    Some(p) if p < nb => mat4_mul(&local, &world[p]),
+                    _ => local,
+                };
+                computed[i] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+            if !progressed {
+                return None;
+            }
+        }
+
+        let skin_mats: Vec<[[f32; 4]; 4]> = (0..nb)
+            .map(|i| {
+                let m = &bones[i].inv_bind_matrix;
+                let inv_bind = [
+                    [m[0], m[1], m[2], m[3]],
+                    [m[4], m[5], m[6], m[7]],
+                    [m[8], m[9], m[10], m[11]],
+                    [m[12], m[13], m[14], m[15]],
+                ];
+                mat4_mul(&inv_bind, &world[i])
+            })
+            .collect();
+
+        let bind_verts = self.vertices();
+        let mut out = Vec::with_capacity(bind_verts.len());
+        for (vi, v) in bind_verts.iter().enumerate() {
+            let ws = &weights[vi];
+            if ws.is_empty() {
+                out.push(CtcVertex {
+                    position: [-v.position[0], v.position[1], -v.position[2]],
+                    normal: [-v.normal[0], v.normal[1], -v.normal[2]],
+                });
+                continue;
+            }
+            let mut pos = [0.0f32; 3];
+            let mut norm = [0.0f32; 3];
+            for bw in ws {
+                let Some(m) = skin_mats.get(bw.bone_index as usize) else { continue };
+                let tp = mat4_mul_point(v.position, m);
+                let tn = mat4_mul_vec(v.normal, m);
+                for k in 0..3 {
+                    pos[k] += tp[k] * bw.weight;
+                    norm[k] += tn[k] * bw.weight;
+                }
+            }
+            let nlen = (norm[0] * norm[0] + norm[1] * norm[1] + norm[2] * norm[2]).sqrt();
+            if nlen > 1e-6 && nlen.is_finite() {
+                norm = [norm[0] / nlen, norm[1] / nlen, norm[2] / nlen];
+            }
+            out.push(CtcVertex { position: pos, normal: norm });
+        }
+        Some(out)
+    }
+}
+
+fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    out
+}
+
+fn mat4_mul_point(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0] + m[3][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1] + m[3][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2] + m[3][2],
+    ]
+}
+
+fn mat4_mul_vec(v: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
+    ]
+}
+
+/// Builds a row-vector LightWave HPB (Heading-Y, Pitch-X, Bank-Z) transform
+/// matrix `R_bank(b) * R_pitch(p) * R_heading(h)` with translation in row 3.
+fn hpb_translation_matrix(t: [f32; 3], rot_deg: [f32; 3]) -> [[f32; 4]; 4] {
+    let (sh, ch) = rot_deg[0].to_radians().sin_cos();
+    let (sp, cp) = rot_deg[1].to_radians().sin_cos();
+    let (sb, cb) = rot_deg[2].to_radians().sin_cos();
+
+    let rh = [[ch, 0.0, -sh, 0.0], [0.0, 1.0, 0.0, 0.0], [sh, 0.0, ch, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rp = [[1.0, 0.0, 0.0, 0.0], [0.0, cp, sp, 0.0], [0.0, -sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rb = [[cb, sb, 0.0, 0.0], [-sb, cb, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+    let mut m = mat4_mul(&mat4_mul(&rb, &rp), &rh);
+    m[3][0] = t[0];
+    m[3][1] = t[1];
+    m[3][2] = t[2];
+    m
 }
 
 /// Attempts the `stgw_chunk` per-vertex blend-weight parse described in the
@@ -579,16 +965,22 @@ fn parse_sections(data: &[u8], raw: &[u32; 19], st: &[u32; SECTION_TABLE_LEN]) -
     let vertex_block_b = as_records(slice_range(data, s(1), s(2), "vertex_block_b")?, r(5), "vertex_block_b")?;
     let section_c = slice_range(data, s(2), s(3), "section_c")?.to_vec();
     let tri_block = as_records(slice_range(data, s(3), s(4), "tri_block")?, r(6), "tri_block")?;
+    if r(6) != r(7) * 3 {
+        return Err(CtcError::InvariantViolation("raw[6] != 3 * raw[7]"));
+    }
+    let expected_sc_len = (r(6) * 2 + 3) & !3;
+    if section_c.len() != expected_sc_len {
+        return Err(CtcError::InvariantViolation("section_c length != 4-byte-padded 2*raw[6]"));
+    }
     let block_164 = as_records(slice_range(data, s(4), s(5), "block_164")?, r(11), "block_164")?;
     let stgw_chunk = slice_range(data, s(5), s(6), "stgw_chunk")?.to_vec();
     let block_g = as_records(slice_range(data, s(6), s(7), "block_g")?, r(10), "block_g")?;
     // section_table[8] is opaque/uninitialized (see module docs) - skip it
     // entirely and span straight from entry 7 to entry 9.
     let section_h_i = slice_range(data, s(7), s(9), "section_h_i")?.to_vec();
-    let names_and_data = slice_range(data, s(9), s(10), "names_and_data")?.to_vec();
-    // section_table[11] is a real offset but physically precedes entry 10
-    // (see module docs) - it's only used as this section's start, not
-    // exposed as an independent boundary.
+    // [s9..s11) holds morph targets (names_and_data); [s11..s10) holds
+    // skin_tri_counts (num_skins * 4); [s10..s12) holds skin_groups (num_skins * 12).
+    let names_and_data = slice_range(data, s(9), s(11), "names_and_data")?.to_vec();
     let per_skin_extra = as_records(slice_range(data, s(11), s(12), "per_skin_extra")?, r(4), "per_skin_extra")?;
     let bones: Vec<[u8; 28]> = as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
     let bones: Vec<BoneRecord> = bones.iter().map(BoneRecord::from_bytes).collect();

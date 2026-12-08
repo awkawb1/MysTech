@@ -157,3 +157,100 @@ fn all_section_arrays_agree_with_their_header_counts() {
         assert_eq!(model.sections.frame_tail.len(), raw[17] as usize, "{name}");
     }
 }
+
+#[test]
+fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
+    let data = fixture("stiletto.ctc");
+    let model = CtcModel::parse(&data).unwrap();
+
+    let verts = model.vertices();
+    assert_eq!(verts.len(), 364);
+    for v in &verts {
+        assert!(v.position.iter().all(|c| c.is_finite()));
+        let nl = (v.normal[0].powi(2) + v.normal[1].powi(2) + v.normal[2].powi(2)).sqrt();
+        assert!((nl - 1.0).abs() < 1e-3, "expected unit normal, got len={nl}");
+    }
+
+    let groups = model.skin_groups();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "Hair");
+    assert_eq!(groups[0].first_triangle, 0);
+    assert_eq!(groups[0].triangle_count, 31);
+    assert_eq!(groups[1].name, "Auto_2");
+    assert_eq!(groups[1].first_triangle, 31);
+    assert_eq!(groups[1].triangle_count, 643);
+
+    let tris = model.triangles();
+    assert_eq!(tris.len(), 674);
+    assert_eq!(tris[0].skin_index, 0);
+    assert_eq!(tris[30].skin_index, 0);
+    assert_eq!(tris[31].skin_index, 1);
+    assert_eq!(tris[673].skin_index, 1);
+    for t in &tris {
+        assert!(t.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len()));
+        assert!(t.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite()));
+    }
+
+    let skel = model.skeleton_bones();
+    assert_eq!(skel.len(), 39);
+    assert_eq!(skel[0].parent, None);
+    assert_eq!(skel[1].parent, Some(0));
+    let weights = model.vertex_weights.as_ref().unwrap();
+    assert!(weights.iter().flatten().all(|bw| (bw.bone_index as usize) < skel.len()));
+
+    let anims = model.animations();
+    assert_eq!(anims.len(), 36);
+    assert_eq!(anims[0].name, "amb_a");
+    assert_eq!(anims[0].frame_count, 27);
+    assert_eq!(model.num_keyframes(), 602);
+    assert_eq!(model.keyframe_tracks_per_frame(), 40);
+    let kf0 = model.keyframe(0).unwrap();
+    assert_eq!(kf0.len(), 40);
+
+    let morphs = model.morph_targets();
+    assert_eq!(morphs.len(), 18);
+    assert_eq!(morphs[0].name, "1_Mouth_A");
+    assert_eq!(morphs[0].vertex_indices.len(), 45);
+    assert_eq!(morphs[0].positions.len(), 45);
+    assert!(morphs[0].vertex_indices.iter().all(|&vi| (vi as usize) < verts.len()));
+    assert!(model.corner_colors().is_none());
+}
+
+#[test]
+fn backdrop_a_decoded_triangles_and_corner_colors() {
+    let data = fixture("backdrop_a.ctc");
+    let model = CtcModel::parse(&data).unwrap();
+    assert_eq!(model.vertices().len(), 24);
+    assert_eq!(model.triangles().len(), 18);
+    let groups = model.skin_groups();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups.iter().map(|g| g.triangle_count).sum::<usize>(), 18);
+    let colors = model.corner_colors().expect("backdrop_a has per-corner colors");
+    assert_eq!(colors.len(), 54);
+    assert!(model.morph_targets().is_empty());
+}
+
+#[test]
+fn stiletto_skin_frame_produces_upright_finite_character_pose() {
+    let data = fixture("stiletto.ctc");
+    let model = CtcModel::parse(&data).unwrap();
+
+    for frame in [0usize, 10, model.num_keyframes() - 1] {
+        let skinned = model.skin_frame(frame).expect("skin_frame should succeed");
+        assert_eq!(skinned.len(), 364);
+        let mut min_z = f32::MAX;
+        let mut max_z = f32::MIN;
+        for v in &skinned {
+            assert!(v.position.iter().all(|c| c.is_finite()), "frame {frame} non-finite pos");
+            assert!(v.normal.iter().all(|c| c.is_finite()), "frame {frame} non-finite normal");
+            min_z = min_z.min(v.position[2]);
+            max_z = max_z.max(v.position[2]);
+        }
+        let height = max_z - min_z;
+        assert!(
+            (40.0..=90.0).contains(&height),
+            "frame {frame} expected plausible upright character height, got {height:.2} (Z={min_z:.2}..{max_z:.2})"
+        );
+    }
+    assert!(model.skin_frame(model.num_keyframes()).is_none());
+}

@@ -36,6 +36,11 @@ fn main() -> ExitCode {
     let mut section_c_exact_match = 0u64;
     let mut section_c_off_by_2 = 0u64;
     let mut section_c_other_mismatch = 0u64;
+    let mut geometry_ok = 0u64;
+    let mut skeleton_ok = 0u64;
+    let mut keyframes_ok = 0u64;
+    let mut morphs_ok = 0u64;
+    let mut skinning_ok = 0u64;
 
     for name in &names {
         let data = archive.extract(name).expect("extract entry");
@@ -97,6 +102,72 @@ fn main() -> ExitCode {
                     n if n == expected_section_c + 2 => section_c_off_by_2 += 1,
                     _ => section_c_other_mismatch += 1,
                 }
+
+                // Geometry: vertices, triangles, UVs, skin groups
+                let verts = model.vertices();
+                let tris = model.triangles();
+                let groups = model.skin_groups();
+                let skin_sum: usize = groups.iter().map(|g| g.triangle_count).sum();
+                let tris_valid = tris.len() == model.num_triangles()
+                    && skin_sum == tris.len()
+                    && tris.iter().all(|t| {
+                        t.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len())
+                            && t.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite())
+                            && t.skin_index < model.skins.len()
+                    });
+                if tris_valid && verts.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                    geometry_ok += 1;
+                } else {
+                    println!("{name}: GEOMETRY CHECK FAILED");
+                }
+
+                // Skeleton + STGW bone_index bounds
+                let skel = model.skeleton_bones();
+                let parents_valid = skel.iter().all(|b| b.parent.is_none_or(|p| p < skel.len()));
+                let stgw_in_skel = model
+                    .vertex_weights
+                    .as_ref()
+                    .is_some_and(|ws| ws.iter().flatten().all(|bw| (bw.bone_index as usize) < skel.len()));
+                if parents_valid && stgw_in_skel {
+                    skeleton_ok += 1;
+                } else {
+                    println!("{name}: SKELETON CHECK FAILED (parents_valid={parents_valid} stgw_in_skel={stgw_in_skel})");
+                }
+
+                // Keyframe track stride
+                let tracks = model.keyframe_tracks_per_frame();
+                let kf = model.num_keyframes();
+                let kf_ok = (tracks == skel.len() || tracks == skel.len() + 1)
+                    && model.sections.section_h_i.len() == kf * tracks * 24;
+                if kf_ok {
+                    keyframes_ok += 1;
+                } else {
+                    println!("{name}: KEYFRAME CHECK FAILED (tracks={tracks} bones={} kf={kf})", skel.len());
+                }
+
+                // Facial/lip-sync morphs
+                let morphs = model.morph_targets();
+                let morph_expected = model.header.raw[12] as usize;
+                let morph_indices_ok = morphs.iter().all(|mt| {
+                    mt.vertex_indices.len() == mt.positions.len()
+                        && mt.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len())
+                });
+                if morphs.len() == morph_expected && morph_indices_ok {
+                    morphs_ok += 1;
+                } else {
+                    println!("{name}: MORPH CHECK FAILED (got={} expected={morph_expected})", morphs.len());
+                }
+
+                // Frame-0 skeletal skinning produces finite positions for every vertex
+                if let Some(skinned) = model.skin_frame(0) {
+                    if skinned.len() == verts.len() && skinned.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                        skinning_ok += 1;
+                    } else {
+                        println!("{name}: SKINNING CHECK FAILED (non-finite or length mismatch)");
+                    }
+                } else {
+                    println!("{name}: SKINNING CHECK FAILED (returned None)");
+                }
             }
             Err(CtcError::UnsupportedVersion(v)) => {
                 unsupported_version += 1;
@@ -118,13 +189,24 @@ fn main() -> ExitCode {
     println!(
         "section_c vs 2*tri_block.len(): exact={section_c_exact_match} off_by_2={section_c_off_by_2} other_mismatch={section_c_other_mismatch}"
     );
+    println!("geometry valid: {geometry_ok}/{ok}");
+    println!("skeleton + STGW bone_index valid: {skeleton_ok}/{ok}");
+    println!("keyframe tracks valid: {keyframes_ok}/{ok}");
+    println!("morph targets valid: {morphs_ok}/{ok}");
+    println!("frame-0 skeletal skinning valid: {skinning_ok}/{ok}");
 
     println!(
         "checked {} entries: ok={ok} unsupported_version={unsupported_version} other_failures={other_failures}",
         names.len()
     );
 
-    if other_failures == 0 {
+    if other_failures == 0
+        && geometry_ok == ok
+        && skeleton_ok == ok
+        && keyframes_ok == ok
+        && morphs_ok == ok
+        && skinning_ok == ok
+    {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
