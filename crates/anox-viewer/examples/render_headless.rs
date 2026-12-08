@@ -20,6 +20,12 @@
 //! override the camera explicitly, `--frame N` selects a model animation frame,
 //! and repeatable `--place <model@x,y,z,yaw>` places additional `.ctc`/`.md2`
 //! models (floor-aligned to `z`) into a `--populate` scene.
+//!
+//! For `.ctc` models (in `--model-only`, `--model`, or `--place`), `--anim
+//! <sequence name>` (e.g. `talk_a`) plus `--anim-t <0.0..=1.0>` selects a pose
+//! within a named animation sequence instead of a single absolute `--frame`
+//! index, and `--morph <name> --morph-weight <0.0..=1.0>` blends one facial
+//! morph target onto the result.
 
 use std::path::PathBuf;
 
@@ -29,13 +35,45 @@ use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
 use anox_md2::Md2Model;
 use anox_viewer::{
-    bounding_box, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh, build_model_mesh,
-    build_textured_mesh, camera_view_proj, entity_transform, find_vantage, load_ctc_skins, load_map_entities,
-    load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
-    render_headless_models_with_sky, render_headless_scene, render_headless_textured, DrawGroup, LoadedTexture,
-    SceneModel, TexturedMesh,
+    bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh,
+    build_model_mesh, build_textured_mesh, camera_view_proj, entity_transform, find_vantage, load_ctc_skins,
+    load_map_entities, load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor,
+    render_headless, render_headless_models_with_sky, render_headless_scene, render_headless_textured, DrawGroup,
+    LoadedTexture, ModelMesh, SceneModel, TexturedMesh,
 };
 use glam::{Mat4, Vec3};
+
+/// Resolves which pose to render a `.ctc` model in: if `--anim` was given,
+/// looks up that named sequence (case-insensitive; panics with the
+/// available names if not found) and evaluates it at normalized time
+/// `anim_t` via [`build_ctc_meshes_animated`], optionally blending a named
+/// `--morph` target at `morph_weight`; otherwise falls back to the plain
+/// absolute `--frame` index via [`build_ctc_meshes_at_frame`] (the
+/// pre-existing behavior, unchanged when `--anim` isn't passed).
+#[allow(clippy::too_many_arguments)]
+fn ctc_parts_for(
+    model: &CtcModel,
+    frame_index: usize,
+    anim_name: Option<&str>,
+    anim_t: f32,
+    morph_name: Option<&str>,
+    morph_weight: f32,
+) -> Vec<(usize, ModelMesh)> {
+    let Some(anim_name) = anim_name else {
+        return build_ctc_meshes_at_frame(model, frame_index);
+    };
+    let seqs = model.animations();
+    let seq = seqs.iter().find(|s| s.name.eq_ignore_ascii_case(anim_name)).unwrap_or_else(|| {
+        panic!("--anim {anim_name:?} not found; available: {:?}", seqs.iter().map(|s| &s.name).collect::<Vec<_>>())
+    });
+    let morphs = model.morph_targets();
+    let morph = morph_name.map(|name| {
+        morphs.iter().find(|m| m.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+            panic!("--morph {name:?} not found; available: {:?}", morphs.iter().map(|m| &m.name).collect::<Vec<_>>())
+        })
+    });
+    build_ctc_meshes_animated(model, seq, anim_t, morph.map(|m| (m, morph_weight)))
+}
 
 fn parse_csv_vec3(s: &str) -> Vec3 {
     let parts: Vec<f32> = s
@@ -81,6 +119,10 @@ fn main() {
     let mut custom_eye: Option<Vec3> = None;
     let mut custom_look_at: Option<Vec3> = None;
     let mut placements: Vec<(String, Vec3, f32)> = Vec::new();
+    let mut anim_name: Option<String> = None;
+    let mut anim_t: f32 = 0.0;
+    let mut morph_name: Option<String> = None;
+    let mut morph_weight: f32 = 1.0;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -98,6 +140,12 @@ fn main() {
             "--eye" => custom_eye = Some(parse_csv_vec3(&args.next().expect("--eye needs x,y,z"))),
             "--look-at" => custom_look_at = Some(parse_csv_vec3(&args.next().expect("--look-at needs x,y,z"))),
             "--place" => placements.push(parse_place_spec(&args.next().expect("--place needs model@x,y,z[,yaw]"))),
+            "--anim" => anim_name = Some(args.next().expect("--anim needs a sequence name")),
+            "--anim-t" => anim_t = args.next().expect("--anim-t needs a float").parse().expect("valid f32 for --anim-t"),
+            "--morph" => morph_name = Some(args.next().expect("--morph needs a morph target name")),
+            "--morph-weight" => {
+                morph_weight = args.next().expect("--morph-weight needs a float").parse().expect("valid f32 for --morph-weight")
+            }
             other => panic!("unknown argument: {other}"),
         }
     }
@@ -129,10 +177,10 @@ fn main() {
                 model.skeleton_bones().len(),
                 model.num_keyframes(),
             );
-            if frame_index == 0 {
+            if frame_index == 0 && anim_name.is_none() {
                 build_ctc_textured_mesh(&model, &skins)
             } else {
-                let parts = build_ctc_meshes_at_frame(&model, frame_index);
+                let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
                 let mut vertices = Vec::new();
                 let mut indices = Vec::new();
                 let mut groups = Vec::new();
@@ -262,7 +310,7 @@ fn main() {
                 if pm_name.to_lowercase().ends_with(".ctc") {
                     let model = CtcModel::parse(&bytes).unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
                     let skins = load_ctc_skins(pm_name, &model, &mut models_archive);
-                    let parts = build_ctc_meshes_at_frame(&model, frame_index);
+                    let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
                     let (pmin, _) = model_parts_bounds(&parts);
                     let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, pmin.z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
                     for (skin_idx, part_mesh) in parts {
@@ -341,7 +389,7 @@ fn main() {
             if model_name.to_lowercase().ends_with(".ctc") {
                 let model = CtcModel::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
                 let skins = load_ctc_skins(&model_name, &model, &mut models_archive);
-                let parts = build_ctc_meshes_at_frame(&model, frame_index);
+                let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
                 let (model_min, model_max) = model_parts_bounds(&parts);
                 let model_transform = Mat4::from_translation(origin - Vec3::new(0.0, 0.0, model_min.z));
                 let scene_models: Vec<SceneModel> = parts

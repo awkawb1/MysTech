@@ -829,17 +829,56 @@ pub fn load_ctc_skins(
 /// lighting, falling back to triangle face normals if any normal is zero or
 /// non-finite (e.g. `objects\commbaseflare1.ctc`).
 pub fn build_ctc_meshes_at_frame(model: &CtcModel, frame_index: usize) -> Vec<(usize, ModelMesh)> {
+    let verts = model.skin_frame(frame_index).unwrap_or_else(|| ctc_bind_pose_fallback(model));
+    build_ctc_meshes_from_verts(model, verts)
+}
+
+/// Like [`build_ctc_meshes_at_frame`], but evaluates a pose at normalized
+/// time `t` within a named [`anox_ctc::AnimationSeq`], instead of a single
+/// absolute keyframe, and optionally blends one facial/lip-sync
+/// [`anox_ctc::MorphTarget`] in at `morph_weight`.
+///
+/// When `morph` is given, this uses
+/// [`CtcModel::skin_at_sequence_time_morphed`] (blends the morph onto
+/// bind-pose vertices *before* skinning) rather than skinning first and
+/// blending the morph onto the result - the latter mixes a bind/rest-space
+/// morph target position with already-skinned (differently-transformed
+/// per-vertex) world-space output, which is wrong (confirmed in practice:
+/// it visibly shot one vertex off into a long spike far from the
+/// character's body - see `anox-ctc`'s `skin_at_sequence_time_morphed`
+/// docs for the full explanation).
+///
+/// Falls back to the same upright bind-pose vertices as
+/// [`build_ctc_meshes_at_frame`] if the sequence's keyframe range doesn't
+/// evaluate (e.g. one of the few known-residual effect-prop sequences - see
+/// `anox-ctc`'s module docs).
+pub fn build_ctc_meshes_animated(
+    model: &CtcModel,
+    seq: &anox_ctc::AnimationSeq,
+    t: f32,
+    morph: Option<(&anox_ctc::MorphTarget, f32)>,
+) -> Vec<(usize, ModelMesh)> {
+    let verts = match morph {
+        Some((morph_target, weight)) => model.skin_at_sequence_time_morphed(seq, t, &[(morph_target, weight)]),
+        None => model.skin_at_sequence_time(seq, t),
+    }
+    .unwrap_or_else(|| ctc_bind_pose_fallback(model));
+    build_ctc_meshes_from_verts(model, verts)
+}
+
+fn ctc_bind_pose_fallback(model: &CtcModel) -> Vec<anox_ctc::CtcVertex> {
+    model
+        .vertices()
+        .into_iter()
+        .map(|v| anox_ctc::CtcVertex {
+            position: [-v.position[0], v.position[1], -v.position[2]],
+            normal: [-v.normal[0], v.normal[1], -v.normal[2]],
+        })
+        .collect()
+}
+
+fn build_ctc_meshes_from_verts(model: &CtcModel, verts: Vec<anox_ctc::CtcVertex>) -> Vec<(usize, ModelMesh)> {
     let light_dir = LIGHT_DIR.normalize();
-    let verts = model.skin_frame(frame_index).unwrap_or_else(|| {
-        model
-            .vertices()
-            .into_iter()
-            .map(|v| anox_ctc::CtcVertex {
-                position: [-v.position[0], v.position[1], -v.position[2]],
-                normal: [-v.normal[0], v.normal[1], -v.normal[2]],
-            })
-            .collect()
-    });
     let tris = model.triangles();
 
     let mut per_skin: Vec<(Vec<TexturedVertex>, Vec<u32>)> =
