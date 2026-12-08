@@ -104,6 +104,18 @@ entries once they're no longer relevant.
      to match Quake II's CW front-face winding and prevent double-blending
      both sides of glass panes). Visually verified on both `zordos.bsp`
      and `tubbys.bsp`.
+- **anox-viewer: BSP entity `"rgb"` is an additive lighting bias, not a multiplicative tint**:
+  initially `load_map_entities` applied BSP `"rgb"` as a multiplicative
+  color tint, which crushed dark props like `onegatestn.bsp`'s `ob_tourstube`
+  (`"rgb" "0.4 0.4 0.4"`, dark charcoal `tourstube2.tga` avg 23/255) and
+  `zordos.bsp`'s `t_twire2` (`"0.1 0.1 0.1"`) to near-black. Inspecting all
+  5,471 non-light `"rgb"` entities across the 98 retail maps showed values
+  ranging from `-5.0` to `+10.0` (e.g. `5.0 -5.0 -5.0` on `slutopia.bsp`
+  path corners, `1 1 1` on glowing windows/billboards, `0.4 0.4 0.4` on
+  `ob_tourstube` hanging over unlit skybox void) — confirming `"rgb"` adds
+  to entity lighting (`max(0, lighting + light_bias)`). Added
+  `SceneModel::light_bias` + shader `u.light_bias`; visually verified on
+  both `onegatestn.bsp` and `zordos.bsp`.
 - **anox-atd: `GAMEFLOW.dat :: hivegame\shot\hiveshot.atd` uses `//` comments**:
   validating `anox-atd` beyond `MODELS.dat` (88 files) to `TEXTURES.dat`
   (53), `GAMEFLOW.dat` (44), and `GRAPHICS.dat` (10) caught a single file
