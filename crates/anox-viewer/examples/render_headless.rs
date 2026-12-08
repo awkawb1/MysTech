@@ -271,6 +271,7 @@ fn main() {
                             texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
                             transform: xform,
                             tint: [1.0, 1.0, 1.0, 1.0],
+                            light_bias: [0.0; 3],
                         });
                     }
                 } else {
@@ -282,7 +283,13 @@ fn main() {
                         min_z = min_z.min(v.position[2]);
                     }
                     let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
-                    scene_models.push(SceneModel { mesh: part_mesh, texture: skin, transform: xform, tint: [1.0, 1.0, 1.0, 1.0] });
+                    scene_models.push(SceneModel {
+                        mesh: part_mesh,
+                        texture: skin,
+                        transform: xform,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        light_bias: [0.0; 3],
+                    });
                 }
                 println!("placed {pm_name} at {pm_pos:?} yaw={pm_yaw}");
             }
@@ -344,6 +351,7 @@ fn main() {
                         texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
                         transform: model_transform,
                         tint: [1.0, 1.0, 1.0, 1.0],
+                        light_bias: [0.0; 3],
                     })
                     .collect();
 

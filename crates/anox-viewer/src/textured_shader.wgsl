@@ -1,6 +1,7 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     tint: vec4<f32>,
+    light_bias: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -46,7 +47,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
     let lm = textureSample(lm_tex, lm_samp, in.lm_uv);
-    return vec4<f32>(c.rgb * lm.rgb * u.tint.rgb * in.lighting, 1.0);
+    let lit = max(vec3<f32>(0.0), vec3<f32>(in.lighting) + u.light_bias.rgb);
+    return vec4<f32>(c.rgb * lm.rgb * u.tint.rgb * lit, 1.0);
 }
 
 @fragment
@@ -57,5 +59,6 @@ fn fs_translucent(in: VertexOutput) -> @location(0) vec4<f32> {
     if (alpha <= 0.01) {
         discard;
     }
-    return vec4<f32>(c.rgb * lm.rgb * u.tint.rgb * in.lighting, alpha);
+    let lit = max(vec3<f32>(0.0), vec3<f32>(in.lighting) + u.light_bias.rgb);
+    return vec4<f32>(c.rgb * lm.rgb * u.tint.rgb * lit, alpha);
 }

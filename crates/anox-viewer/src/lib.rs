@@ -943,9 +943,15 @@ pub struct SceneModel {
     pub mesh: ModelMesh,
     pub texture: LoadedTexture,
     pub transform: Mat4,
-    /// Per-instance linear RGB + alpha color multiplier (from BSP `"rgb"` key,
-    /// default `[1.0, 1.0, 1.0, 1.0]`).
+    /// Per-instance linear RGBA color multiplier (default `[1.0, 1.0, 1.0, 1.0]`).
     pub tint: [f32; 4],
+    /// Per-instance additive lighting bias from the BSP entity `"rgb"` key
+    /// (default `[0.0, 0.0, 0.0]`). In Anachronox, entity `"rgb"` adds to
+    /// (or with negative values, subtracts from) sampled entity lighting —
+    /// e.g. `"0.4 0.4 0.4"` brightens dark props over unlit sky voids,
+    /// `"1 1 1"` makes windows/signs fullbright, and `"0 0.7 0.9"` adds cyan
+    /// skylight glow.
+    pub light_bias: [f32; 3],
 }
 
 /// Builds a world-space transform matrix for a Quake II / Anachronox entity
@@ -1103,11 +1109,12 @@ pub fn load_map_entities(
         let ent_scale = ent.get("scale").and_then(|s| parse_scale_field(s)).unwrap_or(Vec3::ONE);
         let scale = def_scale * ent_scale;
 
-        let tint = if let Some(rgb) = ent.get("rgb").and_then(|s| parse_vec3_field(s)) {
-            [rgb.x, rgb.y, rgb.z, 1.0]
+        let light_bias = if let Some(rgb) = ent.get("rgb").and_then(|s| parse_vec3_field(s)) {
+            [rgb.x, rgb.y, rgb.z]
         } else {
-            [1.0, 1.0, 1.0, 1.0]
+            [0.0, 0.0, 0.0]
         };
+        let tint = [1.0, 1.0, 1.0, 1.0];
 
         let (_, profile) = def.model_and_profile();
         let archive_rel = def.archive_model_path();
@@ -1149,7 +1156,7 @@ pub fn load_map_entities(
             if let Some(parts) = cached_parts.clone() {
                 let transform = entity_transform(origin, angles, scale);
                 for (mesh, texture) in parts {
-                    out.push(SceneModel { mesh, texture, transform, tint });
+                    out.push(SceneModel { mesh, texture, transform, tint, light_bias });
                 }
             }
             continue;
@@ -1203,7 +1210,7 @@ pub fn load_map_entities(
         };
 
         let transform = entity_transform(origin, angles, scale);
-        out.push(SceneModel { mesh, texture, transform, tint });
+        out.push(SceneModel { mesh, texture, transform, tint, light_bias });
     }
 
     out
@@ -1910,6 +1917,7 @@ fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str
 struct ObjectUniforms {
     view_proj: [[f32; 4]; 4],
     tint: [f32; 4],
+    light_bias: [f32; 4],
 }
 
 fn make_object_bind_group_with_lm(
@@ -1918,9 +1926,14 @@ fn make_object_bind_group_with_lm(
     tp: &TexturedPipeline,
     mvp: Mat4,
     tint: [f32; 4],
+    light_bias: [f32; 3],
     lm_view: &wgpu::TextureView,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
-    let uniforms = ObjectUniforms { view_proj: mvp.to_cols_array_2d(), tint };
+    let uniforms = ObjectUniforms {
+        view_proj: mvp.to_cols_array_2d(),
+        tint,
+        light_bias: [light_bias[0], light_bias[1], light_bias[2], 0.0],
+    };
     let buffer = upload_buffer(device, queue, "uniforms", &[uniforms], wgpu::BufferUsages::UNIFORM);
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("object bg"),
@@ -2021,6 +2034,7 @@ pub fn try_render_headless_scene(
         texture: model_texture.clone(),
         transform: model_transform,
         tint: [1.0, 1.0, 1.0, 1.0],
+        light_bias: [0.0, 0.0, 0.0],
     };
     try_render_headless_models(map_mesh, map_textures, &[scene_model], view_proj, width, height)
 }
@@ -2081,14 +2095,14 @@ async fn render_headless_models_async(
     // shadows.
     let (_map_lm_tex, map_lm_view) = upload_gpu_texture(&device, &queue, &map_mesh.lightmap, wgpu::TextureFormat::Rgba8Unorm);
     let (_map_ub_opaque, map_bg_opaque) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 1.0], &map_lm_view);
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
     // Linear-space alpha values tuned so blending into an `Rgba8UnormSrgb`
     // target matches Quake II's gamma-space `SURF_TRANS33` / `SURF_TRANS66`
     // glass translucency without washing out darker interiors behind it.
     let (_map_ub_t33, map_bg_t33) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.14], &map_lm_view);
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
     let (_map_ub_t66, map_bg_t66) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.42], &map_lm_view);
+        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
     for group in &map_mesh.groups {
@@ -2115,6 +2129,7 @@ async fn render_headless_models_async(
             &tp,
             view_proj * Mat4::from_translation(eye),
             [1.0, 1.0, 1.0, 1.0],
+            [0.0; 3],
             &white_lm_view,
         );
         let face_bgs: Vec<wgpu::BindGroup> = sky
@@ -2132,8 +2147,15 @@ async fn render_headless_models_async(
         }
         let vb = upload_buffer(&device, &queue, "model vertices", &m.mesh.vertices, wgpu::BufferUsages::VERTEX);
         let ib = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
-        let (ub, obj_bg) =
-            make_object_bind_group_with_lm(&device, &queue, &tp, view_proj * m.transform, m.tint, &white_lm_view);
+        let (ub, obj_bg) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            view_proj * m.transform,
+            m.tint,
+            m.light_bias,
+            &white_lm_view,
+        );
         let tex_bg = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
         gpu_models.push((vb, ib, ub, obj_bg, tex_bg, m.mesh.indices.len() as u32));
     }

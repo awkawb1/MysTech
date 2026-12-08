@@ -287,6 +287,7 @@ fn multi_model_scene_renders_multiple_instances_with_tint() {
         texture: skin.clone(),
         transform: entity_transform(p1, Vec3::new(0.0, 45.0, 0.0), Vec3::splat(3.0)),
         tint: [1.0, 1.0, 1.0, 1.0],
+        light_bias: [0.0; 3],
     }];
     let two = vec![
         one[0].clone(),
@@ -295,6 +296,7 @@ fn multi_model_scene_renders_multiple_instances_with_tint() {
             texture: skin,
             transform: entity_transform(p2, Vec3::new(0.0, 180.0, 0.0), Vec3::splat(3.0)),
             tint: [0.0, 0.7, 0.9, 1.0],
+            light_bias: [0.2, 0.2, 0.2],
         },
     ];
 
