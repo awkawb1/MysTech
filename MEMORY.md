@@ -202,6 +202,47 @@ entries once they're no longer relevant.
   visited at least once regardless of how slow any individual frame is
   (the whole fly-through just takes longer in wall-clock time if
   rendering is slow).
+- **New walking-physics verification path froze all movement from frame
+  one - three independent real bugs, found by direct measurement, not
+  guessed at**: debug-logging every tick showed `wish`/`velocity` were
+  always nonzero but `slide_move` never moved the player at all.
+  1. `pick_waypoints` validated candidate spawn points via a zero-size
+     point classification (`BspFile::leaf_at`), not the actual player
+     collision box - a point can sit in open space while the real
+     16x16x56 box around it still overlaps nearby solid geometry (a nearby
+     wall, a low ceiling a few units off to one side). Confirmed directly:
+     one real `zordos.bsp` waypoint's point check passed, but
+     `trace_box(..., start, start, mins, maxs).start_solid` at that exact
+     spot was `true`. Fixed by validating with a real zero-length
+     `trace_box` call (the actual player box), not `leaf_at`.
+  2. The ground-check probe only looked 2 units below the current
+     position. Measured directly on a real `zordos.bsp` point: the actual
+     floor was 23.97 units below the eye-height reference point, not
+     flush against it - a floor-contact entity `"origin"` isn't
+     guaranteed flush against *this specific player hull's* collision
+     geometry once offset to eye height. With grounding never detected,
+     gravity accelerated unbounded every tick until the player either
+     tunneled through thin geometry or fell into the always-solid outer
+     void below the map, getting permanently stuck there (`start_solid`
+     from then on - the same symptom as bug 1, different cause). Fixed by
+     widening the probe to 48 units, adding an explicit `drop_to_floor`
+     snap at every spawn point (initial spawn and post-map-transition
+     respawn), and capping fall speed as a tunneling safety net.
+  3. Even after eye/velocity were confirmed moving correctly, the first
+     screenshot was a flat, fully blank frame despite PVS reporting 1000+
+     potentially visible faces. Cause: the scripted camera's look
+     direction used the *full 3D* vector to the target; right after
+     `drop_to_floor`'s small Z correction, `eye` and `target` were nearly
+     identical in X/Y, leaving a nearly-pure-vertical residual vector that
+     pointed the camera straight up into empty space. Fixed by deriving
+     look direction from the horizontal-only vector (already computed for
+     movement input) instead.
+  Each of these was isolated with a standalone debug binary reproducing
+  the exact real coordinates before being accepted as the cause - the
+  "camera inside a wall" look of a blank frame was specifically checked
+  against `leaf_at`/`CONTENTS_SOLID` and ruled out before looking
+  elsewhere, following this project's established "verify, don't assume"
+  discipline even under time pressure to just try something.
 
 ## Environment quirks
 
@@ -357,17 +398,55 @@ entries once they're no longer relevant.
   98/98 retail maps (`BspFile::face_lightmap`: 16-luxel step, 3-byte RGB8,
   `SURF_SKY`/`SURF_WARP` unlit with `light_ofs == 0`, max end matches
   `lighting.len()` exactly on 98/98 maps).
-- **Backface culling is intentionally off for opaque passes** in
-  `anox-viewer` - the camera sits outside BSP levels looking in for the
-  default establishing-shot framing, and Quake-style BSP winding is CW for
-  interior viewpoints; enabling opaque culling now would risk an empty
-  frame on exterior shots. The translucent glass pass *does* enable
-  `FrontFace::Cw` + `Face::Back` culling to avoid double-blending both
-  sides of display glass. Revisit opaque culling once there's a real
-  in-level camera.
+- **Backface culling is still intentionally off for opaque passes in the
+  `render_headless*` offscreen paths** (`anox-viewer`'s original
+  establishing-shot cameras, which sit outside BSP levels looking in -
+  Quake-style BSP winding is CW for interior viewpoints, so opaque culling
+  there would risk an empty frame on exterior shots). The live interior
+  camera (`LiveRenderer`/`examples/interactive.rs`, Milestones 10-11)
+  *does* enable backface culling for its opaque pass with no winding/hole
+  issues found, since it's always inside the level looking out. The
+  translucent glass pass enables `FrontFace::Cw` + `Face::Back` culling
+  everywhere (headless and live) to avoid double-blending both sides of
+  display glass.
 - **`.ctc_new` (version 8) variant**: only one real example
   (`npcs/rowdy.ctc_new`), uses a different header layout entirely, not
   supported by `anox-ctc` (`CtcError::UnsupportedVersion`).
+- **`func_door`/`func_door_rotating` are non-solid for walking-physics
+  collision (Milestone 11), deliberately, not an oversight**: doors in
+  real Anachronox maps open on player proximity/touch, but no door-state/
+  animation system exists yet in this project - rather than permanently
+  block movement through a closed-looking door model (worse than doing
+  nothing), `examples/interactive.rs`'s `solid_submodels` simply excludes
+  any `func_door*` classname from the set of brush submodels that block
+  movement, same treatment as `trigger_*`/`func_fog`/`func_particle`. A
+  future door-state system should toggle a door's own solidity on
+  open/close rather than exempt it unconditionally.
+- **`trigger_changelevel` volumes are tested as a world-space AABB, not
+  exact brush-polytope containment**: `ChangeLevel::mins`/`maxs` come
+  straight from the trigger's own `Model::mins`/`maxs` (confirmed already
+  in world space for real trigger entities - they carry no `"origin"`
+  key in any real map checked). A precise version would point-classify
+  against the trigger's own small `head_node` sub-tree (the same approach
+  `BspFile::leaf_at` uses for the world tree) rather than a bounding-box
+  approximation; not done here since the simpler check is correct for the
+  common case of a simple box-shaped trigger brush, and an AABB can only
+  be *more* permissive than the real brush (never cause a legitimate
+  crossing to be missed for a convex box-shaped trigger, though it could
+  trigger slightly early/late for a non-box-shaped one).
+- **`trigger_changelevel`'s real fields, confirmed by hand against
+  several real maps' `ENTITIES` text** (not assumed from vanilla Quake
+  II): `"map"` (destination `MAPS.dat` base name, no extension) and
+  `"target"` (a string matched against a `"targetname"` on an
+  `info_player_start` in the *destination* map - e.g. `bricksd.bsp`'s
+  trigger to `zordos.bsp` has `target="frombricksd"`, and `zordos.bsp`
+  has an `info_player_start` with `targetname="frombricksd"` at a
+  specific `origin`/`angle`). Wired up and working in
+  `examples/interactive.rs` (`find_spawn_point`,
+  `ChangeLevel`/`changelevel_volumes`), confirmed by resolving this exact
+  real pair by hand before implementing, though not exercised end-to-end
+  in the Milestone 11 screenshots (the scripted verification path's
+  waypoints didn't happen to cross `zordos.bsp`'s own trigger volume).
 
 ## Workflow conventions
 
