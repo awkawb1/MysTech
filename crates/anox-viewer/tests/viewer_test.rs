@@ -7,8 +7,9 @@ use anox_md2::Md2Model;
 use anox_viewer::{
     bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj,
     decode_texture, entity_transform, try_render_headless, try_render_headless_models,
-    try_render_headless_models_with_sky, try_render_headless_scene, try_render_headless_textured, LoadedTexture,
-    SceneModel, Skybox,
+    try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors, try_render_headless_scene,
+    try_render_headless_textured, update_doors, DoorKind, DoorMesh, DoorPhase, DoorState, DrawGroup, LoadedTexture,
+    SceneModel, Skybox, TexturedMesh, TexturedVertex,
 };
 use glam::{Mat4, Vec3};
 
@@ -383,5 +384,171 @@ fn skybox_paints_background_behind_map_geometry() {
     assert!(
         corner_with_sky[0] > 200 && corner_with_sky[2] < 30,
         "expected orange skybox corner pixel, got {corner_with_sky:?}"
+    );
+}
+
+#[test]
+fn door_state_machine_opens_links_team_waits_and_recloses() {
+    let p_mins = Vec3::new(-16.0, -16.0, -40.0);
+    let p_maxs = Vec3::new(16.0, 16.0, 16.0);
+
+    let mut doors = vec![
+        DoorState {
+            model_idx: 1,
+            head_node: 10,
+            team: Some("airlock".to_string()),
+            base_offset: Vec3::ZERO,
+            closed_mins: Vec3::new(0.0, 0.0, 0.0),
+            closed_maxs: Vec3::new(16.0, 64.0, 96.0),
+            kind: DoorKind::Slide { dir: -Vec3::Y, travel: 56.0 },
+            speed: 112.0, // 0.5s full travel
+            wait: 1.0,
+            open_fraction: 0.0,
+            phase: DoorPhase::Closed,
+            wait_timer: 0.0,
+        },
+        DoorState {
+            model_idx: 2,
+            head_node: 20,
+            team: Some("airlock".to_string()),
+            base_offset: Vec3::ZERO,
+            closed_mins: Vec3::new(0.0, 64.0, 0.0),
+            closed_maxs: Vec3::new(16.0, 128.0, 96.0),
+            kind: DoorKind::Slide { dir: Vec3::Y, travel: 56.0 },
+            speed: 112.0,
+            wait: 1.0,
+            open_fraction: 0.0,
+            phase: DoorPhase::Closed,
+            wait_timer: 0.0,
+        },
+        DoorState {
+            model_idx: 3,
+            head_node: 30,
+            team: None,
+            base_offset: Vec3::new(500.0, 0.0, 0.0),
+            closed_mins: Vec3::new(500.0, 0.0, 0.0),
+            closed_maxs: Vec3::new(516.0, 64.0, 96.0),
+            kind: DoorKind::Rotate { pivot: Vec3::new(500.0, 0.0, 0.0), axis: Vec3::Z, angle_deg: 90.0 },
+            speed: 180.0, // 0.5s full swing
+            wait: 1.0,
+            open_fraction: 0.0,
+            phase: DoorPhase::Closed,
+            wait_timer: 0.0,
+        },
+    ];
+
+    // Closed state: identity render transform, solid at base_offset.
+    assert_eq!(doors[0].transform(), Mat4::IDENTITY);
+    assert_eq!(doors[0].current_collision_offset(), Some(Vec3::ZERO));
+    assert_eq!(doors[2].current_collision_offset(), Some(Vec3::new(500.0, 0.0, 0.0)));
+
+    // Approach near door 0 only (far from door 1's center and door 2).
+    let near_door_0 = Vec3::new(-40.0, 8.0, 40.0);
+    for _ in 0..10 {
+        update_doors(&mut doors, near_door_0, p_mins, p_maxs, 0.1);
+    }
+    // Both teamed doors must be fully open; unlinked door 2 must stay closed.
+    assert_eq!(doors[0].phase, DoorPhase::Open);
+    assert_eq!(doors[1].phase, DoorPhase::Open);
+    assert!((doors[0].open_fraction - 1.0).abs() < 1e-4);
+    assert!((doors[1].open_fraction - 1.0).abs() < 1e-4);
+    assert_eq!(doors[2].phase, DoorPhase::Closed);
+
+    // Sliding door collision offset tracks live animated position.
+    let offset0 = doors[0].current_collision_offset().expect("sliding door stays solid while open");
+    assert!((offset0 - Vec3::new(0.0, -56.0, 0.0)).length() < 1e-3);
+    let xform1_pos = doors[1].transform().transform_point3(Vec3::ZERO);
+    assert!((xform1_pos - Vec3::new(0.0, 56.0, 0.0)).length() < 1e-3);
+
+    // Move far away: after wait (1.0s) + closing (0.5s), both teamed doors reclose.
+    let far_away = Vec3::new(-500.0, -500.0, 40.0);
+    for _ in 0..12 {
+        update_doors(&mut doors, far_away, p_mins, p_maxs, 0.1);
+    }
+    assert_eq!(doors[0].phase, DoorPhase::Closing);
+    // Re-approaching mid-close immediately reverses back to Opening.
+    update_doors(&mut doors, near_door_0, p_mins, p_maxs, 0.1);
+    assert_eq!(doors[0].phase, DoorPhase::Opening);
+    assert_eq!(doors[1].phase, DoorPhase::Opening);
+
+    // Let them open, then walk away long enough to close completely.
+    for _ in 0..25 {
+        update_doors(&mut doors, far_away, p_mins, p_maxs, 0.1);
+    }
+    assert_eq!(doors[0].phase, DoorPhase::Closed);
+    assert_eq!(doors[1].phase, DoorPhase::Closed);
+    assert_eq!(doors[0].open_fraction, 0.0);
+
+    // Approach rotating door 2: collision clears once swung past 45%.
+    let near_door_2 = Vec3::new(470.0, 32.0, 40.0);
+    update_doors(&mut doors, near_door_2, p_mins, p_maxs, 0.1); // open_fraction = 0.2
+    assert!(doors[2].current_collision_offset().is_some());
+    for _ in 0..5 {
+        update_doors(&mut doors, near_door_2, p_mins, p_maxs, 0.1);
+    }
+    assert_eq!(doors[2].phase, DoorPhase::Open);
+    assert!(doors[2].current_collision_offset().is_none(), "open rotating door should allow passage");
+}
+
+#[test]
+fn door_transform_moves_rendered_door_pixels() {
+    // Minimal synthetic TexturedMesh containing a single bright door quad in front of the camera.
+    let verts = vec![
+        TexturedVertex { position: [0.0, -32.0, -32.0], uv: [0.0, 0.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
+        TexturedVertex { position: [0.0, 32.0, -32.0], uv: [1.0, 0.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
+        TexturedVertex { position: [0.0, 32.0, 32.0], uv: [1.0, 1.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
+        TexturedVertex { position: [0.0, -32.0, 32.0], uv: [0.0, 1.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
+    ];
+    let mesh = TexturedMesh {
+        vertices: verts,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        groups: Vec::new(),
+        face_ranges: Vec::new(),
+        doors: vec![DoorMesh {
+            model_idx: 7,
+            groups: vec![DrawGroup { texture: None, index_start: 0, index_count: 6, alpha: 1.0 }],
+        }],
+        lightmap: LoadedTexture::white_1x1(),
+    };
+    let textures = HashMap::new();
+    let view = Mat4::look_at_rh(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z);
+    let proj = Mat4::perspective_rh(60f32.to_radians(), 16.0 / 9.0, 1.0, 1000.0);
+    let vp = proj * view;
+
+    let closed_img = match try_render_headless_models_with_sky_and_doors(
+        &mesh,
+        &textures,
+        &[],
+        None,
+        &[(7, Mat4::IDENTITY)],
+        vp,
+        160,
+        90,
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+    let open_img = try_render_headless_models_with_sky_and_doors(
+        &mesh,
+        &textures,
+        &[],
+        None,
+        &[(7, Mat4::from_translation(Vec3::new(0.0, 200.0, 0.0)))],
+        vp,
+        160,
+        90,
+    )
+    .expect("open door render should succeed");
+
+    assert!(
+        closed_img.non_background_fraction(closed_img.background_sample()) > 0.05,
+        "closed door quad should be visible"
+    );
+    assert!(
+        differing_pixel_count(&closed_img.rgba, &open_img.rgba) > 100,
+        "translating door transform should visibly move the rendered door"
     );
 }

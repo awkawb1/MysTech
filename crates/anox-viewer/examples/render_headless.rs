@@ -200,7 +200,7 @@ fn main() {
                     };
                     groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
                 }
-                (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new() }, tex_map)
+                (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new() }, tex_map)
             }
         } else {
             let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
@@ -218,6 +218,7 @@ fn main() {
                 }],
                 lightmap: LoadedTexture::white_1x1(),
                 face_ranges: Vec::new(),
+                doors: Vec::new(),
             };
             let textures = [("model".to_string(), skin)].into_iter().collect();
             (mesh, textures)

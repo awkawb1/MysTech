@@ -77,13 +77,16 @@ const BASE_COLOR: Vec3 = Vec3::new(0.75, 0.75, 0.72);
 const AMBIENT: f32 = 0.25;
 
 /// Returns `(model_index, origin_offset)` for every visible brush submodel
-/// (`models[1..]`) referenced by `"model" "*N"` in `bsp.entities`.
+/// (`models[1..]`) referenced by `"model" "*N"` in `bsp.entities`, excluding
+/// animated doors (`func_door` / `func_door_rotating`), which are handled
+/// separately via [`parse_doors`] so they can move independently of the static
+/// world mesh.
 ///
-/// Skips invisible volume entities (`trigger_*`, `func_fog`, `func_particle`)
-/// and `func_wall` brushes with `spawnflags & 1` (`TRIGGER_SPAWN`, hidden
-/// until triggered). Submodels without an `"origin"` key (most `func_wall`
-/// and `func_door` brushes) are already baked at their world coordinates, so
-/// their offset is `Vec3::ZERO`.
+/// Also skips invisible volume entities (`trigger_*`, `func_fog`,
+/// `func_particle`) and `func_wall` brushes with `spawnflags & 1`
+/// (`TRIGGER_SPAWN`, hidden until triggered). Submodels without an `"origin"`
+/// key (most `func_wall` brushes) are already baked at their world coordinates,
+/// so their offset is `Vec3::ZERO`.
 pub fn visible_brush_submodels(bsp: &BspFile) -> Vec<(usize, Vec3)> {
     let mut out = Vec::new();
     for ent in parse_entities(&bsp.entities) {
@@ -94,7 +97,12 @@ pub fn visible_brush_submodels(bsp: &BspFile) -> Vec<(usize, Vec3)> {
             continue;
         }
         let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
-        if classname.starts_with("trigger_") || classname == "func_fog" || classname == "func_particle" {
+        if classname.starts_with("trigger_")
+            || classname == "func_fog"
+            || classname == "func_particle"
+            || classname == "func_door"
+            || classname == "func_door_rotating"
+        {
             continue;
         }
         if classname == "func_wall" {
@@ -107,6 +115,263 @@ pub fn visible_brush_submodels(bsp: &BspFile) -> Vec<(usize, Vec3)> {
         out.push((model_idx, offset));
     }
     out
+}
+
+/// Motion profile for an animated BSP brush door (`func_door` or
+/// `func_door_rotating`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DoorKind {
+    /// Linear sliding door (`func_door`): translates along `dir` by up to
+    /// `travel` world units.
+    Slide { dir: Vec3, travel: f32 },
+    /// Hinged rotating door (`func_door_rotating`): rotates around `pivot`
+    /// about `axis` by up to `angle_deg` degrees.
+    Rotate { pivot: Vec3, axis: Vec3, angle_deg: f32 },
+}
+
+/// Lifecycle phase of an animated BSP door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorPhase {
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+/// Runtime state and collision/render metadata for one `func_door` or
+/// `func_door_rotating` entity parsed from a BSP's `ENTITIES` lump.
+#[derive(Debug, Clone)]
+pub struct DoorState {
+    /// Index into `bsp.models` (`1..bsp.models.len()`).
+    pub model_idx: usize,
+    /// Root BSP node of this door's collision hull (`bsp.models[model_idx].head_node`).
+    pub head_node: i32,
+    /// Optional Quake II `"team"` name linking paired double doors so
+    /// approaching either half opens all team members together.
+    pub team: Option<String>,
+    /// Entity `"origin"` offset baked into this door's closed world position.
+    pub base_offset: Vec3,
+    /// Closed world-space axis-aligned bounding box.
+    pub closed_mins: Vec3,
+    pub closed_maxs: Vec3,
+    pub kind: DoorKind,
+    /// Motion speed in units/sec (`Slide`) or degrees/sec (`Rotate`).
+    pub speed: f32,
+    /// Seconds to stay open before closing (`< 0.0` stays open permanently).
+    pub wait: f32,
+    /// Current open progress in `0.0..=1.0` (`0.0` = closed, `1.0` = open).
+    pub open_fraction: f32,
+    pub phase: DoorPhase,
+    pub wait_timer: f32,
+}
+
+impl DoorState {
+    /// World-space delta transform to apply to this door's closed-pose mesh
+    /// vertices (`Mat4::IDENTITY` when `open_fraction == 0.0`).
+    pub fn transform(&self) -> Mat4 {
+        if self.open_fraction <= 0.0 {
+            return Mat4::IDENTITY;
+        }
+        match self.kind {
+            DoorKind::Slide { dir, travel } => Mat4::from_translation(dir * (travel * self.open_fraction)),
+            DoorKind::Rotate { pivot, axis, angle_deg } => {
+                Mat4::from_translation(pivot)
+                    * Mat4::from_axis_angle(axis, (angle_deg * self.open_fraction).to_radians())
+                    * Mat4::from_translation(-pivot)
+            }
+        }
+    }
+
+    /// World-space submodel offset to use for BSP box-trace collision against
+    /// this door's `head_node`, or `None` when the door is open enough to walk
+    /// through.
+    ///
+    /// Sliding doors (`func_door`) remain solid at their real live sliding
+    /// position so their collision box moves seamlessly with the visible brush.
+    /// Rotating doors (`func_door_rotating`) block while mostly shut
+    /// (`open_fraction < 0.45`) and become passable once swung open (since
+    /// `BspFile::trace_box` operates in axis-aligned space).
+    pub fn current_collision_offset(&self) -> Option<Vec3> {
+        match self.kind {
+            DoorKind::Slide { dir, travel } => Some(self.base_offset + dir * (travel * self.open_fraction)),
+            DoorKind::Rotate { .. } => {
+                if self.open_fraction < 0.45 {
+                    Some(self.base_offset)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if the player's world AABB (`[eye + mins, eye + maxs]`)
+    /// overlaps this door's closed AABB expanded by `xy_margin` horizontally
+    /// and `z_margin` vertically.
+    pub fn player_near(&self, eye: Vec3, player_mins: Vec3, player_maxs: Vec3, xy_margin: f32, z_margin: f32) -> bool {
+        let pmin = eye + player_mins;
+        let pmax = eye + player_maxs;
+        pmax.x >= self.closed_mins.x - xy_margin
+            && pmin.x <= self.closed_maxs.x + xy_margin
+            && pmax.y >= self.closed_mins.y - xy_margin
+            && pmin.y <= self.closed_maxs.y + xy_margin
+            && pmax.z >= self.closed_mins.z - z_margin
+            && pmin.z <= self.closed_maxs.z + z_margin
+    }
+
+    /// Rate of change of `open_fraction` per second.
+    fn fraction_rate(&self) -> f32 {
+        let span = match self.kind {
+            DoorKind::Slide { travel, .. } => travel.abs(),
+            DoorKind::Rotate { angle_deg, .. } => angle_deg.abs(),
+        };
+        if span <= 1e-3 {
+            10.0
+        } else {
+            (self.speed / span).max(0.1)
+        }
+    }
+}
+
+/// Parses every `func_door` and `func_door_rotating` entity in `bsp.entities`
+/// into a [`DoorState`] following Quake II / Anachronox conventions (`angle`,
+/// `lip`, `speed`, `wait`, `distance`, `spawnflags`, `team`, `origin`).
+pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
+    let mut out = Vec::new();
+    for ent in parse_entities(&bsp.entities) {
+        let Some(model_str) = ent.get("model") else { continue };
+        let Some(rest) = model_str.strip_prefix('*') else { continue };
+        let Ok(model_idx) = rest.parse::<usize>() else { continue };
+        if model_idx == 0 || model_idx >= bsp.models.len() {
+            continue;
+        }
+        let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
+        if classname != "func_door" && classname != "func_door_rotating" {
+            continue;
+        }
+
+        let m = &bsp.models[model_idx];
+        let base_offset = ent.get("origin").and_then(|s| parse_vec3_field(s)).unwrap_or(Vec3::ZERO);
+        let closed_mins = Vec3::new(m.mins.x, m.mins.y, m.mins.z) + base_offset;
+        let closed_maxs = Vec3::new(m.maxs.x, m.maxs.y, m.maxs.z) + base_offset;
+        let spawnflags = ent.get("spawnflags").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+        let speed = ent.get("speed").and_then(|s| s.trim().parse::<f32>().ok()).filter(|&v| v > 1.0).unwrap_or(100.0);
+        let wait = ent.get("wait").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(3.0);
+        let team = ent.get("team").filter(|s| !s.is_empty()).cloned();
+
+        let kind = if classname == "func_door" {
+            let angle = ent.get("angle").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
+            let dir = if (angle - (-1.0)).abs() < 0.01 {
+                Vec3::Z
+            } else if (angle - (-2.0)).abs() < 0.01 {
+                -Vec3::Z
+            } else {
+                let rad = angle.to_radians();
+                Vec3::new(rad.cos(), rad.sin(), 0.0)
+            };
+            let lip = ent.get("lip").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(8.0);
+            let size = closed_maxs - closed_mins;
+            let extent = dir.x.abs() * size.x + dir.y.abs() * size.y + dir.z.abs() * size.z;
+            let travel = (extent - lip).max(0.0);
+            DoorKind::Slide { dir, travel }
+        } else {
+            let axis = if (spawnflags & 64) != 0 {
+                Vec3::X
+            } else if (spawnflags & 128) != 0 {
+                Vec3::Y
+            } else {
+                Vec3::Z
+            };
+            let mut distance = ent.get("distance").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(90.0);
+            if (spawnflags & 2) != 0 {
+                distance = -distance;
+            }
+            DoorKind::Rotate { pivot: base_offset, axis, angle_deg: distance }
+        };
+
+        let start_open = (spawnflags & 1) != 0;
+        out.push(DoorState {
+            model_idx,
+            head_node: m.head_node,
+            team,
+            base_offset,
+            closed_mins,
+            closed_maxs,
+            kind,
+            speed,
+            wait,
+            open_fraction: if start_open { 1.0 } else { 0.0 },
+            phase: if start_open { DoorPhase::Open } else { DoorPhase::Closed },
+            wait_timer: if start_open { wait.max(0.0) } else { 0.0 },
+        });
+    }
+    out
+}
+
+/// Advances all doors in `doors` by `dt` seconds given the player's current
+/// eye position and collision hull. Approaching within `64` units of a door
+/// opens it and any partner doors sharing the same Quake II `"team"` name;
+/// doors wait `wait` seconds before closing and immediately reopen if the
+/// player approaches again while closing.
+pub fn update_doors(doors: &mut [DoorState], eye: Vec3, player_mins: Vec3, player_maxs: Vec3, dt: f32) {
+    const PROXIMITY_XY: f32 = 64.0;
+    const PROXIMITY_Z: f32 = 16.0;
+
+    let mut triggered = vec![false; doors.len()];
+    let mut active_teams: HashSet<String> = HashSet::new();
+    for (i, d) in doors.iter().enumerate() {
+        if d.player_near(eye, player_mins, player_maxs, PROXIMITY_XY, PROXIMITY_Z) {
+            triggered[i] = true;
+            if let Some(team) = &d.team {
+                active_teams.insert(team.clone());
+            }
+        }
+    }
+    for (i, d) in doors.iter().enumerate() {
+        if let Some(team) = &d.team {
+            if active_teams.contains(team) {
+                triggered[i] = true;
+            }
+        }
+    }
+
+    for (i, d) in doors.iter_mut().enumerate() {
+        let rate = d.fraction_rate();
+        let trig = triggered[i];
+        match d.phase {
+            DoorPhase::Closed => {
+                if trig {
+                    d.phase = DoorPhase::Opening;
+                }
+            }
+            DoorPhase::Opening => {
+                d.open_fraction = (d.open_fraction + rate * dt).min(1.0);
+                if d.open_fraction >= 1.0 {
+                    d.phase = DoorPhase::Open;
+                    d.wait_timer = d.wait.max(0.0);
+                }
+            }
+            DoorPhase::Open => {
+                if trig || d.wait < 0.0 {
+                    d.wait_timer = d.wait.max(0.0);
+                } else {
+                    d.wait_timer -= dt;
+                    if d.wait_timer <= 0.0 {
+                        d.phase = DoorPhase::Closing;
+                    }
+                }
+            }
+            DoorPhase::Closing => {
+                if trig {
+                    d.phase = DoorPhase::Opening;
+                } else {
+                    d.open_fraction = (d.open_fraction - rate * dt).max(0.0);
+                    if d.open_fraction <= 0.0 {
+                        d.phase = DoorPhase::Closed;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Triangulates every visible static worldspawn face (`models[0]`) and visible
@@ -126,6 +391,14 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
         let end = (start + m.num_faces as usize).min(bsp.faces.len());
         for fi in start..end {
             face_entries.push((fi, offset));
+        }
+    }
+    for door in parse_doors(bsp) {
+        let m = &bsp.models[door.model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        for fi in start..end {
+            face_entries.push((fi, door.base_offset));
         }
     }
 
@@ -495,11 +768,23 @@ impl TexturedVertex {
 /// texture - `None` - for faces whose name didn't resolve/decode) and
 /// surface opacity (`1.0` for opaque/alpha-cutout, `0.33` for `SURF_TRANS33`,
 /// `0.66` for `SURF_TRANS66`).
+#[derive(Clone)]
 pub struct DrawGroup {
     pub texture: Option<String>,
     pub alpha: f32,
     pub index_start: u32,
     pub index_count: u32,
+}
+
+/// Draw batches for one dynamic door submodel (`func_door` or
+/// `func_door_rotating`), sharing [`TexturedMesh::vertices`],
+/// [`TexturedMesh::indices`], and [`TexturedMesh::lightmap`] with the map so
+/// it can be drawn with its own live per-frame `Mat4` transform without
+/// rebuilding buffers or lightmap atlases.
+#[derive(Clone)]
+pub struct DoorMesh {
+    pub model_idx: usize,
+    pub groups: Vec<DrawGroup>,
 }
 
 pub struct TexturedMesh {
@@ -509,13 +794,17 @@ pub struct TexturedMesh {
     /// Shelf-packed RGBA8 lightmap atlas sampled via [`TexturedVertex::lm_uv`].
     /// Contains a reserved 2x2 opaque white block at `(0, 0)` for unlit faces.
     pub lightmap: LoadedTexture,
-    /// `(face_index, index_start, index_count)` for every BSP face
+    /// `(face_index, index_start, index_count)` for every static BSP face
     /// contributing triangles to `indices` - empty for meshes that aren't
     /// built from a `BspFile` (e.g. `.md2`/`.ctc` model meshes), since
     /// there's no per-face PVS culling to do for those. Used by the live
     /// interactive viewer (`examples/interactive.rs`) to filter which
     /// index ranges to draw each frame based on [`anox_bsp::Pvs`].
     pub face_ranges: Vec<(usize, u32, u32)>,
+    /// Dynamic door submodels (`func_door` / `func_door_rotating`), separated
+    /// from `groups`/`face_ranges` so each door can slide or rotate with its
+    /// own transform while sharing the map's baked lightmap atlas.
+    pub doors: Vec<DoorMesh>,
 }
 
 /// Packs all lightmapped faces in `face_indices` into a single shelf-packed
@@ -631,8 +920,11 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
     type GroupKey = (Option<String>, u8);
     let mut group_face_ranges: HashMap<GroupKey, Vec<(usize, u32, u32)>> = HashMap::new();
 
-    let mut visible_face_entries: Vec<(usize, Vec3)> = Vec::new();
-    let mut push_model_faces = |range: std::ops::Range<usize>, offset: Vec3| {
+    // `(face_index, offset, door_slot)` where `door_slot == None` means static
+    // world / `func_wall`, and `Some(di)` belongs to `door_defs[di]`.
+    let door_defs = parse_doors(bsp);
+    let mut visible_face_entries: Vec<(usize, Vec3, Option<usize>)> = Vec::new();
+    let mut push_model_faces = |range: std::ops::Range<usize>, offset: Vec3, door_slot: Option<usize>| {
         for fi in range {
             let face = &bsp.faces[fi];
             if face.num_edges < 3 || face.texinfo < 0 {
@@ -642,24 +934,33 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             if (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
                 continue;
             }
-            visible_face_entries.push((fi, offset));
+            visible_face_entries.push((fi, offset, door_slot));
         }
     };
-    push_model_faces(bsp.world_face_range(), Vec3::ZERO);
+    push_model_faces(bsp.world_face_range(), Vec3::ZERO, None);
     for (model_idx, offset) in visible_brush_submodels(bsp) {
         let m = &bsp.models[model_idx];
         let start = m.first_face as usize;
         let end = (start + m.num_faces as usize).min(bsp.faces.len());
-        push_model_faces(start..end, offset);
+        push_model_faces(start..end, offset, None);
+    }
+    for (di, door) in door_defs.iter().enumerate() {
+        let m = &bsp.models[door.model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        push_model_faces(start..end, door.base_offset, Some(di));
     }
 
-    let visible_faces: Vec<usize> = visible_face_entries.iter().map(|&(fi, _)| fi).collect();
+    let visible_faces: Vec<usize> = visible_face_entries.iter().map(|&(fi, _, _)| fi).collect();
     let (lightmap, lm_placements) = pack_lightmap_atlas(bsp, &visible_faces);
     let atlas_w = lightmap.width as f32;
     let atlas_h = lightmap.height as f32;
     let white_lm_uv = [1.0 / atlas_w, 1.0 / atlas_h];
 
-    for (face_index, offset) in visible_face_entries {
+    let mut door_group_orders: Vec<Vec<GroupKey>> = vec![Vec::new(); door_defs.len()];
+    let mut door_group_indices: Vec<HashMap<GroupKey, Vec<u32>>> = vec![HashMap::new(); door_defs.len()];
+
+    for (face_index, offset, door_slot) in visible_face_entries {
         let face = &bsp.faces[face_index];
         let plane = &bsp.planes[face.plane_num as usize];
         let mut normal = Vec3::new(plane.normal.x, plane.normal.y, plane.normal.z);
@@ -713,19 +1014,31 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             vertices.push(TexturedVertex { position: (*p + offset).to_array(), uv, lm_uv, lighting });
         }
 
-        let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
-            group_order.push(key.clone());
-            Vec::new()
-        });
-        let local_start = idx_vec.len() as u32;
-        for i in 1..n - 1 {
-            idx_vec.push(base_index);
-            idx_vec.push(base_index + i as u32);
-            idx_vec.push(base_index + i as u32 + 1);
-        }
-        let local_count = idx_vec.len() as u32 - local_start;
-        if local_count > 0 {
-            group_face_ranges.entry(key).or_default().push((face_index, local_start, local_count));
+        if let Some(di) = door_slot {
+            let idx_vec = door_group_indices[di].entry(key.clone()).or_insert_with(|| {
+                door_group_orders[di].push(key.clone());
+                Vec::new()
+            });
+            for i in 1..n - 1 {
+                idx_vec.push(base_index);
+                idx_vec.push(base_index + i as u32);
+                idx_vec.push(base_index + i as u32 + 1);
+            }
+        } else {
+            let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
+                group_order.push(key.clone());
+                Vec::new()
+            });
+            let local_start = idx_vec.len() as u32;
+            for i in 1..n - 1 {
+                idx_vec.push(base_index);
+                idx_vec.push(base_index + i as u32);
+                idx_vec.push(base_index + i as u32 + 1);
+            }
+            let local_count = idx_vec.len() as u32 - local_start;
+            if local_count > 0 {
+                group_face_ranges.entry(key).or_default().push((face_index, local_start, local_count));
+            }
         }
     }
 
@@ -747,7 +1060,29 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         }
     }
 
-    TexturedMesh { vertices, indices, groups, lightmap, face_ranges }
+    let mut doors = Vec::with_capacity(door_defs.len());
+    for (di, door) in door_defs.iter().enumerate() {
+        let mut dgroups = Vec::new();
+        for key in &door_group_orders[di] {
+            let idxs = &door_group_indices[di][key];
+            if idxs.is_empty() {
+                continue;
+            }
+            let start = indices.len() as u32;
+            indices.extend_from_slice(idxs);
+            let alpha = match key.1 {
+                33 => 0.33,
+                66 => 0.66,
+                _ => 1.0,
+            };
+            dgroups.push(DrawGroup { texture: key.0.clone(), alpha, index_start: start, index_count: idxs.len() as u32 });
+        }
+        if !dgroups.is_empty() {
+            doors.push(DoorMesh { model_idx: door.model_idx, groups: dgroups });
+        }
+    }
+
+    TexturedMesh { vertices, indices, groups, lightmap, face_ranges, doors }
 }
 
 /// Resolves a `.md2` model's skin reference (e.g. `"healthbox.bmp"`,
@@ -974,7 +1309,7 @@ pub fn build_ctc_textured_mesh(
         groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
     }
 
-    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new() }, textures)
+    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new() }, textures)
 }
 
 /// Computes the combined axis-aligned bounding box of a slice of [`ModelMesh`] parts.
@@ -2029,7 +2364,7 @@ async fn render_headless_textured_async(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    render_headless_models_async(mesh, textures, &[], None, view_proj, width, height).await
+    render_headless_models_async(mesh, textures, &[], None, &[], view_proj, width, height).await
 }
 
 /// Same as [`render_headless_models`], but returns an error message instead of
@@ -2042,7 +2377,7 @@ pub fn try_render_headless_models(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, view_proj, width, height))
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, &[], view_proj, width, height))
 }
 
 /// Renders the lightmapped BSP map together with any number of [`SceneModel`]
@@ -2071,7 +2406,7 @@ pub fn try_render_headless_models_with_sky(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, view_proj, width, height))
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, &[], view_proj, width, height))
 }
 
 /// Renders the lightmapped BSP map, optional 6-face cubemap [`Skybox`]
@@ -2089,6 +2424,59 @@ pub fn render_headless_models_with_sky(
 ) -> RenderedImage {
     try_render_headless_models_with_sky(map_mesh, map_textures, models, skybox, view_proj, width, height)
         .expect("headless multi-model skybox scene wgpu render failed")
+}
+
+/// Same as [`render_headless_models_with_sky_and_doors`], returning an error
+/// instead of panicking if no usable wgpu adapter/device is found.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky_and_doors(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        view_proj,
+        width,
+        height,
+    ))
+}
+
+/// Renders the lightmapped BSP map, optional [`Skybox`], [`SceneModel`]
+/// instances, and dynamic door submodels (`map_mesh.doors`) transformed by
+/// `door_transforms` (`(model_idx, delta_transform)` — any door omitted from
+/// `door_transforms` renders closed at `Mat4::IDENTITY`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky_and_doors(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> RenderedImage {
+    try_render_headless_models_with_sky_and_doors(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        view_proj,
+        width,
+        height,
+    )
+    .expect("headless multi-model skybox+doors scene wgpu render failed")
 }
 
 /// Same as [`render_headless_scene`], but returns an error message
@@ -2138,11 +2526,13 @@ pub fn render_headless_scene(
         .expect("headless scene wgpu render failed")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_headless_models_async(
     map_mesh: &TexturedMesh,
     map_textures: &HashMap<String, LoadedTexture>,
     models: &[SceneModel],
     skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
     view_proj: Mat4,
     width: u32,
     height: u32,
@@ -2180,7 +2570,8 @@ async fn render_headless_models_async(
         make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
-    for group in &map_mesh.groups {
+    let all_map_groups = map_mesh.groups.iter().chain(map_mesh.doors.iter().flat_map(|d| d.groups.iter()));
+    for group in all_map_groups {
         if map_bind_groups.contains_key(&group.texture) {
             continue;
         }
@@ -2189,6 +2580,16 @@ async fn render_headless_models_async(
             None => upload_texture(&device, &queue, &white_placeholder(), &tp.texture_bgl, &tp.sampler),
         };
         map_bind_groups.insert(group.texture.clone(), bind_group);
+    }
+
+    let door_xform_map: HashMap<usize, Mat4> = door_transforms.iter().copied().collect();
+    let mut gpu_doors = Vec::with_capacity(map_mesh.doors.len());
+    for d in &map_mesh.doors {
+        let mvp = view_proj * door_xform_map.get(&d.model_idx).copied().unwrap_or(Mat4::IDENTITY);
+        let (ub_op, bg_op) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
+        let (ub_t33, bg_t33) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
+        let (ub_t66, bg_t66) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+        gpu_doors.push((&d.groups, ub_op, bg_op, ub_t33, bg_t33, ub_t66, bg_t66));
     }
 
     let (_white_lm_tex, white_lm_view) =
@@ -2277,6 +2678,17 @@ async fn render_headless_models_async(
             pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
             pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
         }
+        // Pass 1b: opaque animated door submodels (sharing map vertex/index/lightmap buffers).
+        for (dgroups, _ub_op, bg_op, _, _, _, _) in &gpu_doors {
+            pass.set_bind_group(0, bg_op, &[]);
+            for group in *dgroups {
+                if group.alpha < 1.0 {
+                    continue;
+                }
+                pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
+                pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+            }
+        }
 
         // Pass 2: opaque entity models.
         for (vb, ib, _ub, obj_bg, tex_bg, idx_count) in &gpu_models {
@@ -2287,9 +2699,11 @@ async fn render_headless_models_async(
             pass.draw_indexed(0..*idx_count, 0, 0..1);
         }
 
-        // Pass 3: translucent world faces (SURF_TRANS33 / SURF_TRANS66) blended
+        // Pass 3: translucent world & door faces (SURF_TRANS33 / SURF_TRANS66) blended
         // over opaque world + models without writing depth.
-        if map_mesh.groups.iter().any(|g| g.alpha < 1.0) {
+        let any_translucent = map_mesh.groups.iter().any(|g| g.alpha < 1.0)
+            || map_mesh.doors.iter().any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
+        if any_translucent {
             pass.set_pipeline(&tp.translucent_pipeline);
             pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
             pass.set_index_buffer(map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -2301,6 +2715,17 @@ async fn render_headless_models_async(
                 pass.set_bind_group(0, bg, &[]);
                 pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
                 pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+            }
+            for (dgroups, _, _, _ub_t33, bg_t33, _ub_t66, bg_t66) in &gpu_doors {
+                for group in *dgroups {
+                    if group.alpha >= 1.0 {
+                        continue;
+                    }
+                    let bg = if group.alpha < 0.5 { bg_t33 } else { bg_t66 };
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
+                    pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                }
             }
         }
     }
@@ -2325,6 +2750,17 @@ struct LiveSkybox {
     uniform_buffer: wgpu::Buffer,
     obj_bind_group: wgpu::BindGroup,
     face_bind_groups: Vec<wgpu::BindGroup>,
+}
+
+struct LiveDoor {
+    model_idx: usize,
+    groups: Vec<DrawGroup>,
+    uniform_opaque: wgpu::Buffer,
+    bg_opaque: wgpu::BindGroup,
+    uniform_t33: wgpu::Buffer,
+    bg_t33: wgpu::BindGroup,
+    uniform_t66: wgpu::Buffer,
+    bg_t66: wgpu::BindGroup,
 }
 
 struct LiveModel {
@@ -2395,6 +2831,7 @@ pub struct LiveRenderer {
     map_bg_t66: wgpu::BindGroup,
 
     skybox_gpu: Option<LiveSkybox>,
+    doors_gpu: Vec<LiveDoor>,
     models_gpu: Vec<LiveModel>,
 }
 
@@ -2450,7 +2887,8 @@ impl LiveRenderer {
         let (_white_lm_tex, white_lm_view) = upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
 
         let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
-        for group in &map_mesh.groups {
+        let all_map_groups = map_mesh.groups.iter().chain(map_mesh.doors.iter().flat_map(|d| d.groups.iter()));
+        for group in all_map_groups {
             if map_bind_groups.contains_key(&group.texture) {
                 continue;
             }
@@ -2468,6 +2906,26 @@ impl LiveRenderer {
             make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
         let (map_uniform_t66, map_bg_t66) =
             make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+
+        let mut doors_gpu = Vec::with_capacity(map_mesh.doors.len());
+        for d in &map_mesh.doors {
+            let (uniform_opaque, bg_opaque) =
+                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
+            let (uniform_t33, bg_t33) =
+                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
+            let (uniform_t66, bg_t66) =
+                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+            doors_gpu.push(LiveDoor {
+                model_idx: d.model_idx,
+                groups: d.groups.clone(),
+                uniform_opaque,
+                bg_opaque,
+                uniform_t33,
+                bg_t33,
+                uniform_t66,
+                bg_t66,
+            });
+        }
 
         let skybox_gpu = skybox.map(|sky| {
             let sky_verts = build_skybox_vertices(128.0);
@@ -2525,6 +2983,7 @@ impl LiveRenderer {
             map_uniform_t66,
             map_bg_t66,
             skybox_gpu,
+            doors_gpu,
             models_gpu,
         })
     }
@@ -2556,6 +3015,19 @@ impl LiveRenderer {
     /// number of static-world draw calls actually issued, for an on-screen
     /// or logged visible/total-faces counter.
     pub fn render(&mut self, view_proj: Mat4, eye: Vec3, visible_faces: Option<&HashSet<usize>>) -> Result<usize, wgpu::SurfaceError> {
+        self.render_with_doors(view_proj, eye, visible_faces, &[])
+    }
+
+    /// Renders one frame with per-door animated transforms
+    /// (`(model_idx, delta_transform)`) and presents it to the live window.
+    /// Any door omitted from `door_transforms` renders closed at `Mat4::IDENTITY`.
+    pub fn render_with_doors(
+        &mut self,
+        view_proj: Mat4,
+        eye: Vec3,
+        visible_faces: Option<&HashSet<usize>>,
+        door_transforms: &[(usize, Mat4)],
+    ) -> Result<usize, wgpu::SurfaceError> {
         let frame = self.surface.get_current_texture()?;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -2564,6 +3036,13 @@ impl LiveRenderer {
         write_object_uniforms(&self.queue, &self.map_uniform_t66, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3]);
         if let Some(sky) = &self.skybox_gpu {
             write_object_uniforms(&self.queue, &sky.uniform_buffer, view_proj * Mat4::from_translation(eye), [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
+        }
+        let door_xform_map: HashMap<usize, Mat4> = door_transforms.iter().copied().collect();
+        for d in &self.doors_gpu {
+            let mvp = view_proj * door_xform_map.get(&d.model_idx).copied().unwrap_or(Mat4::IDENTITY);
+            write_object_uniforms(&self.queue, &d.uniform_opaque, mvp, [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
+            write_object_uniforms(&self.queue, &d.uniform_t33, mvp, [1.0, 1.0, 1.0, 0.14], [0.0; 3]);
+            write_object_uniforms(&self.queue, &d.uniform_t66, mvp, [1.0, 1.0, 1.0, 0.42], [0.0; 3]);
         }
         for m in &self.models_gpu {
             write_object_uniforms(&self.queue, &m.uniform_buffer, view_proj * m.transform, m.tint, m.light_bias);
@@ -2633,6 +3112,17 @@ impl LiveRenderer {
                 pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
                 draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
             }
+            for d in &self.doors_gpu {
+                pass.set_bind_group(0, &d.bg_opaque, &[]);
+                for group in &d.groups {
+                    if group.alpha < 1.0 {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
+                    pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                    drawn += 1;
+                }
+            }
 
             for m in &self.models_gpu {
                 pass.set_bind_group(0, &m.obj_bind_group, &[]);
@@ -2642,7 +3132,9 @@ impl LiveRenderer {
                 pass.draw_indexed(0..m.index_count, 0, 0..1);
             }
 
-            if self.map_groups.iter().any(|g| g.alpha < 1.0) {
+            let any_translucent = self.map_groups.iter().any(|g| g.alpha < 1.0)
+                || self.doors_gpu.iter().any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
+            if any_translucent {
                 pass.set_pipeline(&self.tp.translucent_pipeline);
                 pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
                 pass.set_index_buffer(self.map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -2654,6 +3146,18 @@ impl LiveRenderer {
                     pass.set_bind_group(0, bg, &[]);
                     pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
                     draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
+                }
+                for d in &self.doors_gpu {
+                    for group in &d.groups {
+                        if group.alpha >= 1.0 {
+                            continue;
+                        }
+                        let bg = if group.alpha < 0.5 { &d.bg_t33 } else { &d.bg_t66 };
+                        pass.set_bind_group(0, bg, &[]);
+                        pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
+                        pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                        drawn += 1;
+                    }
                 }
             }
         }
