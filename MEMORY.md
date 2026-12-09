@@ -243,6 +243,24 @@ entries once they're no longer relevant.
   against `leaf_at`/`CONTENTS_SOLID` and ruled out before looking
   elsewhere, following this project's established "verify, don't assume"
   discipline even under time pressure to just try something.
+- **Milestone 12 door traversal (`--door-demo`) failed `crossed_doorway` on
+  both `ballotine.bsp` and `onegatestn.bsp` even at `open_fraction == 1.0`
+  — two distinct real physics/geometry causes**:
+  1. **Paired `"team"` double doors (`ballotine.bsp` `*53` + `*54`,
+     `team="billy"`)**: `find_demo_door` originally aimed at one individual
+     door half's AABB center rather than the union AABB of all doors sharing
+     that `"team"`, steering the player straight into that half's `lip=8`
+     overhang in the doorframe jamb. Fixed by computing the union
+     `(closed_mins, closed_maxs)` across all `team` members in
+     `find_demo_door`.
+  2. **Downward-sliding door `lip=8` sill (`onegatestn.bsp` `*6`,
+     `angle=-2`)**: a door sliding down by `extent - 8` leaves an 8-unit
+     solid sill protruding above the doorway floor. Without Quake II
+     step-up, `slide_move` stopped dead against that 8-unit lip. Fixed by
+     adding standard Quake II `PM_StepSlideMove` (`STEP_HEIGHT = 18.0`,
+     `MIN_STEP_NORMAL = 0.7`) to `step_physics` in `examples/interactive.rs`,
+     which cleanly steps over door sills, curbs, and stairs on both
+     `onegatestn.bsp` and `ballotine.bsp` (`crossed_doorway=true` on both).
 
 ## Environment quirks
 
@@ -393,11 +411,9 @@ entries once they're no longer relevant.
 - **MD2 GL commands** (`ofs_glcmds`): exposed as a raw `i32` slice,
   vanilla Quake II encoding assumed but never independently verified
   against real data the way everything else in this crate was.
-- **BSP `VISIBILITY`/`POP` lumps**: exposed as raw bytes only (PVS culling
-  not yet implemented). `LIGHTING` is now decoded and validated across all
-  98/98 retail maps (`BspFile::face_lightmap`: 16-luxel step, 3-byte RGB8,
-  `SURF_SKY`/`SURF_WARP` unlit with `light_ofs == 0`, max end matches
-  `lighting.len()` exactly on 98/98 maps).
+- **BSP `POP` lump**: exposed as raw bytes only. `VISIBILITY` (`BspFile::pvs`,
+  Milestone 10) and `LIGHTING` (`BspFile::face_lightmap`, Milestone 05) are
+  both decoded and validated across all 98/98 retail maps.
 - **Backface culling is still intentionally off for opaque passes in the
   `render_headless*` offscreen paths** (`anox-viewer`'s original
   establishing-shot cameras, which sit outside BSP levels looking in -
@@ -412,16 +428,15 @@ entries once they're no longer relevant.
 - **`.ctc_new` (version 8) variant**: only one real example
   (`npcs/rowdy.ctc_new`), uses a different header layout entirely, not
   supported by `anox-ctc` (`CtcError::UnsupportedVersion`).
-- **`func_door`/`func_door_rotating` are non-solid for walking-physics
-  collision (Milestone 11), deliberately, not an oversight**: doors in
-  real Anachronox maps open on player proximity/touch, but no door-state/
-  animation system exists yet in this project - rather than permanently
-  block movement through a closed-looking door model (worse than doing
-  nothing), `examples/interactive.rs`'s `solid_submodels` simply excludes
-  any `func_door*` classname from the set of brush submodels that block
-  movement, same treatment as `trigger_*`/`func_fog`/`func_particle`. A
-  future door-state system should toggle a door's own solidity on
-  open/close rather than exempt it unconditionally.
+- **`func_door_rotating` collision approximation (Milestone 12)**:
+  `BspFile::trace_box` operates in axis-aligned space, so while sliding
+  doors (`func_door`) collide at their exact live translated submodel
+  offset (`DoorState::current_collision_offset`), rotating doors
+  (`func_door_rotating`) collide at their closed `base_offset` while
+  `open_fraction < 0.45` and become passable once swung past 45%. Both
+  door kinds animate smoothly via per-door `Mat4` transforms in
+  `LiveRenderer::render_with_doors` and
+  `render_headless_models_with_sky_and_doors`.
 - **`trigger_changelevel` volumes are tested as a world-space AABB, not
   exact brush-polytope containment**: `ChangeLevel::mins`/`maxs` come
   straight from the trigger's own `Model::mins`/`maxs` (confirmed already
@@ -519,7 +534,12 @@ entries once they're no longer relevant.
   `entity.dat`/`.mda` entities + alpha cutout & translucent glass, `07-`
   skeletally skinned `.ctc` party characters inside populated Zordo's Gun
   Shop, `08-` OneGate Shuttle Station with 6-face skybox, visible brush
-  submodels, and `.atd` animated/procedural textures) - swap a numbered
-  file in place when a better/more-representative example replaces an
-  earlier one (e.g. `03`/`04` were both swapped from `health_box.md2` to
-  `barrel1.md2`) rather than accumulating every intermediate attempt.
+  submodels, and `.atd` animated/procedural textures, `09-` `.ctc`
+  animation sequence playback + bind-space morph blending, `10-` live
+  interactive windowed viewer with PVS + backface culling, `11-` real
+  Quake-style walking physics with `trace_box` collision, `12-` paired
+  solid `func_door` closed/open animation and walk-through in `ballotine.bsp`)
+  - swap a numbered file in place when a better/more-representative example
+  replaces an earlier one (e.g. `03`/`04` were both swapped from
+  `health_box.md2` to `barrel1.md2`) rather than accumulating every
+  intermediate attempt.

@@ -18,7 +18,7 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, `GRAPHICS.dat`) | Fully parsed (including `//` comments), validated against all 195 real files across all 4 archives |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, named animation sequences with adjacent-keyframe interpolation, and facial morph blending (in bind space, before skinning) decoded and validated against all 140 real `version == 11` files |
 | `anox-ape` | `.ape` dialogue/script format (`GAMEFLOW.dat`) | Reverse-engineered from scratch (no public spec): universal length-prefixed string encoding + best-effort dialogue-line grouping (speaker, text, portrait side, tags, picture, player choices), validated against all 137 real files (259,360 strings, 6,489 dialogue lines) |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer (lightmapped static world + visible brush submodels, 6-face cubemap skyboxes, `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, skeletally skinned `.ctc` characters) plus a real-time interactive windowed viewer (`winit` + live `wgpu::Surface`, BSP PVS-culled draw calls, backface culling for interior viewpoints) with real Quake-style walking physics by default (`BspFile::trace_box` swept-box collision, gravity, slide-move wall sliding, jumping, `trigger_changelevel` map transitions) or `--noclip` free-fly |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer (lightmapped static world + visible brush submodels + animated door transforms, 6-face cubemap skyboxes, `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, skeletally skinned `.ctc` characters) plus a real-time interactive windowed viewer (`winit` + live `wgpu::Surface`, BSP PVS-culled draw calls, backface culling for interior viewpoints) with real Quake-style walking physics by default (`BspFile::trace_box` swept-box collision, gravity, slide-move wall sliding, Quake II step-up for stairs/door sills, jumping, proximity-triggered solid `func_door`/`func_door_rotating` open/close animation with paired `"team"` double doors, `trigger_changelevel` map transitions) or `--noclip` free-fly |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -42,6 +42,8 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | Same live session, different room (fewer PVS-visible faces drawn here) - both frames captured via `--flythrough`'s scripted waypoints, not a static camera | |
 | ![Real walking physics, dark corridor](screenshots/11-walking-physics-corridor.png) | ![Real walking physics, Zordo's Gun Shop](screenshots/11-walking-physics-gunshop.png) |
 | Real Quake-style walking physics (gravity + `trace_box` swept-box collision), not a scripted camera - reached by walking toward real entity origins | Same walking-physics session, a different room reached by actually navigating there |
+| ![Paired double blast door closed](screenshots/12-door-closed.png) | ![Paired double blast door open](screenshots/12-door-open.png) |
+| Proximity-triggered solid doors (`ballotine.bsp` `POOL 2` paired `"team"` double blast doors): sealed shut and blocking swept player collision | Exact same viewpoint after walking into proximity: both halves smoothly slide apart into the walls, allowing the player to walk straight through into the vaulted tunnel beyond |
 
 ## Building
 
@@ -71,7 +73,7 @@ cargo run --release --example render_headless -p anox-viewer -- \
   --data-dir /path/to/anoxdata --map zordos.bsp --populate --closeup --out render.png
 ```
 
-Or walk around a real map in a live window with real Quake-style physics by default (WASD + mouse-look, Space to jump, Escape to quit; pass `--noclip` for the old collision-free free-fly camera instead; `--flythrough` instead walks the same real physics path toward a few real entity origins with no human input, saving a screenshot per waypoint reached - useful for verifying the window/PVS/culling/collision pipeline without a human at the keyboard):
+Or walk around a real map in a live window with real Quake-style physics by default (WASD + mouse-look, Space to jump, Escape to quit; pass `--noclip` for the old collision-free free-fly camera instead; `--flythrough` walks the same real physics path toward spread-out entity origins with whisker obstacle avoidance; `--door-demo` approaches a closed door, waits for it to slide/swing open, walks through, and saves before/after screenshots):
 
 ```sh
 cargo run --release --example interactive -p anox-viewer -- \
