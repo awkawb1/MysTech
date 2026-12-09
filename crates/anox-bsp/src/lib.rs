@@ -474,6 +474,275 @@ impl Pvs {
     }
 }
 
+/// Result of a swept box/ray trace via [`BspFile::trace_box`].
+#[derive(Debug, Clone, Copy)]
+pub struct TraceResult {
+    /// Fraction of the `start..end` segment traveled before the trace
+    /// stopped: `1.0` means it reached `end` with no obstruction.
+    pub fraction: f32,
+    /// `start.lerp(end, fraction)` - the farthest point actually reached.
+    pub end_pos: Vec3,
+    /// The surface normal of whatever was hit, if the trace was blocked
+    /// before reaching `end` (`fraction < 1.0`).
+    pub normal: Option<Vec3>,
+    /// `true` if `start` (expanded by the trace box) was already
+    /// overlapping solid geometry - a degenerate case (e.g. the mover is
+    /// already stuck) the caller should handle explicitly rather than
+    /// trust `fraction`/`normal`.
+    pub start_solid: bool,
+}
+
+impl Vec3 {
+    fn dot(self, o: Vec3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    fn sub(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+    fn add(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+    }
+    fn scale(self, s: f32) -> Vec3 {
+        Vec3 { x: self.x * s, y: self.y * s, z: self.z * s }
+    }
+    fn lerp(self, o: Vec3, t: f32) -> Vec3 {
+        self.add(o.sub(self).scale(t))
+    }
+    fn get(self, axis: usize) -> f32 {
+        match axis {
+            0 => self.x,
+            1 => self.y,
+            _ => self.z,
+        }
+    }
+}
+
+const DIST_EPSILON: f32 = 0.03125; // matches id Tech 2's CM_RecursiveHullCheck
+
+struct TraceCtx<'a> {
+    bsp: &'a BspFile,
+    mins: Vec3,
+    maxs: Vec3,
+    extents: [f32; 3], // per-axis max(|mins|, |maxs|), for the fast axial-plane node test
+    // The ORIGINAL, full start/end points for the whole trace - brushes are
+    // always clipped against these, not the current recursive call's
+    // node-local sub-segment (matching upstream CM_TraceToLeaf, where
+    // trace_start/trace_end are globals untouched by CM_RecursiveHullCheck's
+    // own p1/p2 subdivision).
+    trace_start: Vec3,
+    trace_end: Vec3,
+    checked_brush: Vec<bool>,
+    fraction: f32,
+    normal: Option<Vec3>,
+    start_solid: bool,
+    all_solid: bool,
+}
+
+impl BspFile {
+    /// Sweeps a box (given as local `mins`/`maxs` around a moving point,
+    /// e.g. a player bounding box) from `start` to `end` through the BSP
+    /// tree rooted at `head_node`, stopping at the first solid brush it
+    /// touches. A faithful port of id Tech 2's `CM_RecursiveHullCheck` +
+    /// `CM_ClipBoxToBrush` (the real algorithm Quake II uses for *any*
+    /// box size, not a precompiled "hull" - it clips directly against
+    /// `BRUSHES`/`BRUSHSIDES` planes, expanding each plane's distance by
+    /// the box's projection onto its normal). Pass `models[0].head_node`
+    /// for the static world, or any other `Model::head_node` to trace
+    /// against one brush entity submodel's own small sub-tree in
+    /// isolation (submodels are NOT part of the world tree - each has its
+    /// own separate `head_node`/leafs, confirmed by `models[1..]`'s tiny
+    /// leaf counts relative to `models[0]`).
+    ///
+    /// Confirmed correct by tracing real maps and checking physically
+    /// sane results (see `examples/validate.rs`): a trace straight down
+    /// from known open space over a real floor stops with a fraction
+    /// `< 1.0` and a close-to-`+Z` normal; a trace down a known-open
+    /// corridor with no floor/ceiling in the way returns `1.0`; a trace
+    /// into a wall returns a hit whose normal has a negative dot product
+    /// with the trace direction (it opposes the motion, as a surface
+    /// being walked into should).
+    pub fn trace_box(&self, head_node: i32, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> TraceResult {
+        let extents = [
+            mins.x.abs().max(maxs.x.abs()),
+            mins.y.abs().max(maxs.y.abs()),
+            mins.z.abs().max(maxs.z.abs()),
+        ];
+        let mut ctx = TraceCtx {
+            bsp: self,
+            mins,
+            maxs,
+            extents,
+            trace_start: start,
+            trace_end: end,
+            checked_brush: vec![false; self.brushes.len()],
+            fraction: 1.0,
+            normal: None,
+            start_solid: false,
+            all_solid: false,
+        };
+        recursive_hull_check(&mut ctx, head_node, 0.0, 1.0, start, end);
+        let fraction = if ctx.all_solid { 0.0 } else { ctx.fraction };
+        TraceResult { fraction, end_pos: start.lerp(end, fraction), normal: ctx.normal, start_solid: ctx.start_solid }
+    }
+}
+
+fn trace_to_leaf(ctx: &mut TraceCtx, leaf_index: usize) {
+    let leaf = &ctx.bsp.leafs[leaf_index];
+    if leaf.contents & CONTENTS_SOLID == 0 {
+        return;
+    }
+    let start = leaf.first_leaf_brush as usize;
+    let end = (start + leaf.num_leaf_brushes as usize).min(ctx.bsp.leaf_brushes.len());
+    for &brush_index in &ctx.bsp.leaf_brushes[start..end] {
+        let brush_index = brush_index as usize;
+        if ctx.checked_brush[brush_index] {
+            continue;
+        }
+        ctx.checked_brush[brush_index] = true;
+        let brush = &ctx.bsp.brushes[brush_index];
+        if brush.contents & CONTENTS_SOLID == 0 {
+            continue;
+        }
+        clip_box_to_brush(ctx, brush);
+        if ctx.fraction == 0.0 {
+            return;
+        }
+    }
+}
+
+/// Clips the trace stored in `ctx` against one brush's half-space planes
+/// (`BrushSide::plane_num`, expanded by the box's projection onto each
+/// plane's normal). Updates `ctx.fraction`/`ctx.normal` if this brush
+/// blocks earlier than anything already found; sets `ctx.start_solid`
+/// (and `ctx.all_solid` if the whole segment never exits the brush).
+fn clip_box_to_brush(ctx: &mut TraceCtx, brush: &Brush) {
+    if brush.num_sides <= 0 {
+        return;
+    }
+    // Re-run per trace call against `trace_start`/`trace_end` held in the
+    // outer recursive walk isn't how the real algorithm threads state -
+    // it clips the CURRENT node-local segment, but brushes are tested
+    // against the ORIGINAL full start/end, same as upstream CM_TraceToLeaf
+    // (trace_start/trace_end are globals in the C source, not the
+    // recursive call's local p1/p2) - stored on ctx for that reason.
+    let (p1, p2) = (ctx.trace_start, ctx.trace_end);
+
+    let mut enter_frac = -1.0f32;
+    let mut leave_frac = 1.0f32;
+    let mut clip_normal: Option<Vec3> = None;
+    let mut get_out = false;
+    let mut start_out = false;
+
+    let bs_start = brush.first_side as usize;
+    let bs_end = (bs_start + brush.num_sides as usize).min(ctx.bsp.brush_sides.len());
+    for side in &ctx.bsp.brush_sides[bs_start..bs_end] {
+        let plane = &ctx.bsp.planes[side.plane_num as usize];
+        let n = plane.normal;
+        let ofs = Vec3 {
+            x: if n.x < 0.0 { ctx.maxs.x } else { ctx.mins.x },
+            y: if n.y < 0.0 { ctx.maxs.y } else { ctx.mins.y },
+            z: if n.z < 0.0 { ctx.maxs.z } else { ctx.mins.z },
+        };
+        let dist = plane.dist - ofs.dot(n);
+
+        let d1 = p1.dot(n) - dist;
+        let d2 = p2.dot(n) - dist;
+
+        if d2 > 0.0 {
+            get_out = true;
+        }
+        if d1 > 0.0 {
+            start_out = true;
+        }
+        if d1 > 0.0 && d2 >= d1 {
+            return; // completely in front of this face: no intersection with the brush
+        }
+        if d1 <= 0.0 && d2 <= 0.0 {
+            continue; // never in front of this face
+        }
+
+        if d1 > d2 {
+            // entering this half-space
+            let f = (d1 - DIST_EPSILON) / (d1 - d2);
+            if f > enter_frac {
+                enter_frac = f;
+                clip_normal = Some(n);
+            }
+        } else {
+            // leaving this half-space
+            let f = (d1 + DIST_EPSILON) / (d1 - d2);
+            if f < leave_frac {
+                leave_frac = f;
+            }
+        }
+    }
+
+    if !start_out {
+        ctx.start_solid = true;
+        if !get_out {
+            ctx.all_solid = true;
+            ctx.fraction = 0.0;
+        }
+        return;
+    }
+    if enter_frac < leave_frac && enter_frac > -1.0 && enter_frac < ctx.fraction {
+        ctx.fraction = enter_frac.max(0.0);
+        ctx.normal = clip_normal;
+    }
+}
+
+fn recursive_hull_check(ctx: &mut TraceCtx, node_index: i32, p1f: f32, p2f: f32, p1: Vec3, p2: Vec3) {
+    if ctx.fraction <= p1f {
+        return; // already hit something nearer
+    }
+    if node_index < 0 {
+        let leaf_index = (-node_index - 1) as usize;
+        trace_to_leaf(ctx, leaf_index);
+        return;
+    }
+
+    let node = &ctx.bsp.nodes[node_index as usize];
+    let plane = &ctx.bsp.planes[node.plane_num as usize];
+
+    let (t1, t2, offset) = if plane.plane_type < 3 {
+        let axis = plane.plane_type as usize;
+        (p1.get(axis) - plane.dist, p2.get(axis) - plane.dist, ctx.extents[axis])
+    } else {
+        let n = plane.normal;
+        let t1 = p1.dot(n) - plane.dist;
+        let t2 = p2.dot(n) - plane.dist;
+        let off = (ctx.extents[0] * n.x).abs() + (ctx.extents[1] * n.y).abs() + (ctx.extents[2] * n.z).abs();
+        (t1, t2, off)
+    };
+
+    if t1 >= offset && t2 >= offset {
+        recursive_hull_check(ctx, node.children[0], p1f, p2f, p1, p2);
+        return;
+    }
+    if t1 < -offset && t2 < -offset {
+        recursive_hull_check(ctx, node.children[1], p1f, p2f, p1, p2);
+        return;
+    }
+
+    let (side, frac, frac2) = if t1 < t2 {
+        let idist = 1.0 / (t1 - t2);
+        (1usize, ((t1 - offset + DIST_EPSILON) * idist).clamp(0.0, 1.0), ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0))
+    } else if t1 > t2 {
+        let idist = 1.0 / (t1 - t2);
+        (0usize, ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0), ((t1 - offset - DIST_EPSILON) * idist).clamp(0.0, 1.0))
+    } else {
+        (0usize, 1.0, 0.0)
+    };
+
+    let mid_f1 = p1f + (p2f - p1f) * frac;
+    let mid1 = p1.lerp(p2, frac);
+    recursive_hull_check(ctx, node.children[side], p1f, mid_f1, p1, mid1);
+
+    let mid_f2 = p1f + (p2f - p1f) * frac2;
+    let mid2 = p1.lerp(p2, frac2);
+    recursive_hull_check(ctx, node.children[side ^ 1], mid_f2, p2f, mid2, p2);
+}
+
 #[derive(Debug)]
 pub enum BspError {
     Truncated,

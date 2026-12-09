@@ -110,6 +110,41 @@ fn main() -> ExitCode {
                 problems += 1;
             }
         }
+
+        // trace_box: every info_player_start should sit on an actual floor
+        // within a short downward trace, with a plausible upward-facing
+        // normal, and no NaN/out-of-[0,1] fraction - across every real map,
+        // not just the 3 kept as fixtures.
+        let head = bsp.models[0].head_node;
+        let mins = anox_bsp::Vec3 { x: -16.0, y: -16.0, z: -40.0 };
+        let maxs = anox_bsp::Vec3 { x: 16.0, y: 16.0, z: 16.0 };
+        for ent in anox_bsp::parse_entities(&bsp.entities) {
+            if ent.get("classname").map(String::as_str) != Some("info_player_start") {
+                continue;
+            }
+            let Some(origin) = ent.get("origin").and_then(|s| {
+                let mut p = s.split_whitespace().map(str::parse::<f32>);
+                Some(anox_bsp::Vec3 { x: p.next()?.ok()?, y: p.next()?.ok()?, z: p.next()?.ok()? })
+            }) else {
+                continue;
+            };
+            let eye = anox_bsp::Vec3 { x: origin.x, y: origin.y, z: origin.z + 40.0 };
+            let down = anox_bsp::Vec3 { x: eye.x, y: eye.y, z: eye.z - 200.0 };
+            let t = bsp.trace_box(head, eye, down, mins, maxs);
+            if !(0.0..=1.0).contains(&t.fraction) || !t.fraction.is_finite() {
+                println!("{name}: info_player_start trace fraction out of range: {}", t.fraction);
+                problems += 1;
+            }
+            if t.fraction < 1.0 {
+                match t.normal {
+                    Some(n) if n.x.is_finite() && n.y.is_finite() && n.z.is_finite() => {}
+                    other => {
+                        println!("{name}: info_player_start floor trace hit but normal is missing/non-finite: {other:?}");
+                        problems += 1;
+                    }
+                }
+            }
+        }
     }
 
     println!("{} maps checked, {problems} problems found", names.len());

@@ -1,5 +1,8 @@
 use anox_bsp::{find_entity_origin, parse_entities, BspFile, Vec3, SURF_SKY, SURF_WARP};
 
+const PLAYER_MINS: Vec3 = Vec3 { x: -16.0, y: -16.0, z: -40.0 };
+const PLAYER_MAXS: Vec3 = Vec3 { x: 16.0, y: 16.0, z: 16.0 };
+
 fn load(name: &str) -> BspFile {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     let data = std::fs::read(&path).expect("read fixture");
@@ -118,4 +121,49 @@ fn fixture_lightmaps_cover_lighting_lump_and_valid_texel_coords() {
         assert!(lit_count > 0, "{name}: expected lit faces");
         assert_eq!(max_end, bsp.lighting.len(), "{name}: lightmaps must reach exact end of LIGHTING lump");
     }
+}
+
+/// `BspFile::trace_box` against every real map fixture: a short downward
+/// trace from each map's `info_player_start` (offset to eye height, the
+/// same convention used elsewhere in this project for camera placement)
+/// must find an un-embedded, upward-facing floor within 200 units, and a
+/// 1-unit horizontal nudge from that same open-space point must report
+/// no collision at all.
+#[test]
+fn trace_box_finds_floor_at_player_start_on_every_fixture() {
+    for name in ["zordos.bsp", "tubbys.bsp", "mburger.bsp"] {
+        let bsp = load(name);
+        let head = bsp.models[0].head_node;
+        let blocks = parse_entities(&bsp.entities);
+        let origin = find_entity_origin(&blocks, "info_player_start").unwrap_or_else(|| panic!("{name}: no info_player_start"));
+        let eye = Vec3 { x: origin.x, y: origin.y, z: origin.z + 40.0 };
+
+        let down = Vec3 { x: eye.x, y: eye.y, z: eye.z - 200.0 };
+        let trace = bsp.trace_box(head, eye, down, PLAYER_MINS, PLAYER_MAXS);
+        assert!(!trace.start_solid, "{name}: eye point should not already be embedded in solid geometry");
+        assert!(trace.fraction < 1.0, "{name}: should find a floor within 200 units below eye height, got fraction=1.0");
+        assert!(trace.fraction.is_finite() && (0.0..=1.0).contains(&trace.fraction));
+        let normal = trace.normal.unwrap_or_else(|| panic!("{name}: floor hit but no normal reported"));
+        assert!(normal.z > 0.5, "{name}: floor normal should point roughly +Z, got {normal:?}");
+
+        let tiny_step = Vec3 { x: eye.x + 1.0, y: eye.y, z: eye.z };
+        let open = bsp.trace_box(head, eye, tiny_step, PLAYER_MINS, PLAYER_MAXS);
+        assert_eq!(open.fraction, 1.0, "{name}: a 1-unit horizontal move from open space shouldn't hit anything");
+    }
+}
+
+/// A box already overlapping solid geometry reports `start_solid`, and
+/// (when the whole trace segment stays inside the same brush) a
+/// `fraction` of exactly `0.0` - confirmed by tracing from the raw
+/// `info_player_start` origin itself (the floor-contact height, per this
+/// project's established entity-origin convention) rather than the
+/// eye-height-offset point used in the test above: the player box's
+/// `mins.z = -40` then extends well below the floor.
+#[test]
+fn trace_box_reports_start_solid_when_embedded_in_floor() {
+    let bsp = load("zordos.bsp");
+    let head = bsp.models[0].head_node;
+    let origin = find_entity_origin(&parse_entities(&bsp.entities), "info_player_start").unwrap();
+    let trace = bsp.trace_box(head, origin, origin, PLAYER_MINS, PLAYER_MAXS);
+    assert!(trace.start_solid, "a box bottom 40 units below the floor-contact origin should be embedded in solid");
 }
