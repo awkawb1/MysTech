@@ -179,6 +179,29 @@ entries once they're no longer relevant.
   validation suite (which only checked numeric finite-ness/blend-amount,
   not plausibility of the resulting silhouette) - another case for
   "screenshots must actually be inspected," see "Workflow conventions."
+- **Interactive viewer's `--flythrough` camera looked at the wrong thing on
+  its last leg**: computed `look_dir` by extrapolating the raw travel
+  direction (`b - a`) rather than aiming at the destination waypoint `b`
+  itself. Once the camera got close to the final waypoint this pointed it
+  *past* the destination into unintended territory, producing a near-
+  black frame (faint triangle silhouettes only - the exact visual
+  signature of a prior "camera embedded in a wall" bug, which made it
+  worth checking `BspFile::leaf_at`/`CONTENTS_SOLID` at that exact eye
+  position before concluding anything - it came back open, ruling that
+  theory out and pointing at the look-direction math instead). Fixed by
+  aiming from `eye` toward `b` (falling back to the old travel-direction
+  vector only in the last instant before `eye` reaches `b` exactly).
+- **`--flythrough` silently skipped a whole waypoint**: stepped its
+  animation clock from wall-clock `Instant::elapsed()`, so a single slow
+  frame (the Vulkan surface-support warning below was enough on this
+  machine) could let real elapsed time jump straight past an entire
+  leg's time window between two `AboutToWait` ticks, and its last-leg
+  index tracking only fires once per *newly observed* leg - a skipped
+  leg index never gets a screenshot. Fixed by advancing a fixed virtual
+  time step per frame instead of real elapsed time, so every leg is
+  visited at least once regardless of how slow any individual frame is
+  (the whole fly-through just takes longer in wall-clock time if
+  rendering is slow).
 
 ## Environment quirks
 
@@ -222,7 +245,41 @@ entries once they're no longer relevant.
   rendering change actually works - the screenshot has to actually be
   looked at (see "Workflow conventions" below). If a background worker never
   reports back, check for a stuck/cut-off state like this one before
-  assuming it's still running.
+  assuming it's still running. Happened a second time on the interactive-
+  viewer task - same pattern, same fix (pick up the interrupted work
+  directly rather than re-spawning a fresh background task with no
+  memory of the in-progress state).
+- **A real live `winit` window needs more than `vulkan-loader` in
+  `LD_LIBRARY_PATH`**: a plain `nix-shell -p cargo rustc vulkan-loader`
+  (the pattern used for every headless `render_headless*`/offscreen
+  example so far) fails live window creation outright on this machine's
+  Wayland session: `WaylandError(Connection(NoWaylandLib))`. `winit`
+  needs `libwayland-client.so` (and `libxkbcommon.so` for keyboard
+  layout handling) findable too - add `wayland` and `libxkbcommon` to
+  both the `-p` list and `LD_LIBRARY_PATH` (e.g.
+  `$(nix eval --raw nixpkgs#wayland)/lib:$(nix eval --raw nixpkgs#libxkbcommon)/lib`
+  alongside the existing vulkan-loader path). `nix develop`'s devShell
+  doesn't have these wired in either as of this writing - only the
+  manual `nix-shell` path has been confirmed to actually open a real
+  window on this host.
+- **`get_physical_device_surface_support: Initialization of an object has
+  failed`** (a `wgpu_hal::vulkan::adapter` error-level log line) appears
+  once at live-window startup on this machine's NVIDIA driver/ICD but
+  does not appear to be fatal - live rendering and presentation still
+  worked in practice once a timing bug (see "Known bugs fixed") stopped
+  masking the symptom. Plausibly related to the already-documented
+  NVIDIA `nvidia_icd.json` non-determinism below; not chased further
+  since output was ultimately correct.
+- **`anox-viewer`'s `skybox_paints_background_behind_map_geometry` test is
+  flaky in the full `cargo test --workspace` batch run, but passes
+  reliably in isolation** (`cargo test -p anox-viewer --test viewer_test
+  skybox_paints_background_behind_map_geometry`) - confirmed independently
+  on two separate occasions by two different sessions, neither of which
+  had touched anything related to skyboxes. Not yet root-caused, but
+  likely the same class of issue as the NVIDIA ICD non-determinism
+  documented above (multiple tests in one binary contending for GPU
+  resources) rather than a real bug - re-run the specific test in
+  isolation before trusting a failure here.
 
 ## Open / unverified
 

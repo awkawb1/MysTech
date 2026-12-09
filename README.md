@@ -18,7 +18,7 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, `GRAPHICS.dat`) | Fully parsed (including `//` comments), validated against all 195 real files across all 4 archives |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, named animation sequences with adjacent-keyframe interpolation, and facial morph blending (in bind space, before skinning) decoded and validated against all 140 real `version == 11` files |
 | `anox-ape` | `.ape` dialogue/script format (`GAMEFLOW.dat`) | Reverse-engineered from scratch (no public spec): universal length-prefixed string encoding + best-effort dialogue-line grouping (speaker, text, portrait side, tags, picture, player choices), validated against all 137 real files (259,360 strings, 6,489 dialogue lines) |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer: lightmapped static world + visible brush submodels, 6-face cubemap skyboxes (`GRAPHICS.dat`), `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, and skeletally skinned `.ctc` character models |
+| `anox-viewer` | n/a - renders the above | Headless wgpu renderer (lightmapped static world + visible brush submodels, 6-face cubemap skyboxes, `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, skeletally skinned `.ctc` characters) plus a real-time interactive windowed viewer (`winit` + live `wgpu::Surface`, free-fly/noclip WASD + mouse-look, BSP PVS-culled draw calls, backface culling for interior viewpoints) |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
@@ -35,8 +35,10 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | ![Populated interior scene](screenshots/06-zordos-populated.png) |
 | Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | Full populated map scene: 71 entities resolved via `entity.dat`/`.mda` + `11-10-11` MD2 vertex precision + alpha cutout & translucent display glass |
 | ![Skinned CTC characters in scene](screenshots/07-ctc-characters-in-scene.png) | ![OneGate skybox, submodels, and ATD textures](screenshots/08-onegate-skybox-submodels-atd.png) |
-| ![CTC animation playback and morph blending](screenshots/09-ctc-animation-playback-and-morph.png) | |
-| Sly Boots mid-`talk_a` animation (adjacent-keyframe interpolation) with the `1_Mouth_A` facial morph blended in | |
+| ![CTC animation playback and morph blending](screenshots/09-ctc-animation-playback-and-morph.png) | ![Interactive viewer overview](screenshots/10-interactive-viewer-overview.png) |
+| Sly Boots mid-`talk_a` animation (adjacent-keyframe interpolation) with the `1_Mouth_A` facial morph blended in | Live interactive viewer, free-fly camera, real `winit` window + PVS-culled draw calls |
+| ![Interactive viewer in Zordo's Gun Shop](screenshots/10-interactive-viewer-gunshop.png) | |
+| Same live session, different room (fewer PVS-visible faces drawn here) - both frames captured via `--flythrough`'s scripted waypoints, not a static camera | |
 | Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | OneGate Shuttle Station (`onegatestn.bsp`): 6-face cubemap skybox (`GRAPHICS.dat`), 78 visible brush submodels, and `.atd` animated/procedural textures (`ANACHRONOX TOURS`, `POOPER`, `myst_proc1`) |
 
 ## Building
@@ -65,4 +67,11 @@ cargo run --release --example validate -p anox-bsp -- /path/to/anoxdata/MAPS.dat
 ```sh
 cargo run --release --example render_headless -p anox-viewer -- \
   --data-dir /path/to/anoxdata --map zordos.bsp --populate --closeup --out render.png
+```
+
+Or fly around a real map in a live window (WASD + mouse-look, Escape to quit; `--flythrough` instead scripts a short input-free camera path and saves a screenshot per waypoint, useful for verifying the window/PVS/culling pipeline without a human at the keyboard):
+
+```sh
+cargo run --release --example interactive -p anox-viewer -- \
+  --data-dir /path/to/anoxdata --map zordos.bsp --populate
 ```
