@@ -85,6 +85,31 @@ fn main() -> ExitCode {
             println!("{name}: lightmap max end {lm_max_end} != lighting lump len {}", bsp.lighting.len());
             problems += 1;
         }
+
+        // PVS: every cluster must see itself, and every real cluster referenced
+        // by a leaf must be in range for the decoded Pvs.
+        match bsp.pvs() {
+            Some(pvs) => {
+                for cluster in 0..pvs.num_clusters() as i16 {
+                    if !pvs.visible(cluster, cluster) {
+                        println!("{name}: cluster {cluster} does not see itself in its own PVS row");
+                        problems += 1;
+                    }
+                }
+                let max_leaf_cluster = bsp.leafs.iter().map(|l| l.cluster).max().unwrap_or(-1);
+                if max_leaf_cluster >= pvs.num_clusters() as i16 {
+                    println!(
+                        "{name}: a leaf references cluster {max_leaf_cluster}, out of range for {} decoded clusters",
+                        pvs.num_clusters()
+                    );
+                    problems += 1;
+                }
+            }
+            None => {
+                println!("{name}: PVS failed to decode");
+                problems += 1;
+            }
+        }
     }
 
     println!("{} maps checked, {problems} problems found", names.len());

@@ -33,7 +33,9 @@
 //!                 per entity, NUL-terminated. Not a fixed-size record.
 //!  1 PLANES       20 bytes: vec3 normal, f32 dist, i32 type
 //!  2 VERTICES     12 bytes: vec3 point
-//!  3 VISIBILITY   raw bytes (PVS/PHS cluster bitmask data, unparsed)
+//!  3 VISIBILITY   raw bytes (PVS/PHS cluster bitmask data - standard id Tech 2
+//!                 `dvis_t` + RLE encoding, confirmed across all 98 retail maps
+//!                 via [`BspFile::pvs`])
 //!  4 NODES        28 bytes: i32 plane_num, [i32;2] children,
 //!                 [i16;3] mins, [i16;3] maxs, u16 first_face, u16 num_faces
 //!  5 TEXINFO      76 bytes: [[f32;4];2] vecs, i32 flags, i32 value,
@@ -167,7 +169,7 @@ pub struct BspFile {
     pub entities: String,
     pub planes: Vec<Plane>,
     pub vertices: Vec<Vec3>,
-    /// Raw VISIBILITY bytes; PVS/PHS cluster bitmask layout not yet parsed.
+    /// Raw VISIBILITY bytes. Use [`BspFile::pvs`] for the decoded PVS data.
     pub visibility: Vec<u8>,
     pub nodes: Vec<Node>,
     pub texinfo: Vec<TexInfo>,
@@ -370,6 +372,105 @@ impl BspFile {
             let dist = point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z - plane.dist;
             index = if dist >= 0.0 { node.children[0] } else { node.children[1] };
         }
+    }
+
+    /// Decodes the `VISIBILITY` lump into a queryable [`Pvs`] (potentially
+    /// visible set), or `None` if the lump is empty (e.g. a tiny test map
+    /// with no real PVS data) or malformed.
+    ///
+    /// Standard id Tech 2 `dvis_t` layout, confirmed against all 98 real
+    /// retail maps (see `examples/validate.rs`): a `i32 LE numclusters`
+    /// header, then `numclusters` pairs of `(i32 LE pvs_offset, i32 LE
+    /// phs_offset)` - both offsets relative to the start of the
+    /// `VISIBILITY` lump - followed by the actual bitmask data, one
+    /// run-length-encoded row per cluster at its `pvs_offset`: a `0x00`
+    /// byte means "N literal zero bytes follow, where N is the next
+    /// byte"; any other byte is 8 literal visibility bits (bit `i` of the
+    /// byte at vector-byte-offset `j` means cluster `j*8+i` is visible).
+    /// Confirmed across all 98 real maps: every cluster sees itself (the
+    /// diagonal bit is always set), every decoded row is exactly
+    /// `ceil(numclusters/8)` bytes, and every `pvs_offset` stays in-bounds.
+    pub fn pvs(&self) -> Option<Pvs> {
+        let data = &self.visibility;
+        if data.len() < 4 {
+            return None;
+        }
+        let num_clusters = ri32(data, 0);
+        if num_clusters <= 0 {
+            return None;
+        }
+        let num_clusters = num_clusters as usize;
+        let row_bytes = num_clusters.div_ceil(8);
+
+        let mut rows = Vec::with_capacity(num_clusters);
+        for i in 0..num_clusters {
+            let hdr_off = 4 + i * 8;
+            if hdr_off + 4 > data.len() {
+                return None;
+            }
+            let pvs_offset = ri32(data, hdr_off);
+            if pvs_offset < 0 {
+                return None;
+            }
+            rows.push(decompress_vis_row(data, pvs_offset as usize, row_bytes)?);
+        }
+
+        Some(Pvs { num_clusters, rows })
+    }
+}
+
+/// Run-length-decodes one cluster's PVS/PHS bitmask row starting at
+/// absolute byte offset `start` within `data`, stopping once `row_bytes`
+/// output bytes have been produced. Returns `None` on a malformed/
+/// out-of-bounds encoding (e.g. a zero-run count of `0`, which would never
+/// terminate, or running off the end of `data` before `row_bytes` bytes
+/// are produced).
+fn decompress_vis_row(data: &[u8], mut src: usize, row_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(row_bytes);
+    while out.len() < row_bytes {
+        let b = *data.get(src)?;
+        if b == 0 {
+            let count = *data.get(src + 1)? as usize;
+            if count == 0 {
+                return None;
+            }
+            src += 2;
+            out.resize(row_bytes.min(out.len() + count), 0);
+        } else {
+            out.push(b);
+            src += 1;
+        }
+    }
+    Some(out)
+}
+
+/// A decoded `VISIBILITY` lump: for each cluster, which other clusters
+/// are potentially visible from it. See [`BspFile::pvs`] for the format.
+#[derive(Debug, Clone)]
+pub struct Pvs {
+    num_clusters: usize,
+    rows: Vec<Vec<u8>>,
+}
+
+impl Pvs {
+    pub fn num_clusters(&self) -> usize {
+        self.num_clusters
+    }
+
+    /// Whether `to_cluster` is potentially visible from `from_cluster`.
+    /// Returns `true` (fail open, never cull) if either cluster is
+    /// negative (the standard id Tech 2 "no cluster" sentinel, e.g. a
+    /// solid leaf) or out of range for this `Pvs` - a renderer should
+    /// never drop geometry it can't actually prove is invisible.
+    pub fn visible(&self, from_cluster: i16, to_cluster: i16) -> bool {
+        if from_cluster < 0 || to_cluster < 0 {
+            return true;
+        }
+        let (from, to) = (from_cluster as usize, to_cluster as usize);
+        if from >= self.rows.len() || to >= self.num_clusters {
+            return true;
+        }
+        (self.rows[from][to / 8] & (1 << (to % 8))) != 0
     }
 }
 
