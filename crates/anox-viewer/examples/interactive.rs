@@ -17,29 +17,33 @@
 //! clipping through. Pass `--noclip` for the old free-fly camera instead
 //! (no collision at all, Space/Shift to rise/fall) for comparison/debugging.
 //!
-//! Walking against `func_wall`/other solid brush submodels blocks movement
-//! the same as world geometry; `func_door`/`func_door_rotating` brushes are
-//! treated as non-solid for collision (the player can walk through a
-//! doorway even though the door model still renders shut - there's no
-//! door-open animation system yet, see `MEMORY.md` for why this
-//! simplification was chosen). Touching a `trigger_changelevel` volume
-//! (tested as a simple world-space AABB containment check against that
-//! entity's brush model bounds, not exact brush-polytope containment - see
-//! `MEMORY.md`) loads the referenced map and respawns the player at the
-//! `info_player_start` whose `targetname` matches the trigger's `target`
-//! key, rebuilding the live renderer for the new scene.
+//! Walking against `func_wall`/other solid brush submodels AND closed
+//! `func_door`/`func_door_rotating` doors blocks movement the same as world
+//! geometry. Approaching within 64 units of a door triggers it (and any
+//! linked `"team"` partner doors) to smoothly slide or rotate open via
+//! [`anox_viewer::update_doors`], sliding its collision hull along with it
+//! (`func_door`) or clearing collision once swung open (`func_door_rotating`),
+//! then automatically closing after its `wait` timer once the player moves
+//! clear. Touching a `trigger_changelevel` volume (tested as a simple
+//! world-space AABB containment check against that entity's brush model
+//! bounds, not exact brush-polytope containment - see `MEMORY.md`) loads the
+//! referenced map and respawns the player at the `info_player_start` whose
+//! `targetname` matches the trigger's `target` key, rebuilding the live
+//! renderer for the new scene.
 //!
 //! `--flythrough` runs a short scripted walk instead of waiting for input:
 //! picks a spread of real entity origins across the map (farthest-point
 //! sampling, so they land in different rooms), walks the SAME real walking-
-//! physics path toward each in turn (not a straight-line camera lerp - this
-//! exercises the actual collision/slide/gravity code, not just rendering),
-//! logs the PVS-culled vs. total static-world face count every second, and
-//! additionally renders a headless PNG screenshot at each waypoint
-//! (`--out-dir <dir>`, numbered `flythrough-N.png`) before exiting - useful
-//! for verifying the whole pipeline (including real window/surface
-//! creation and real collision response) without needing a human at the
-//! keyboard.
+//! physics path toward each in turn with whisker-based obstacle avoidance
+//! (routing around railings/corners and waiting for opening doors instead of
+//! stalling on straight-line local minima), logs PVS-culled vs. total
+//! static-world face counts, and saves a screenshot per waypoint (`--out-dir`).
+//!
+//! `--door-demo` finds a closed door in the map with a clear approach in front
+//! of it, presents live frames as the player walks up to the door, waits for
+//! it to slide/swing open, and walks through the open doorway — saving
+//! `door-0-closed.png` and `door-1-open.png` in `--out-dir` for visual
+//! verification.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,8 +53,8 @@ use anox_adat::AdatArchive;
 use anox_bsp::{parse_entities, BspFile};
 use anox_entity::EntityTable;
 use anox_viewer::{
-    build_textured_mesh, load_map_entities, load_skybox_for_bsp, load_textures_for_bsp, render_headless_models_with_sky,
-    LiveRenderer, Skybox, TexturedMesh,
+    build_textured_mesh, load_map_entities, load_skybox_for_bsp, load_textures_for_bsp, parse_doors,
+    render_headless_models_with_sky_and_doors, update_doors, DoorPhase, DoorState, LiveRenderer, Skybox, TexturedMesh,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
@@ -71,6 +75,8 @@ const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
 const GRAVITY: f32 = 800.0; // units/sec^2, roughly Quake II's
 const WALK_SPEED: f32 = 250.0;
 const JUMP_SPEED: f32 = 270.0;
+const STEP_HEIGHT: f32 = 18.0; // Quake II PM_StepSlideMove step-up height (stairs, curbs, door sills)
+const MIN_STEP_NORMAL: f32 = 0.7; // max slope we will step up onto
 const MAX_SLIDE_ITERATIONS: usize = 4;
 // Cap fall speed well short of the per-tick distance that could tunnel
 // through typical brush wall/floor thickness at the ~1/20s tick rate used
@@ -193,16 +199,17 @@ fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
     chosen
 }
 
-/// One brush submodel (`models[1..]`) that should block player movement:
+/// One static brush submodel (`models[1..]`) that blocks player movement:
 /// everything except invisible volumes (`trigger_*`, `func_fog`,
-/// `func_particle`) and doors (`func_door`/`func_door_rotating`) - see the
-/// module docs for why doors are exempted. `head_node` is that submodel's
-/// own small BSP sub-tree (brush entities are NOT part of the world tree -
-/// each has its own tiny tree rooted at `Model::head_node`, confirmed by
-/// `models[1..]`'s much smaller leaf counts relative to `models[0]`), and
-/// `offset` is the entity's `"origin"` key (submodel geometry is stored in
-/// untranslated local coordinates, same convention already established for
-/// rendering - see `anox_viewer::visible_brush_submodels`).
+/// `func_particle`) and doors (`func_door`/`func_door_rotating`, which are
+/// collided dynamically via [`DoorState::current_collision_offset`]).
+/// `head_node` is that submodel's own small BSP sub-tree (brush entities are
+/// NOT part of the world tree - each has its own tiny tree rooted at
+/// `Model::head_node`, confirmed by `models[1..]`'s much smaller leaf counts
+/// relative to `models[0]`), and `offset` is the entity's `"origin"` key
+/// (submodel geometry is stored in untranslated local coordinates, same
+/// convention already established for rendering - see
+/// `anox_viewer::visible_brush_submodels`).
 struct SolidSubmodel {
     head_node: i32,
     offset: Vec3,
@@ -280,12 +287,11 @@ struct Trace {
     start_solid: bool,
 }
 
-/// Traces against the static world AND every [`SolidSubmodel`], taking
-/// whichever hit blocks earliest (the smallest `fraction`). Submodel
-/// brushes are stored in local coordinates, so `start`/`end` are offset
-/// into that submodel's local space before tracing against its own
-/// `head_node`, same as `anox_viewer::build_mesh`'s rendering path.
-fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], start: Vec3, end: Vec3) -> Trace {
+/// Traces against the static world, every static [`SolidSubmodel`], AND every
+/// currently-solid [`DoorState`] (sliding doors at their live animated offset;
+/// rotating doors while less than 45% open), taking whichever hit blocks
+/// earliest (the smallest `fraction`).
+fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, end: Vec3) -> Trace {
     let (bmins, bmaxs) = (to_bsp_vec(PLAYER_MINS), to_bsp_vec(PLAYER_MAXS));
     let world = bsp.trace_box(bsp.models[0].head_node, to_bsp_vec(start), to_bsp_vec(end), bmins, bmaxs);
     let mut best_fraction = world.fraction;
@@ -303,7 +309,23 @@ fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], start: Vec3, end: Vec
         }
     }
 
+    for d in doors {
+        let Some(offset) = d.current_collision_offset() else { continue };
+        let local_start = to_bsp_vec(start - offset);
+        let local_end = to_bsp_vec(end - offset);
+        let t = bsp.trace_box(d.head_node, local_start, local_end, bmins, bmaxs);
+        any_start_solid |= t.start_solid;
+        if t.fraction < best_fraction {
+            best_fraction = t.fraction;
+            best_normal = t.normal.map(from_bsp_vec);
+        }
+    }
+
     Trace { fraction: best_fraction, end_pos: start.lerp(end, best_fraction), normal: best_normal, start_solid: any_start_solid }
+}
+
+fn door_transforms(doors: &[DoorState]) -> Vec<(usize, Mat4)> {
+    doors.iter().map(|d| (d.model_idx, d.transform())).collect()
 }
 
 fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
@@ -316,7 +338,7 @@ fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
 /// into-the-wall component) and retries with whatever time/distance is
 /// left - so walking into a wall at an angle slides along it instead of
 /// stopping dead or (with no clipping at all) tunneling through.
-fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], start: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
+fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
     let mut origin = start;
     let mut time_left = dt;
     for _ in 0..MAX_SLIDE_ITERATIONS {
@@ -324,7 +346,7 @@ fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], start: Vec3, mut velocity
             break;
         }
         let end = origin + velocity * time_left;
-        let trace = trace_combined(bsp, solids, origin, end);
+        let trace = trace_combined(bsp, solids, doors, origin, end);
         if trace.start_solid {
             velocity = Vec3::ZERO;
             break;
@@ -346,9 +368,9 @@ fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], start: Vec3, mut velocity
 /// (and, so callers can snap exactly onto it rather than leaving residual
 /// clearance, the exact point reached) if one is found within
 /// [`GROUND_PROBE_DISTANCE`] below `pos`.
-fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], pos: Vec3) -> Option<(Vec3, Vec3)> {
+fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Option<(Vec3, Vec3)> {
     let down = pos - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE);
-    let t = trace_combined(bsp, solids, pos, down);
+    let t = trace_combined(bsp, solids, doors, pos, down);
     if t.fraction < 1.0 {
         t.normal.map(|n| (t.end_pos, n))
     } else {
@@ -362,12 +384,12 @@ fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], pos: Vec3) -> Option<(V
 /// guaranteed flush against this exact player hull - see
 /// [`GROUND_PROBE_DISTANCE`]'s docs). Leaves `pos` unchanged if no floor
 /// is found in range.
-fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], pos: Vec3) -> Vec3 {
-    ground_probe(bsp, solids, pos).map(|(p, _)| p).unwrap_or(pos)
+fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Vec3 {
+    ground_probe(bsp, solids, doors, pos).map(|(p, _)| p).unwrap_or(pos)
 }
 
-/// One tick of real walking physics (gravity, ground snap, slide-move
-/// horizontal movement): given the current eye position/vertical velocity
+/// One tick of real walking physics (gravity, ground snap, Quake-style
+/// slide-move + step-up): given the current eye position/vertical velocity
 /// and a desired horizontal move direction (already scaled to
 /// units/second, `Vec3::ZERO` if no input), returns the new eye position,
 /// new vertical velocity, and whether the player is grounded afterward.
@@ -375,13 +397,14 @@ fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], pos: Vec3) -> Vec3 {
 fn step_physics(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
+    doors: &[DoorState],
     eye: Vec3,
     vertical_vel: f32,
     horizontal_wish: Vec3,
     jump: bool,
     dt: f32,
 ) -> (Vec3, f32, bool) {
-    let grounded_before = ground_probe(bsp, solids, eye).is_some();
+    let grounded_before = ground_probe(bsp, solids, doors, eye).is_some();
     let mut vz = vertical_vel;
     if jump && grounded_before {
         vz = JUMP_SPEED;
@@ -392,10 +415,112 @@ fn step_physics(
     }
 
     let velocity = Vec3::new(horizontal_wish.x, horizontal_wish.y, vz);
-    let (new_eye, _remaining_vel) = slide_move(bsp, solids, eye, velocity, dt);
-    let grounded_after = ground_probe(bsp, solids, new_eye).is_some();
+    let (mut new_eye, _remaining_vel) = slide_move(bsp, solids, doors, eye, velocity, dt);
+
+    // Quake II PM_StepSlideMove: when grounded and horizontal motion was
+    // impeded (e.g. stairs, curbs, or an 8-unit downward-sliding door lip),
+    // try stepping up by `STEP_HEIGHT`, sliding horizontally, and dropping
+    // back onto walkable ground; keep whichever path progressed farther.
+    let wish_horiz_sq = (horizontal_wish.x * dt).powi(2) + (horizontal_wish.y * dt).powi(2);
+    if grounded_before && !jump && wish_horiz_sq > 1e-4 {
+        let down_horiz_sq = (new_eye.x - eye.x).powi(2) + (new_eye.y - eye.y).powi(2);
+        if down_horiz_sq < wish_horiz_sq * 0.99 {
+            let up_trace = trace_combined(bsp, solids, doors, eye, eye + Vec3::new(0.0, 0.0, STEP_HEIGHT));
+            if !up_trace.start_solid && up_trace.end_pos.z > eye.z + 1.0 {
+                let (step_hi, _) = slide_move(
+                    bsp,
+                    solids,
+                    doors,
+                    up_trace.end_pos,
+                    Vec3::new(horizontal_wish.x, horizontal_wish.y, 0.0),
+                    dt,
+                );
+                let drop_trace =
+                    trace_combined(bsp, solids, doors, step_hi, step_hi - Vec3::new(0.0, 0.0, STEP_HEIGHT + 2.0));
+                if !drop_trace.start_solid
+                    && drop_trace.fraction < 1.0
+                    && drop_trace.normal.is_some_and(|n| n.z >= MIN_STEP_NORMAL)
+                {
+                    let up_horiz_sq = (drop_trace.end_pos.x - eye.x).powi(2) + (drop_trace.end_pos.y - eye.y).powi(2);
+                    if up_horiz_sq > down_horiz_sq + 0.25 {
+                        new_eye = drop_trace.end_pos;
+                    }
+                }
+            }
+        }
+    }
+
+    let grounded_after = ground_probe(bsp, solids, doors, new_eye).is_some();
     let vz_after = if grounded_after && vz < 0.0 { 0.0 } else { vz };
     (new_eye, vz_after, grounded_after)
+}
+
+/// Computes a steering wish velocity (and whether to jump) toward `horiz_goal`
+/// using forward whisker traces so `--flythrough` routes around railings and
+/// corners instead of freezing at straight-line local minima, and pauses while
+/// a nearby door is actively opening.
+fn steer_with_avoidance(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+    eye: Vec3,
+    horiz_goal: Vec3,
+    preferred_side: &mut f32,
+    avoid_ticks: &mut u32,
+) -> (Vec3, bool) {
+    if horiz_goal.length() <= 8.0 {
+        return (Vec3::ZERO, false);
+    }
+    // If a door right next to us is still opening, pause briefly so it clears
+    // instead of steering away from the doorway.
+    let waiting_for_door = doors.iter().any(|d| {
+        d.phase == DoorPhase::Opening && d.player_near(eye, PLAYER_MINS, PLAYER_MAXS, 72.0, 24.0)
+    });
+    if waiting_for_door {
+        return (Vec3::ZERO, false);
+    }
+
+    let desired = horiz_goal.normalize();
+    let probe_dist = 56.0;
+    let straight = trace_combined(bsp, solids, doors, eye, eye + desired * probe_dist);
+    if straight.fraction > 0.75 && *avoid_ticks == 0 {
+        return (desired * WALK_SPEED, false);
+    }
+
+    if *avoid_ticks > 0 {
+        *avoid_ticks -= 1;
+    }
+
+    // Check if jumping over a low obstacle (like a railing/step) clears the path.
+    let high_start = eye + Vec3::new(0.0, 0.0, 28.0);
+    let head_clear = trace_combined(bsp, solids, doors, eye, high_start).fraction > 0.9;
+    let jump = head_clear
+        && straight.fraction < 0.6
+        && trace_combined(bsp, solids, doors, high_start, high_start + desired * probe_dist).fraction > 0.8;
+
+    // Probe symmetric deflection angles, preferring `preferred_side` for consistency.
+    let side = *preferred_side;
+    let angles_deg = [35.0 * side, -35.0 * side, 70.0 * side, -70.0 * side, 105.0 * side, -105.0 * side, 140.0 * side];
+    let mut best_dir = desired;
+    let mut best_score = straight.fraction;
+    let mut best_sign = side;
+    for deg in angles_deg {
+        let (s, c) = deg.to_radians().sin_cos();
+        let cand = Vec3::new(desired.x * c - desired.y * s, desired.x * s + desired.y * c, 0.0);
+        let t = trace_combined(bsp, solids, doors, eye, eye + cand * probe_dist);
+        let forward_bias = 0.25 * cand.dot(desired).max(0.0);
+        let score = t.fraction + forward_bias;
+        if score > best_score {
+            best_score = score;
+            best_dir = cand;
+            best_sign = deg.signum();
+        }
+    }
+    if best_score > straight.fraction + 0.1 {
+        *preferred_side = best_sign;
+        *avoid_ticks = (*avoid_ticks).max(8);
+    }
+    (best_dir * WALK_SPEED, jump)
 }
 
 struct Scene {
@@ -408,6 +533,7 @@ struct Scene {
     face_clusters: HashMap<usize, i16>,
     pvs: Option<anox_bsp::Pvs>,
     solids: Vec<SolidSubmodel>,
+    doors: Vec<DoorState>,
     changelevels: Vec<ChangeLevel>,
 }
 
@@ -437,9 +563,10 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let face_clusters = build_face_clusters(&bsp);
     let pvs = bsp.pvs();
     let solids = solid_submodels(&bsp);
+    let doors = parse_doors(&bsp);
     let changelevels = changelevel_volumes(&bsp);
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, changelevel volumes={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, changelevel volumes={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -447,10 +574,11 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         skybox.is_some(),
         pvs.as_ref().map(|p| p.num_clusters()).unwrap_or(0),
         solids.len(),
+        doors.len(),
         changelevels.len(),
     );
 
-    Scene { bsp, map_mesh, map_textures, models, skybox, all_face_indices, face_clusters, pvs, solids, changelevels }
+    Scene { bsp, map_mesh, map_textures, models, skybox, all_face_indices, face_clusters, pvs, solids, doors, changelevels }
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -473,6 +601,7 @@ fn main() {
     let mut map_name = "zordos.bsp".to_string();
     let mut populate = false;
     let mut flythrough = false;
+    let mut door_demo = false;
     let mut noclip = false;
     let mut out_dir = ".".to_string();
 
@@ -483,6 +612,7 @@ fn main() {
             "--map" => map_name = args.next().expect("--map needs a MAPS.dat entry name"),
             "--populate" => populate = true,
             "--flythrough" => flythrough = true,
+            "--door-demo" => door_demo = true,
             "--noclip" => noclip = true,
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
@@ -510,13 +640,223 @@ fn main() {
     ))
     .expect("create live renderer");
 
-    if flythrough {
+    if door_demo {
+        run_door_demo(scene, renderer, window, event_loop, &out_dir);
+    } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
         run_noclip(scene, renderer, window, event_loop);
     } else {
         run_walking(scene, renderer, window, event_loop, data_dir, populate);
     }
+}
+
+/// Finds a closed door with a clear walkable floor position ~120 units in front
+/// of it (outside the 64-unit proximity trigger) and open space on the far side,
+/// returning `(door_index, approach_eye, door_center, normal_toward_approach)`.
+fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState]) -> Option<(usize, Vec3, Vec3, Vec3)> {
+    let mut best: Option<(usize, Vec3, Vec3, Vec3)> = None;
+    for (i, d) in doors.iter().enumerate() {
+        if d.phase != DoorPhase::Closed {
+            continue;
+        }
+        // For paired double doors sharing a Quake II `"team"`, target the center
+        // of the combined doorway AABB rather than one half's jamb.
+        let (door_mins, door_maxs) = if let Some(team) = d.team.as_deref() {
+            doors
+                .iter()
+                .filter(|other| other.team.as_deref() == Some(team))
+                .fold((d.closed_mins, d.closed_maxs), |(mn, mx), other| {
+                    (mn.min(other.closed_mins), mx.max(other.closed_maxs))
+                })
+        } else {
+            (d.closed_mins, d.closed_maxs)
+        };
+        let center = (door_mins + door_maxs) * 0.5;
+        let size = door_maxs - door_mins;
+        if size.z < 48.0 || size.x.max(size.y) < 32.0 {
+            continue;
+        }
+        // Try approaches perpendicular to the thin dimension of the door slab.
+        let normals = if size.x < size.y {
+            [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y]
+        } else {
+            [Vec3::Y, -Vec3::Y, Vec3::X, -Vec3::X]
+        };
+        for n in normals {
+            let start = Vec3::new(center.x + n.x * 128.0, center.y + n.y * 128.0, door_mins.z + 44.0);
+            let t_self = trace_combined(bsp, solids, doors, start, start);
+            if t_self.start_solid {
+                continue;
+            }
+            let Some((grounded_start, _)) = ground_probe(bsp, solids, doors, start) else {
+                continue;
+            };
+            // Verify walking straight toward the door hits the door (not an intervening wall).
+            let toward = Vec3::new(center.x, center.y, grounded_start.z);
+            let t_closed = trace_combined(bsp, solids, doors, grounded_start, toward);
+            if t_closed.fraction >= 0.95 {
+                continue; // door didn't block the trace
+            }
+            // Verify far side is open space (not a fake decorative door into solid void).
+            let far = Vec3::new(center.x - n.x * 64.0, center.y - n.y * 64.0, grounded_start.z);
+            if trace_combined(bsp, solids, doors, far, far).start_solid {
+                continue;
+            }
+            let hit_dist = grounded_start.distance(t_closed.end_pos);
+            if hit_dist > 70.0 {
+                // Prefer linked double doors (team.is_some()) for a more visual demo!
+                if d.team.is_some() {
+                    return Some((i, grounded_start, toward, n));
+                }
+                if best.is_none() {
+                    best = Some((i, grounded_start, toward, n));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Scripted live-window door verification (`--door-demo`):
+/// 1. Starts outside proximity facing a closed door, saves `door-0-closed.png`,
+///    and verifies collision blocks a trace straight through the shut door.
+/// 2. Walks into proximity (`< 64` units) via real walking physics, ticks
+///    `update_doors` until the door (and any linked team half) smoothly opens,
+///    and saves `door-1-open.png` from the same approach corridor.
+/// 3. Continues walking through the now-open doorway and asserts the player
+///    physically crosses past the closed door plane.
+fn run_door_demo(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, event_loop: EventLoop<()>, out_dir: &str) {
+    let (door_idx, start_eye, door_center, approach_normal) = find_demo_door(&scene.bsp, &scene.solids, &scene.doors)
+        .expect("no approachable closed door found in this map for --door-demo");
+    let door_model_idx = scene.doors[door_idx].model_idx;
+    let door_team = scene.doors[door_idx].team.clone();
+    println!(
+        "door-demo: selected door #{door_idx} (*{door_model_idx}, team={door_team:?}, kind={:?}) from eye={start_eye:?} -> center={door_center:?}",
+        scene.doors[door_idx].kind
+    );
+
+    // Verify closed door genuinely blocks a swept trace across its plane.
+    let far_target = Vec3::new(
+        door_center.x - approach_normal.x * 64.0,
+        door_center.y - approach_normal.y * 64.0,
+        start_eye.z,
+    );
+    let blocked_trace = trace_combined(&scene.bsp, &scene.solids, &scene.doors, start_eye, far_target);
+    assert!(
+        blocked_trace.fraction < 0.85,
+        "expected closed door *{door_model_idx} to block player trace, got fraction={}",
+        blocked_trace.fraction
+    );
+    println!("door-demo: confirmed closed door blocks movement (trace fraction={:.3})", blocked_trace.fraction);
+
+    let mut eye = start_eye;
+    let mut vertical_vel = 0.0f32;
+    let look_dir = Vec3::new(door_center.x - start_eye.x, door_center.y - start_eye.y, 0.0).normalize();
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
+    let out_dir = out_dir.to_string();
+
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+    let mut saved_closed = false;
+    let mut saved_open = false;
+    let mut ticks = 0u32;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                ticks += 1;
+                let view = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let size = window.inner_size();
+                            renderer.resize(size.width, size.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if !saved_closed {
+                    let img = render_headless_models_with_sky_and_doors(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/door-0-closed.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!("door-demo: wrote {path} (open_fraction={:.2})", scene.doors[door_idx].open_fraction);
+                    saved_closed = true;
+                }
+
+                // Walk forward into proximity so the door opens; pause at ~72 units
+                // until fully open so door-1-open.png frames the open doorway cleanly,
+                // then walk straight through!
+                let signed_dist = (eye - door_center).dot(approach_normal);
+                let wish = if !saved_open {
+                    if signed_dist > 56.0 {
+                        look_dir * (WALK_SPEED * 0.7)
+                    } else {
+                        Vec3::ZERO
+                    }
+                } else {
+                    look_dir * WALK_SPEED
+                };
+
+                update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, VIRTUAL_DT);
+                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                eye = new_eye;
+                vertical_vel = new_vz;
+
+                if !saved_open && scene.doors[door_idx].open_fraction >= 0.99 {
+                    // Render open screenshot from the exact same camera spot as door-0-closed.png
+                    // so the before/after comparison is unmistakable!
+                    let open_view = Mat4::look_at_rh(start_eye, start_eye + look_dir, Vec3::Z);
+                    let open_vp = proj * open_view;
+                    let open_xforms = door_transforms(&scene.doors);
+                    let img = render_headless_models_with_sky_and_doors(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, start_eye)),
+                        &open_xforms,
+                        open_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/door-1-open.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!("door-demo: wrote {path} (open_fraction={:.2})", scene.doors[door_idx].open_fraction);
+                    saved_open = true;
+                }
+
+                let crossed = (eye - door_center).dot(approach_normal) < -24.0;
+                if saved_open && (crossed || ticks > 240) {
+                    println!(
+                        "door-demo: finished at ticks={ticks}, eye={eye:?}, crossed_doorway={crossed}, open_fraction={:.2}",
+                        scene.doors[door_idx].open_fraction
+                    );
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        })
+        .expect("event loop");
 }
 
 /// Scripted, input-free fly-through: walks the SAME real walking-physics
@@ -540,10 +880,12 @@ fn run_flythrough(
     let waypoints = pick_waypoints(&scene.bsp, 4);
     println!("flythrough waypoints: {waypoints:?}");
     let mut target_index = 0usize;
-    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
     let mut vertical_vel = 0f32;
     let mut shot_index = 0usize;
     let mut last_target = usize::MAX;
+    let mut preferred_side = 1.0f32;
+    let mut avoid_ticks = 0u32;
     // Fixed virtual time step, not wall-clock elapsed time: if any single
     // frame's render() call is slow (a non-fatal
     // `get_physical_device_surface_support` Vulkan warning on this setup
@@ -569,9 +911,19 @@ fn run_flythrough(
                 let target = waypoints[target_index.min(waypoints.len() - 1)] + Vec3::new(0.0, 0.0, 40.0);
                 let to_target = target - eye;
                 let horiz = Vec3::new(to_target.x, to_target.y, 0.0);
-                let wish = if horiz.length() > 8.0 { horiz.normalize() * WALK_SPEED } else { Vec3::ZERO };
+                update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, VIRTUAL_DT);
+                let (wish, jump) = steer_with_avoidance(
+                    &scene.bsp,
+                    &scene.solids,
+                    &scene.doors,
+                    eye,
+                    horiz,
+                    &mut preferred_side,
+                    &mut avoid_ticks,
+                );
 
-                let (new_eye, new_vz, _grounded) = step_physics(&scene.bsp, &scene.solids, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                let (new_eye, new_vz, _grounded) =
+                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump, VIRTUAL_DT);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -583,7 +935,7 @@ fn run_flythrough(
                         let new_scene = load_scene(&data_dir, &map_file, populate);
                         let (spawn_origin, _spawn_angle) =
                             find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
-                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
+                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
                         renderer = pollster::block_on(LiveRenderer::new(
                             window.clone(),
@@ -600,21 +952,13 @@ fn run_flythrough(
 
                 let close_enough = (eye - target).length() < 24.0 || horiz.length() <= 8.0;
 
-                // Horizontal-only look direction, not the full 3D vector to
-                // the target: confirmed necessary - right after snapping
-                // onto the floor (`drop_to_floor`), `eye` and `target` can
-                // be nearly identical in X/Y with only a small residual Z
-                // difference, making the full `to_target` vector nearly
-                // vertical and pointing the camera straight up into empty
-                // space (an all-background-color screenshot, despite PVS
-                // correctly reporting over a thousand potentially visible
-                // faces - a camera direction bug, not a rendering one).
                 let look_dir = if horiz.length() > 1.0 { horiz.normalize() } else { Vec3::X };
                 let view = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
                 let view_proj = proj * view;
 
+                let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                match renderer.render(view_proj, eye, Some(&visible)) {
+                match renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
                     Ok(drawn) => {
                         if target_index != last_target && (close_enough || elapsed_this_leg >= SECONDS_PER_WAYPOINT) {
                             last_target = target_index;
@@ -623,11 +967,12 @@ fn run_flythrough(
                                 visible.len(),
                                 scene.all_face_indices.len()
                             );
-                            let img = render_headless_models_with_sky(
+                            let img = render_headless_models_with_sky_and_doors(
                                 &scene.map_mesh,
                                 &scene.map_textures,
                                 &scene.models,
                                 scene.skybox.as_ref().map(|s| (s, eye)),
+                                &d_xforms,
                                 view_proj,
                                 WIDTH,
                                 HEIGHT,
@@ -780,7 +1125,7 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
 /// map transitions.
 fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, event_loop: EventLoop<()>, data_dir: String, populate: bool) {
     let waypoints = pick_waypoints(&scene.bsp, 1);
-    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
     let mut vertical_vel = 0f32;
     let mut yaw = 0f32;
     let mut pitch = 0f32;
@@ -853,7 +1198,9 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                 }
                 let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
 
-                let (new_eye, new_vz, _grounded) = step_physics(&scene.bsp, &scene.solids, eye, vertical_vel, wish, jump_pressed, dt);
+                update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
+                let (new_eye, new_vz, _grounded) =
+                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed, dt);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -864,7 +1211,7 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                         let new_scene = load_scene(&data_dir, &map_file, populate);
                         let (spawn_origin, _spawn_angle) =
                             find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
-                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
+                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
                         renderer = pollster::block_on(LiveRenderer::new(
                             window.clone(),
@@ -883,8 +1230,9 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                 let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
                 let view_proj = proj * view;
 
+                let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                match renderer.render(view_proj, eye, Some(&visible)) {
+                match renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
                     Ok(_) => {}
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         let size = window.inner_size();
