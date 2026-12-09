@@ -17,6 +17,7 @@ glam = { version = "0.25", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"
 image = { version = "0.24", default-features = false, features = ["png", "tga", "bmp"] }
+winit = "0.29"
 
 [dev-dependencies]
 env_logger = "0.11"

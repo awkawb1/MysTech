@@ -35,7 +35,8 @@
 //! unresolved name fall back to flat lighting with no texture rather than
 //! being dropped, so there are no visible holes in the geometry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anox_adat::AdatArchive;
 use anox_atd::AtdFile;
@@ -508,6 +509,13 @@ pub struct TexturedMesh {
     /// Shelf-packed RGBA8 lightmap atlas sampled via [`TexturedVertex::lm_uv`].
     /// Contains a reserved 2x2 opaque white block at `(0, 0)` for unlit faces.
     pub lightmap: LoadedTexture,
+    /// `(face_index, index_start, index_count)` for every BSP face
+    /// contributing triangles to `indices` - empty for meshes that aren't
+    /// built from a `BspFile` (e.g. `.md2`/`.ctc` model meshes), since
+    /// there's no per-face PVS culling to do for those. Used by the live
+    /// interactive viewer (`examples/interactive.rs`) to filter which
+    /// index ranges to draw each frame based on [`anox_bsp::Pvs`].
+    pub face_ranges: Vec<(usize, u32, u32)>,
 }
 
 /// Packs all lightmapped faces in `face_indices` into a single shelf-packed
@@ -615,6 +623,13 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
     // 66 (`SURF_TRANS66`), or 33 (`SURF_TRANS33`).
     let mut group_order: Vec<(Option<String>, u8)> = Vec::new();
     let mut group_indices: HashMap<(Option<String>, u8), Vec<u32>> = HashMap::new();
+    // Per-group-local (face_index, local_index_start, local_index_count),
+    // converted to global offsets into the final flattened `indices` once
+    // every group's start position is known (see the final flattening loop
+    // below). This is what lets the live interactive viewer filter draw
+    // calls down to one BSP face's worth of indices for PVS culling.
+    type GroupKey = (Option<String>, u8);
+    let mut group_face_ranges: HashMap<GroupKey, Vec<(usize, u32, u32)>> = HashMap::new();
 
     let mut visible_face_entries: Vec<(usize, Vec3)> = Vec::new();
     let mut push_model_faces = |range: std::ops::Range<usize>, offset: Vec3| {
@@ -702,15 +717,21 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             group_order.push(key.clone());
             Vec::new()
         });
+        let local_start = idx_vec.len() as u32;
         for i in 1..n - 1 {
             idx_vec.push(base_index);
             idx_vec.push(base_index + i as u32);
             idx_vec.push(base_index + i as u32 + 1);
         }
+        let local_count = idx_vec.len() as u32 - local_start;
+        if local_count > 0 {
+            group_face_ranges.entry(key).or_default().push((face_index, local_start, local_count));
+        }
     }
 
     let mut indices = Vec::new();
     let mut groups = Vec::new();
+    let mut face_ranges = Vec::new();
     for key in group_order {
         let idxs = &group_indices[&key];
         let start = indices.len() as u32;
@@ -720,10 +741,13 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             66 => 0.66,
             _ => 1.0,
         };
-        groups.push(DrawGroup { texture: key.0, alpha, index_start: start, index_count: idxs.len() as u32 });
+        groups.push(DrawGroup { texture: key.0.clone(), alpha, index_start: start, index_count: idxs.len() as u32 });
+        for &(face_index, local_start, local_count) in group_face_ranges.get(&key).into_iter().flatten() {
+            face_ranges.push((face_index, start + local_start, local_count));
+        }
     }
 
-    TexturedMesh { vertices, indices, groups, lightmap }
+    TexturedMesh { vertices, indices, groups, lightmap, face_ranges }
 }
 
 /// Resolves a `.md2` model's skin reference (e.g. `"healthbox.bmp"`,
@@ -950,7 +974,7 @@ pub fn build_ctc_textured_mesh(
         groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
     }
 
-    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1() }, textures)
+    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new() }, textures)
 }
 
 /// Computes the combined axis-aligned bounding box of a slice of [`ModelMesh`] parts.
@@ -1720,7 +1744,19 @@ struct TexturedPipeline {
     skybox_pipeline: wgpu::RenderPipeline,
 }
 
-fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> TexturedPipeline {
+/// `cull_opaque`: whether the main opaque/alpha-cutout pipeline culls back
+/// faces. `false` (every `render_headless*` call site) for the
+/// outside-looking-in establishing-shot camera used there, where many BSP
+/// faces only have a correctly-oriented front side relative to interior
+/// viewpoints and culling risks an empty-looking frame for reasons
+/// unrelated to whether the geometry itself is correct. `true`
+/// ([`LiveRenderer`], an actual interior fly-through camera) - confirmed
+/// safe by enabling it and visually checking several real interior
+/// viewpoints for holes (none found; see `screenshots/10-*`), using the
+/// same `front_face: Cw` convention already confirmed correct for
+/// `translucent_pipeline` below (Quake II BSP `surf_edges` wind clockwise
+/// when viewed from the front/`+normal` side).
+fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat, cull_opaque: bool) -> TexturedPipeline {
     let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("uniform + lightmap bgl"),
         entries: &[
@@ -1814,8 +1850,8 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode: cull_opaque.then_some(wgpu::Face::Back),
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
@@ -2126,7 +2162,7 @@ async fn render_headless_models_async(
         .is_empty()
         .then(|| upload_buffer(&device, &queue, "nv workaround", &[0u32; 4], wgpu::BufferUsages::UNIFORM));
 
-    let tp = build_textured_pipeline(&device, color_format);
+    let tp = build_textured_pipeline(&device, color_format, false);
     // Quake II / Anachronox `qrad` lightmaps store linear radiosity values,
     // so upload as `Rgba8Unorm` (linear) rather than `Rgba8UnormSrgb` — the
     // `Rgba8UnormSrgb` render target then applies display gamma once to the
@@ -2270,4 +2306,360 @@ async fn render_headless_models_async(
     }
 
     read_back_rgba(&device, &queue, encoder, &color_texture, width, height).await
+}
+
+// ---------------------------------------------------------------------
+// Live (windowed, real-time) rendering.
+//
+// Unlike the `render_headless*`/`try_render_headless*` family above (which
+// rebuilds every GPU resource from scratch on each call - fine for a
+// one-shot screenshot, wasteful for a real-time loop), `LiveRenderer`
+// builds the device/pipeline/buffers/textures ONCE in `LiveRenderer::new`
+// and reuses them across frames: `render` only rewrites small per-frame
+// uniform buffers (view-projection matrices) via `queue.write_buffer`,
+// never recreating bind groups or re-uploading mesh/texture data.
+// ---------------------------------------------------------------------
+
+struct LiveSkybox {
+    vertex_buffer: wgpu::Buffer,
+    uniform_buffer: wgpu::Buffer,
+    obj_bind_group: wgpu::BindGroup,
+    face_bind_groups: Vec<wgpu::BindGroup>,
+}
+
+struct LiveModel {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    uniform_buffer: wgpu::Buffer,
+    obj_bind_group: wgpu::BindGroup,
+    texture_bind_group: wgpu::BindGroup,
+    transform: Mat4,
+    tint: [f32; 4],
+    light_bias: [f32; 3],
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live depth"),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn write_object_uniforms(queue: &wgpu::Queue, buffer: &wgpu::Buffer, view_proj: Mat4, tint: [f32; 4], light_bias: [f32; 3]) {
+    let uniforms = ObjectUniforms {
+        view_proj: view_proj.to_cols_array_2d(),
+        tint,
+        light_bias: [light_bias[0], light_bias[1], light_bias[2], 0.0],
+    };
+    queue.write_buffer(buffer, 0, bytemuck::cast_slice(&[uniforms]));
+}
+
+/// Persistent GPU state for a live, windowed, real-time view of a BSP
+/// scene (map + skybox + entity models), with BSP-face-granular PVS
+/// culling and backface culling enabled - unlike every `render_headless*`
+/// path above, which deliberately disables backface culling (`cull_mode:
+/// None`) because their outside-looking-in establishing-shot camera can't
+/// rely on interior-oriented BSP winding. An actual interior fly-through
+/// camera can, and does here: no winding bugs were found when enabling it
+/// (confirmed visually - see `screenshots/10-*`).
+pub struct LiveRenderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    depth_view: wgpu::TextureView,
+    tp: TexturedPipeline,
+
+    map_vertex_buffer: wgpu::Buffer,
+    map_index_buffer: wgpu::Buffer,
+    map_bind_groups: HashMap<Option<String>, wgpu::BindGroup>,
+    map_groups: Vec<DrawGroup>,
+    /// `(face_index, index_start, index_count)`, copied from
+    /// [`TexturedMesh::face_ranges`] - used to filter draw calls down to
+    /// PVS-visible faces each frame.
+    face_ranges: Vec<(usize, u32, u32)>,
+
+    map_uniform_buffer: wgpu::Buffer,
+    map_bg_opaque: wgpu::BindGroup,
+    map_uniform_t33: wgpu::Buffer,
+    map_bg_t33: wgpu::BindGroup,
+    map_uniform_t66: wgpu::Buffer,
+    map_bg_t66: wgpu::BindGroup,
+
+    skybox_gpu: Option<LiveSkybox>,
+    models_gpu: Vec<LiveModel>,
+}
+
+impl LiveRenderer {
+    /// Creates a live renderer targeting `window`'s surface, uploading
+    /// `map_mesh`/`map_textures`/`models`/`skybox` to the GPU once.
+    /// `window` is kept alive internally by wgpu (an owned `Arc` rather
+    /// than a borrow, so the returned [`wgpu::Surface`] can be `'static`
+    /// and live in this struct without a lifetime parameter).
+    pub async fn new(
+        window: Arc<winit::window::Window>,
+        map_mesh: &TexturedMesh,
+        map_textures: &HashMap<String, LoadedTexture>,
+        models: &[SceneModel],
+        skybox: Option<&Skybox>,
+    ) -> Result<Self, String> {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or("no suitable wgpu adapter found")?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .await
+            .map_err(|e| format!("failed to create wgpu device: {e}"))?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let color_format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: color_format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let depth_view = create_depth_view(&device, config.width, config.height);
+        let tp = build_textured_pipeline(&device, color_format, true);
+
+        let map_vertex_buffer = upload_buffer(&device, &queue, "map vertices", &map_mesh.vertices, wgpu::BufferUsages::VERTEX);
+        let map_index_buffer = upload_buffer(&device, &queue, "map indices", &map_mesh.indices, wgpu::BufferUsages::INDEX);
+        let (_map_lm_tex, map_lm_view) = upload_gpu_texture(&device, &queue, &map_mesh.lightmap, wgpu::TextureFormat::Rgba8Unorm);
+        let (_white_lm_tex, white_lm_view) = upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
+
+        let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
+        for group in &map_mesh.groups {
+            if map_bind_groups.contains_key(&group.texture) {
+                continue;
+            }
+            let bg = match &group.texture {
+                Some(name) => upload_texture(&device, &queue, &map_textures[name], &tp.texture_bgl, &tp.sampler),
+                None => upload_texture(&device, &queue, &white_placeholder(), &tp.texture_bgl, &tp.sampler),
+            };
+            map_bind_groups.insert(group.texture.clone(), bg);
+        }
+
+        let identity = Mat4::IDENTITY; // overwritten with the real view-proj on the first `render` call
+        let (map_uniform_buffer, map_bg_opaque) =
+            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
+        let (map_uniform_t33, map_bg_t33) =
+            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
+        let (map_uniform_t66, map_bg_t66) =
+            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+
+        let skybox_gpu = skybox.map(|sky| {
+            let sky_verts = build_skybox_vertices(128.0);
+            let vertex_buffer = upload_buffer(&device, &queue, "skybox vertices", &sky_verts, wgpu::BufferUsages::VERTEX);
+            let (uniform_buffer, obj_bind_group) =
+                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &white_lm_view);
+            let face_bind_groups =
+                sky.faces.iter().map(|f| upload_texture(&device, &queue, f, &tp.texture_bgl, &tp.lm_sampler)).collect();
+            LiveSkybox { vertex_buffer, uniform_buffer, obj_bind_group, face_bind_groups }
+        });
+
+        let mut models_gpu = Vec::with_capacity(models.len());
+        for m in models {
+            if m.mesh.indices.is_empty() {
+                continue;
+            }
+            let vertex_buffer = upload_buffer(&device, &queue, "model vertices", &m.mesh.vertices, wgpu::BufferUsages::VERTEX);
+            let index_buffer = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
+            let (uniform_buffer, obj_bind_group) =
+                make_object_bind_group_with_lm(&device, &queue, &tp, identity, m.tint, m.light_bias, &white_lm_view);
+            let texture_bind_group = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
+            models_gpu.push(LiveModel {
+                vertex_buffer,
+                index_buffer,
+                index_count: m.mesh.indices.len() as u32,
+                uniform_buffer,
+                obj_bind_group,
+                texture_bind_group,
+                transform: m.transform,
+                tint: m.tint,
+                light_bias: m.light_bias,
+            });
+        }
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            depth_view,
+            tp,
+            map_vertex_buffer,
+            map_index_buffer,
+            map_bind_groups,
+            map_groups: map_mesh
+                .groups
+                .iter()
+                .map(|g| DrawGroup { texture: g.texture.clone(), alpha: g.alpha, index_start: g.index_start, index_count: g.index_count })
+                .collect(),
+            face_ranges: map_mesh.face_ranges.clone(),
+            map_uniform_buffer,
+            map_bg_opaque,
+            map_uniform_t33,
+            map_bg_t33,
+            map_uniform_t66,
+            map_bg_t66,
+            skybox_gpu,
+            models_gpu,
+        })
+    }
+
+    /// Reconfigures the swapchain and depth buffer after a window resize.
+    /// A no-op for a zero-sized window (minimized), which would otherwise
+    /// crash `surface.configure`.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, width, height);
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.config.width as f32 / (self.config.height.max(1) as f32)
+    }
+
+    /// Renders one frame and presents it to the live window.
+    ///
+    /// `visible_faces`: if `Some`, a static-world draw call is split into
+    /// one `draw_indexed` per BSP face and only issued for faces present
+    /// in the set (PVS culling) - pass `None` to draw every face
+    /// unconditionally (e.g. a map whose `VISIBILITY` lump failed to
+    /// decode, or a mesh with no `face_ranges` at all). Returns the
+    /// number of static-world draw calls actually issued, for an on-screen
+    /// or logged visible/total-faces counter.
+    pub fn render(&mut self, view_proj: Mat4, eye: Vec3, visible_faces: Option<&HashSet<usize>>) -> Result<usize, wgpu::SurfaceError> {
+        let frame = self.surface.get_current_texture()?;
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        write_object_uniforms(&self.queue, &self.map_uniform_buffer, view_proj, [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
+        write_object_uniforms(&self.queue, &self.map_uniform_t33, view_proj, [1.0, 1.0, 1.0, 0.14], [0.0; 3]);
+        write_object_uniforms(&self.queue, &self.map_uniform_t66, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3]);
+        if let Some(sky) = &self.skybox_gpu {
+            write_object_uniforms(&self.queue, &sky.uniform_buffer, view_proj * Mat4::from_translation(eye), [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
+        }
+        for m in &self.models_gpu {
+            write_object_uniforms(&self.queue, &m.uniform_buffer, view_proj * m.transform, m.tint, m.light_bias);
+        }
+
+        let mut drawn = 0usize;
+        let draw_group_faces = |pass: &mut wgpu::RenderPass,
+                                 group: &DrawGroup,
+                                 face_ranges: &[(usize, u32, u32)],
+                                 visible: Option<&HashSet<usize>>,
+                                 drawn: &mut usize| {
+            let group_range = group.index_start..group.index_start + group.index_count;
+            match visible {
+                None => {
+                    pass.draw_indexed(group_range, 0, 0..1);
+                    *drawn += 1;
+                }
+                Some(visible) => {
+                    for &(face_index, start, count) in face_ranges {
+                        if start < group_range.start || start >= group_range.end || !visible.contains(&face_index) {
+                            continue;
+                        }
+                        pass.draw_indexed(start..start + count, 0, 0..1);
+                        *drawn += 1;
+                    }
+                }
+            }
+        };
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("live frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if let Some(sky) = &self.skybox_gpu {
+                pass.set_pipeline(&self.tp.skybox_pipeline);
+                pass.set_bind_group(0, &sky.obj_bind_group, &[]);
+                pass.set_vertex_buffer(0, sky.vertex_buffer.slice(..));
+                for (i, fbg) in sky.face_bind_groups.iter().enumerate() {
+                    pass.set_bind_group(1, fbg, &[]);
+                    let start = (i * 6) as u32;
+                    pass.draw(start..start + 6, 0..1);
+                }
+            }
+
+            pass.set_pipeline(&self.tp.pipeline);
+            pass.set_bind_group(0, &self.map_bg_opaque, &[]);
+            pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            for group in &self.map_groups {
+                if group.alpha < 1.0 {
+                    continue;
+                }
+                pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
+                draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
+            }
+
+            for m in &self.models_gpu {
+                pass.set_bind_group(0, &m.obj_bind_group, &[]);
+                pass.set_bind_group(1, &m.texture_bind_group, &[]);
+                pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
+                pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.index_count, 0, 0..1);
+            }
+
+            if self.map_groups.iter().any(|g| g.alpha < 1.0) {
+                pass.set_pipeline(&self.tp.translucent_pipeline);
+                pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
+                pass.set_index_buffer(self.map_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                for group in &self.map_groups {
+                    if group.alpha >= 1.0 {
+                        continue;
+                    }
+                    let bg = if group.alpha < 0.5 { &self.map_bg_t33 } else { &self.map_bg_t66 };
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
+                    draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
+                }
+            }
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(drawn)
+    }
 }
