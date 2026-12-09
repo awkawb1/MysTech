@@ -35,11 +35,11 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | ![Lightmapped interior scene](screenshots/05-zordos-lightmapped.png) | ![Populated interior scene](screenshots/06-zordos-populated.png) |
 | Baked RGB BSP lightmaps + worldspawn/surface filtering (real neon lighting, trigger wall removed) | Full populated map scene: 71 entities resolved via `entity.dat`/`.mda` + `11-10-11` MD2 vertex precision + alpha cutout & translucent display glass |
 | ![Skinned CTC characters in scene](screenshots/07-ctc-characters-in-scene.png) | ![OneGate skybox, submodels, and ATD textures](screenshots/08-onegate-skybox-submodels-atd.png) |
+| Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | OneGate Shuttle Station (`onegatestn.bsp`): 6-face cubemap skybox (`GRAPHICS.dat`), 78 visible brush submodels, and `.atd` animated/procedural textures (`ANACHRONOX TOURS`, `POOPER`, `myst_proc1`) |
 | ![CTC animation playback and morph blending](screenshots/09-ctc-animation-playback-and-morph.png) | ![Interactive viewer overview](screenshots/10-interactive-viewer-overview.png) |
 | Sly Boots mid-`talk_a` animation (adjacent-keyframe interpolation) with the `1_Mouth_A` facial morph blended in | Live interactive viewer, free-fly camera, real `winit` window + PVS-culled draw calls |
 | ![Interactive viewer in Zordo's Gun Shop](screenshots/10-interactive-viewer-gunshop.png) | |
 | Same live session, different room (fewer PVS-visible faces drawn here) - both frames captured via `--flythrough`'s scripted waypoints, not a static camera | |
-| Skeletally skinned `.ctc` (`SMDL`) party characters (Stiletto, Sly Boots, Grumpos) rendered inside populated Zordo's Gun Shop | OneGate Shuttle Station (`onegatestn.bsp`): 6-face cubemap skybox (`GRAPHICS.dat`), 78 visible brush submodels, and `.atd` animated/procedural textures (`ANACHRONOX TOURS`, `POOPER`, `myst_proc1`) |
 
 ## Building
 
