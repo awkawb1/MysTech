@@ -1,0 +1,8 @@
+[package]
+name = "anox-apd"
+version = "0.1.0"
+edition = "2021"
+description = "Parser and deterministic simulator for Anachronox's APD1 (.apd) particle definitions (PARTICLES.dat)"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
