@@ -154,6 +154,7 @@ pub enum SoundError {
     MissingField(&'static str),
     InvalidWav(&'static str),
     UnsupportedWavFormat { format_tag: u16, bits_per_sample: u16 },
+    InvalidMp3(String),
 }
 
 impl fmt::Display for SoundError {
@@ -166,6 +167,7 @@ impl fmt::Display for SoundError {
             Self::UnsupportedWavFormat { format_tag, bits_per_sample } => {
                 write!(f, "unsupported WAV format tag {format_tag} ({bits_per_sample}-bit)")
             }
+            Self::InvalidMp3(msg) => write!(f, "invalid MP3 file: {msg}"),
         }
     }
 }
@@ -438,5 +440,483 @@ impl WavAudio {
             .into_iter()
             .map(|s| s as f32 / 32768.0)
             .collect()
+    }
+}
+
+/// Decoded MPEG Layer III (`.mp3`) audio clip (from `SOUND.dat`,
+/// `anoxdata/MUSIC/`, or `anoxdata/SOUND/`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mp3Audio {
+    pub channels: u16,
+    pub sample_rate: u32,
+    /// Interleaved normalized `f32` samples in `-1.0..=1.0`.
+    pub samples: Vec<f32>,
+}
+
+impl Mp3Audio {
+    /// Decodes an MP3 byte stream into interleaved `f32` PCM using pure-Rust
+    /// `symphonia`.
+    pub fn parse(bytes: &[u8]) -> Result<Self, SoundError> {
+        use std::io::Cursor;
+        use symphonia::core::audio::SampleBuffer;
+        use symphonia::core::codecs::DecoderOptions;
+        use symphonia::core::errors::Error as SymError;
+        use symphonia::core::formats::FormatOptions;
+        use symphonia::core::io::MediaSourceStream;
+        use symphonia::core::meta::MetadataOptions;
+        use symphonia::core::probe::Hint;
+
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("mp3");
+
+        let probed = symphonia::default::get_probe()
+            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(|e| SoundError::InvalidMp3(e.to_string()))?;
+
+        let mut format = probed.format;
+        let track = format
+            .default_track()
+            .ok_or_else(|| SoundError::InvalidMp3("no default audio track".into()))?;
+        let track_id = track.id;
+        let mut decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(|e| SoundError::InvalidMp3(e.to_string()))?;
+
+        let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
+        let mut channels = track.codec_params.channels.map(|c| c.count() as u16).unwrap_or(0);
+        let mut samples = Vec::new();
+        let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+        loop {
+            let packet = match format.next_packet() {
+                Ok(p) => p,
+                Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(SymError::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
+                Err(e) => {
+                    if !samples.is_empty() {
+                        break;
+                    }
+                    return Err(SoundError::InvalidMp3(e.to_string()));
+                }
+            };
+            if packet.track_id() != track_id {
+                continue;
+            }
+            match decoder.decode(&packet) {
+                Ok(decoded) => {
+                    let spec = *decoded.spec();
+                    if sample_rate == 0 {
+                        sample_rate = spec.rate;
+                    }
+                    if channels == 0 {
+                        channels = spec.channels.count() as u16;
+                    }
+                    let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                    if buf.capacity() < decoded.frames() * spec.channels.count() {
+                        *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                    }
+                    buf.copy_interleaved_ref(decoded);
+                    samples.extend_from_slice(buf.samples());
+                }
+                Err(SymError::DecodeError(_)) => continue,
+                Err(e) => {
+                    if !samples.is_empty() {
+                        break;
+                    }
+                    return Err(SoundError::InvalidMp3(e.to_string()));
+                }
+            }
+        }
+
+        if sample_rate == 0 || channels == 0 || samples.is_empty() {
+            return Err(SoundError::InvalidMp3("decoded 0 audio samples".into()));
+        }
+
+        Ok(Self { channels, sample_rate, samples })
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.samples.len().checked_div(self.channels as usize).unwrap_or(0)
+    }
+
+    pub fn duration_sec(&self) -> f64 {
+        self.frame_count() as f64 / self.sample_rate as f64
+    }
+}
+
+/// Unified decoded `f32` PCM audio clip (from either `.wav` or `.mp3`), ready
+/// for multi-voice playback inside [`AudioMixer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioClip {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+impl AudioClip {
+    pub fn from_wav(wav: &WavAudio) -> Self {
+        Self {
+            channels: wav.channels,
+            sample_rate: wav.sample_rate,
+            samples: wav.samples_f32(),
+        }
+    }
+
+    pub fn from_mp3(mp3: Mp3Audio) -> Self {
+        Self {
+            channels: mp3.channels,
+            sample_rate: mp3.sample_rate,
+            samples: mp3.samples,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.samples.len().checked_div(self.channels as usize).unwrap_or(0)
+    }
+
+    pub fn duration_sec(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.frame_count() as f64 / self.sample_rate as f64
+        }
+    }
+
+    /// Linearly interpolates stereo `(left, right)` samples at fractional frame
+    /// position `pos`.
+    pub fn sample_stereo_at(&self, pos: f64) -> (f32, f32) {
+        let frames = self.frame_count();
+        if frames == 0 || self.channels == 0 {
+            return (0.0, 0.0);
+        }
+        let i0 = (pos.floor() as isize).clamp(0, frames as isize - 1) as usize;
+        let i1 = (i0 + 1).min(frames - 1);
+        let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
+        let ch = self.channels as usize;
+
+        let read_pair = |idx: usize| -> (f32, f32) {
+            let base = idx * ch;
+            let l = self.samples.get(base).copied().unwrap_or(0.0);
+            let r = if ch >= 2 {
+                self.samples.get(base + 1).copied().unwrap_or(l)
+            } else {
+                l
+            };
+            (l, r)
+        };
+        let (l0, r0) = read_pair(i0);
+        let (l1, r1) = read_pair(i1);
+        (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+    }
+}
+
+/// Output sample rate used by [`AudioMixer`] and [`AudioOutput`].
+pub const MIXER_SAMPLE_RATE: u32 = 44_100;
+
+/// Live metering snapshot produced by [`AudioMixer::mix_into`] for real-time
+/// HUD visualizers (stereo peak/RMS, 16-band log spectrum, 64-point waveform).
+#[derive(Debug, Clone, Copy)]
+pub struct MixMeters {
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub bands: [f32; 16],
+    pub waveform: [f32; 64],
+}
+
+impl Default for MixMeters {
+    fn default() -> Self {
+        Self {
+            peak_l: 0.0,
+            peak_r: 0.0,
+            rms_l: 0.0,
+            rms_r: 0.0,
+            bands: [0.0; 16],
+            waveform: [0.0; 64],
+        }
+    }
+}
+
+struct ActiveVoice {
+    clip: std::sync::Arc<AudioClip>,
+    frame_pos: f64,
+    volume: f32,
+    pan: f32,
+    looping: bool,
+}
+
+/// Pure-Rust real-time stereo software audio mixer (44.1 kHz) supporting one
+/// looping music track and arbitrary concurrent SFX / voiced-dialogue clips
+/// with linear resampling, stereo panning, soft limiting, and live metering.
+pub struct AudioMixer {
+    pub sample_rate: u32,
+    pub master_volume: f32,
+    pub muted: bool,
+    music: Option<ActiveVoice>,
+    sfx: Vec<ActiveVoice>,
+}
+
+impl Default for AudioMixer {
+    fn default() -> Self {
+        Self::new(MIXER_SAMPLE_RATE)
+    }
+}
+
+impl AudioMixer {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: sample_rate.max(8_000),
+            master_volume: 0.85,
+            muted: false,
+            music: None,
+            sfx: Vec::new(),
+        }
+    }
+
+    pub fn play_music(&mut self, clip: std::sync::Arc<AudioClip>, volume: f32, looping: bool) {
+        self.music = Some(ActiveVoice {
+            clip,
+            frame_pos: 0.0,
+            volume: volume.clamp(0.0, 2.0),
+            pan: 0.0,
+            looping,
+        });
+    }
+
+    pub fn stop_music(&mut self) {
+        self.music = None;
+    }
+
+    /// Starts a one-shot SFX or voiced dialogue clip (`pan` in `-1.0..=1.0`).
+    pub fn play_sfx(&mut self, clip: std::sync::Arc<AudioClip>, volume: f32, pan: f32) {
+        self.sfx.push(ActiveVoice {
+            clip,
+            frame_pos: 0.0,
+            volume: volume.clamp(0.0, 2.0),
+            pan: pan.clamp(-1.0, 1.0),
+            looping: false,
+        });
+    }
+
+    pub fn active_voice_count(&self) -> usize {
+        self.sfx.len() + usize::from(self.music.is_some())
+    }
+
+    pub fn music_position_sec(&self) -> f64 {
+        self.music
+            .as_ref()
+            .map(|m| m.frame_pos / m.clip.sample_rate.max(1) as f64)
+            .unwrap_or(0.0)
+    }
+
+    pub fn music_duration_sec(&self) -> f64 {
+        self.music.as_ref().map(|m| m.clip.duration_sec()).unwrap_or(0.0)
+    }
+
+    /// Mixes `out_stereo.len() / 2` stereo frames into `out_stereo`
+    /// (interleaved `[L0, R0, L1, R1, ...]`) and returns live [`MixMeters`].
+    pub fn mix_into(&mut self, out_stereo: &mut [f32]) -> MixMeters {
+        out_stereo.fill(0.0);
+        let num_frames = out_stereo.len() / 2;
+        if num_frames == 0 {
+            return MixMeters::default();
+        }
+
+        let out_sr = self.sample_rate as f64;
+        let gain = if self.muted { 0.0 } else { self.master_volume };
+
+        let mix_voice = |v: &mut ActiveVoice, dst: &mut [f32]| -> bool {
+            let clip_frames = v.clip.frame_count();
+            if clip_frames == 0 {
+                return false;
+            }
+            let step = v.clip.sample_rate as f64 / out_sr;
+            let pan_l = ((1.0 - v.pan) * 0.5).sqrt() * v.volume;
+            let pan_r = ((1.0 + v.pan) * 0.5).sqrt() * v.volume;
+            for f in 0..num_frames {
+                if v.frame_pos >= clip_frames as f64 {
+                    if v.looping {
+                        v.frame_pos %= clip_frames as f64;
+                    } else {
+                        return false;
+                    }
+                }
+                let (l, r) = v.clip.sample_stereo_at(v.frame_pos);
+                dst[f * 2] += l * pan_l;
+                dst[f * 2 + 1] += r * pan_r;
+                v.frame_pos += step;
+            }
+            v.looping || v.frame_pos < clip_frames as f64
+        };
+
+        if let Some(ref mut m) = self.music {
+            if !mix_voice(m, out_stereo) {
+                self.music = None;
+            }
+        }
+        self.sfx.retain_mut(|v| mix_voice(v, out_stereo));
+
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        let mut sum_sq_l = 0.0f64;
+        let mut sum_sq_r = 0.0f64;
+        for f in 0..num_frames {
+            let l = (out_stereo[f * 2] * gain).tanh();
+            let r = (out_stereo[f * 2 + 1] * gain).tanh();
+            out_stereo[f * 2] = l;
+            out_stereo[f * 2 + 1] = r;
+            peak_l = peak_l.max(l.abs());
+            peak_r = peak_r.max(r.abs());
+            sum_sq_l += (l as f64) * (l as f64);
+            sum_sq_r += (r as f64) * (r as f64);
+        }
+
+        let mut waveform = [0.0f32; 64];
+        for (i, w) in waveform.iter_mut().enumerate() {
+            let idx = (i * num_frames) / 64;
+            *w = 0.5 * (out_stereo[idx * 2] + out_stereo[idx * 2 + 1]);
+        }
+
+        // 16 logarithmically-spaced Goertzel energy bands from 60 Hz to 12 kHz
+        let mut bands = [0.0f32; 16];
+        let n_goertzel = num_frames.min(512);
+        let freqs: [f32; 16] = [
+            60.0, 95.0, 140.0, 210.0, 310.0, 450.0, 650.0, 950.0,
+            1350.0, 1950.0, 2800.0, 4000.0, 5600.0, 7600.0, 9800.0, 12000.0,
+        ];
+        for (bi, &freq) in freqs.iter().enumerate() {
+            let omega = 2.0 * std::f32::consts::PI * freq / (self.sample_rate as f32);
+            let coeff = 2.0 * omega.cos();
+            let (mut s1, mut s2) = (0.0f32, 0.0f32);
+            for f in 0..n_goertzel {
+                let x = 0.5 * (out_stereo[f * 2] + out_stereo[f * 2 + 1]);
+                let s0 = x + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            let mag = (power.sqrt() / (n_goertzel as f32 * 0.045)).clamp(0.0, 1.0);
+            bands[bi] = mag.powf(0.65);
+        }
+
+        MixMeters {
+            peak_l,
+            peak_r,
+            rms_l: (sum_sq_l / num_frames as f64).sqrt() as f32,
+            rms_r: (sum_sq_r / num_frames as f64).sqrt() as f32,
+            bands,
+            waveform,
+        }
+    }
+}
+
+/// Optional live streaming audio output thread backed by [`AudioMixer`].
+/// Streams 44.1 kHz stereo s16 PCM to PipeWire (`pw-cat`), PulseAudio
+/// (`pacat`), or ALSA (`aplay`) when `enable_device` is `true`, and gracefully
+/// falls back to silent real-time software mixing if no audio daemon is
+/// reachable (or in automated/headless demo runs).
+pub struct AudioOutput {
+    mixer: std::sync::Arc<std::sync::Mutex<AudioMixer>>,
+    meters: std::sync::Arc<std::sync::Mutex<MixMeters>>,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backend_name: &'static str,
+}
+
+impl AudioOutput {
+    pub fn start(enable_device: bool) -> Self {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let mixer = Arc::new(Mutex::new(AudioMixer::new(MIXER_SAMPLE_RATE)));
+        let meters = Arc::new(Mutex::new(MixMeters::default()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let mut child_and_name: Option<(std::process::Child, &'static str)> = None;
+        if enable_device {
+            let candidates: [(&'static str, &[&str]); 3] = [
+                ("pw-cat", &["--playback", "--raw", "--rate", "44100", "--channels", "2", "--format", "s16", "-"]),
+                ("pacat", &["--playback", "--raw", "--rate=44100", "--channels=2", "--format=s16le"]),
+                ("aplay", &["-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "2", "-"]),
+            ];
+            for (bin, args) in candidates {
+                if let Ok(ch) = Command::new(bin)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    child_and_name = Some((ch, bin));
+                    break;
+                }
+            }
+        }
+
+        let backend_name = child_and_name.as_ref().map(|(_, n)| *n).unwrap_or("software-silent");
+        let mixer_t = Arc::clone(&mixer);
+        let meters_t = Arc::clone(&meters);
+        let stop_t = Arc::clone(&stop_flag);
+
+        std::thread::spawn(move || {
+            let mut child = child_and_name.map(|(c, _)| c);
+            let mut stdin = child.as_mut().and_then(|c| c.stdin.take());
+            let mut fbuf = vec![0.0f32; 1024 * 2]; // ~23ms chunk @ 44.1 kHz stereo
+            let mut bbuf = vec![0u8; 1024 * 2 * 2];
+            while !stop_t.load(Ordering::Relaxed) {
+                let m = {
+                    let mut guard = mixer_t.lock().unwrap();
+                    guard.mix_into(&mut fbuf)
+                };
+                if let Ok(mut mg) = meters_t.lock() {
+                    *mg = m;
+                }
+                if let Some(ref mut pipe) = stdin {
+                    for (i, &s) in fbuf.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        let le = q.to_le_bytes();
+                        bbuf[i * 2] = le[0];
+                        bbuf[i * 2 + 1] = le[1];
+                    }
+                    if pipe.write_all(&bbuf).is_err() {
+                        stdin = None;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(23));
+                }
+            }
+            drop(stdin);
+            if let Some(mut c) = child {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
+
+        Self { mixer, meters, stop_flag, backend_name }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend_name
+    }
+
+    pub fn mixer(&self) -> &std::sync::Arc<std::sync::Mutex<AudioMixer>> {
+        &self.mixer
+    }
+
+    pub fn meters(&self) -> MixMeters {
+        *self.meters.lock().unwrap()
+    }
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

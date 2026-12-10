@@ -107,3 +107,37 @@ fn optional_retail_fixtures_parse_cleanly() {
         assert!(wav.duration_sec() > 0.1);
     }
 }
+
+#[test]
+fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
+    use std::sync::Arc;
+    use anox_sound::{AudioClip, AudioMixer, MIXER_SAMPLE_RATE};
+
+    // Synthesize a 440 Hz sine wave at 22,050 Hz mono (half mixer rate) so
+    // linear resampling, mono->stereo panning, looping, and spectrum metering
+    // are all exercised deterministically.
+    let sr = 22_050u32;
+    let samples: Vec<f32> = (0..2205)
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.6)
+        .collect();
+    let music = Arc::new(AudioClip { channels: 1, sample_rate: sr, samples });
+
+    let mut mixer = AudioMixer::new(MIXER_SAMPLE_RATE);
+    mixer.play_music(Arc::clone(&music), 0.8, true);
+    mixer.play_sfx(Arc::clone(&music), 0.5, -0.5);
+    assert_eq!(mixer.active_voice_count(), 2);
+
+    let mut buf = vec![0.0f32; 1024 * 2];
+    let meters = mixer.mix_into(&mut buf);
+    assert!(meters.peak_l > 0.3 && meters.peak_r > 0.2, "expected audible mixed stereo signal: {meters:?}");
+    assert!(meters.peak_l > meters.peak_r, "expected left-panned SFX to push peak_l > peak_r");
+    // 440 Hz maps right onto band 5 (450 Hz) -> should carry strong spectral energy.
+    assert!(meters.bands[5] > 0.15, "expected 440 Hz energy in band 5, got {:?}", meters.bands);
+
+    // After ~0.2s of mixing, one-shot 0.1s SFX finishes while looping music stays active.
+    for _ in 0..10 {
+        mixer.mix_into(&mut buf);
+    }
+    assert_eq!(mixer.active_voice_count(), 1);
+    assert!(mixer.music_duration_sec() > 0.09);
+}

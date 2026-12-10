@@ -2,7 +2,10 @@
 name = "anox-sound"
 version = "0.1.0"
 edition = "2021"
-description = "Parsers for Anachronox's SOUND.dat formats: Magpie .lip lip-sync tracks, .scn dialogue descriptors, and RIFF/WAVE PCM .wav audio"
+description = "Decoders and live software mixer for Anachronox audio: Magpie .lip lip-sync, .scn dialogue descriptors, PCM .wav, and MPEG .mp3"
+
+[dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [dev-dependencies]
 anox-adat = { path = "../anox-adat" }
