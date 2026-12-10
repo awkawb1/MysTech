@@ -918,6 +918,7 @@ fn nearest_npc(npcs: &[NpcTrigger], eye: Vec3, max_dist: f32) -> Option<usize> {
 }
 
 struct Scene {
+    map_name: String,
     bsp: BspFile,
     map_mesh: TexturedMesh,
     map_textures: HashMap<String, anox_viewer::LoadedTexture>,
@@ -975,7 +976,66 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         changelevels.len(),
     );
 
-    Scene { bsp, map_mesh, map_textures, models, skybox, all_face_indices, face_clusters, pvs, solids, doors, changelevels, npcs }
+    Scene {
+        map_name: map_name.to_string(),
+        bsp,
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        all_face_indices,
+        face_clusters,
+        pvs,
+        solids,
+        doors,
+        changelevels,
+        npcs,
+    }
+}
+
+/// Save-game state for `--load` / in-game quicksave (`F5`) / quickload (`F7`)
+/// in `run_walking`. Written as plain `key=value` lines rather than pulling
+/// in a serialization crate for 7 scalar fields - matches the hand-rolled
+/// `key=value` parsers already used for the real game's own `.atd`/`.gdb`
+/// text formats elsewhere in this codebase.
+struct SaveGame {
+    map_name: String,
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+    vertical_vel: f32,
+    populate: bool,
+}
+
+fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
+    let contents = format!(
+        "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\n",
+        save.map_name, save.eye.x, save.eye.y, save.eye.z, save.yaw, save.pitch, save.vertical_vel, save.populate as u8,
+    );
+    std::fs::write(path, contents)
+}
+
+fn load_game(path: &str) -> Option<SaveGame> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut map_name = None;
+    let (mut x, mut y, mut z) = (None, None, None);
+    let (mut yaw, mut pitch, mut vz) = (0f32, 0f32, 0f32);
+    let mut populate = false;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        match key {
+            "map" => map_name = Some(value.to_string()),
+            "x" => x = value.parse().ok(),
+            "y" => y = value.parse().ok(),
+            "z" => z = value.parse().ok(),
+            "yaw" => yaw = value.parse().unwrap_or(0.0),
+            "pitch" => pitch = value.parse().unwrap_or(0.0),
+            "vz" => vz = value.parse().unwrap_or(0.0),
+            "populate" => populate = value.trim() == "1",
+            _ => {}
+        }
+    }
+    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate })
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -999,6 +1059,7 @@ fn main() {
     let mut populate = false;
     let mut flythrough = false;
     let mut door_demo = false;
+    let mut save_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1007,6 +1068,7 @@ fn main() {
     let mut menu_demo = false;
     let mut audio_demo = false;
     let mut noclip = false;
+    let mut load_path: Option<String> = None;
     let mut out_dir = ".".to_string();
 
     let mut args = std::env::args().skip(1);
@@ -1017,6 +1079,7 @@ fn main() {
             "--populate" => populate = true,
             "--flythrough" => flythrough = true,
             "--door-demo" => door_demo = true,
+            "--save-demo" => save_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1025,6 +1088,7 @@ fn main() {
             "--menu-demo" => menu_demo = true,
             "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
+            "--load" => load_path = Some(args.next().expect("--load needs a save file path")),
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
         }
@@ -1035,6 +1099,15 @@ fn main() {
     let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
     if is_battle || is_cine || menu_demo || audio_demo {
         populate = true;
+    }
+
+    // A pending `--load` only applies to the plain walking mode below (the
+    // only mode with meaningful persistent player state); it overrides the
+    // default map/populate choice so the correct scene is loaded up front.
+    let pending_load = load_path.as_deref().and_then(load_game);
+    let map_name = pending_load.as_ref().map(|s| s.map_name.clone()).unwrap_or(map_name);
+    if let Some(ref sg) = pending_load {
+        populate = sg.populate;
     }
 
     let mut scene = load_scene(&data_dir, &map_name, populate);
@@ -1083,12 +1156,14 @@ fn main() {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
     } else if door_demo {
         run_door_demo(scene, renderer, window, event_loop, &out_dir);
+    } else if save_demo {
+        run_save_demo(scene, renderer, window, event_loop, &data_dir, populate, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
         run_noclip(scene, renderer, window, event_loop);
     } else {
-        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate);
+        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate, pending_load);
     }
 }
 
@@ -1300,6 +1375,179 @@ fn run_door_demo(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Windo
         .expect("event loop");
 }
 
+/// Scripted live-window save/load verification (`--save-demo`): proves the
+/// hand-rolled `save_game`/`load_game` key=value format (the same code the
+/// live `F5`/`F7` bindings in `run_walking` use) round-trips a real player
+/// position *and* reloads the correct map, not just the camera:
+/// 1. Stands in `zordos.bsp`, screenshots `21-save-before.png`, and writes
+///    a quicksave.
+/// 2. Switches to a different real map (`onegatestn.bsp`, rebuilding the
+///    renderer exactly like a real `trigger_changelevel` crossing would)
+///    and screenshots `21-save-elsewhere.png`, proving the player
+///    genuinely left the saved map rather than just moving the camera.
+/// 3. Loads the save back, which must detect the map mismatch, reload
+///    `zordos.bsp`, and restore the exact saved eye position; screenshots
+///    `21-save-after-load.png` and asserts the restored eye is within
+///    0.01 units of the original (`eye0`).
+#[allow(clippy::too_many_arguments)]
+fn run_save_demo(
+    mut scene: Scene,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    populate: bool,
+    out_dir: &str,
+) {
+    let waypoints = pick_waypoints(&scene.bsp, 1);
+    let eye0 = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let yaw0 = 0.7f32;
+    let pitch0 = 0.0f32;
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+
+    let mut eye = eye0;
+    let mut look_dir = Vec3::new(yaw0.cos(), yaw0.sin(), pitch0.sin());
+    let mut phase = 0u32;
+    // `Option` so the two map-switch sites below can drop the old
+    // `LiveRenderer` (and its `wgpu::Surface`) via `.take()` - a captured
+    // `FnMut` closure variable can't be moved out of directly, only
+    // swapped through `&mut` accessors like `Option::take`.
+    let mut renderer = Some(renderer);
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                let view_proj = proj * Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let size = window.inner_size();
+                            renderer.as_mut().unwrap().resize(size.width, size.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                match phase {
+                    0 => {
+                        let img = render_headless_models_with_sky_and_doors(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d_xforms,
+                            view_proj,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/21-save-before.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("save-demo: wrote {path} (map={}, eye={eye:?})", scene.map_name);
+
+                        let save = SaveGame { map_name: scene.map_name.clone(), eye, yaw: yaw0, pitch: pitch0, vertical_vel: 0.0, populate };
+                        save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
+                        println!("save-demo: wrote {SAVE_PATH}");
+                        phase = 1;
+                    }
+                    1 => {
+                        let new_scene = load_scene(&data_dir, "onegatestn.bsp", populate);
+                        // Drop the old `LiveRenderer` (and its `wgpu::Surface`) before building
+                        // the new one for the same window - a Wayland compositor with explicit-sync
+                        // support rejects a second syncobj_surface role on one wl_surface while the
+                        // first renderer's surface is still alive ("the surface already has a
+                        // syncobj_surface object associated").
+                        drop(renderer.take());
+                        renderer = Some(
+                            pollster::block_on(LiveRenderer::new(
+                                window.clone(),
+                                &new_scene.map_mesh,
+                                &new_scene.map_textures,
+                                &new_scene.models,
+                                new_scene.skybox.as_ref(),
+                            ))
+                            .expect("create live renderer for onegatestn.bsp"),
+                        );
+                        let wp = pick_waypoints(&new_scene.bsp, 1);
+                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, wp[0] + Vec3::new(0.0, 0.0, 40.0));
+                        look_dir = Vec3::new(1.0, 0.0, 0.0);
+                        let vp2 = proj * Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+                        let d2 = door_transforms(&new_scene.doors);
+                        let img = render_headless_models_with_sky_and_doors(
+                            &new_scene.map_mesh,
+                            &new_scene.map_textures,
+                            &new_scene.models,
+                            new_scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d2,
+                            vp2,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/21-save-elsewhere.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("save-demo: wrote {path} (now in map={}, eye={eye:?})", new_scene.map_name);
+                        scene = new_scene;
+                        phase = 2;
+                    }
+                    2 => {
+                        let save = load_game(SAVE_PATH).expect("save file should exist and parse");
+                        assert_ne!(save.map_name, scene.map_name, "demo setup should have left the saved map before loading");
+                        let new_scene = load_scene(&data_dir, &save.map_name, populate);
+                        drop(renderer.take());
+                        renderer = Some(
+                            pollster::block_on(LiveRenderer::new(
+                                window.clone(),
+                                &new_scene.map_mesh,
+                                &new_scene.map_textures,
+                                &new_scene.models,
+                                new_scene.skybox.as_ref(),
+                            ))
+                            .expect("create live renderer for loaded map"),
+                        );
+                        scene = new_scene;
+                        eye = save.eye;
+                        look_dir = Vec3::new(save.yaw.cos(), save.yaw.sin(), save.pitch.sin());
+                        let vp3 = proj * Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+                        let d3 = door_transforms(&scene.doors);
+                        let img = render_headless_models_with_sky_and_doors(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d3,
+                            vp3,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/21-save-after-load.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        let dist = eye.distance(eye0);
+                        println!(
+                            "save-demo: wrote {path} (restored map={}, eye={eye:?}, distance_from_original={dist:.4})",
+                            scene.map_name
+                        );
+                        assert!(dist < 0.01, "restored eye {eye:?} should match original {eye0:?}, got distance {dist}");
+                        assert_eq!(scene.map_name, "zordos.bsp");
+                        println!("save-demo: PASS - save/load round-trip restored the exact map and position");
+                        elwt.exit();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        })
+        .expect("event loop");
+}
+
 /// Scripted, input-free fly-through: walks the SAME real walking-physics
 /// path (gravity, slide-move collision) toward a handful of real,
 /// spread-out entity origins in turn, instead of a straight-line camera
@@ -1311,7 +1559,7 @@ fn run_door_demo(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Windo
 #[allow(clippy::too_many_arguments)]
 fn run_flythrough(
     mut scene: Scene,
-    mut renderer: LiveRenderer,
+    renderer: LiveRenderer,
     window: Arc<Window>,
     event_loop: EventLoop<()>,
     out_dir: &str,
@@ -1341,11 +1589,16 @@ fn run_flythrough(
     let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
     let data_dir = data_dir.to_string();
     let out_dir = out_dir.to_string();
+    // `Option` so the map-transition site below can drop the old
+    // `LiveRenderer` (and its `wgpu::Surface`) via `.take()` - see the note
+    // in `run_save_demo` on why a captured `FnMut` variable can't be moved
+    // out of directly.
+    let mut renderer = Some(renderer);
 
     event_loop
         .run(move |event, elwt| {
             if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
-                renderer.resize(size.width, size.height);
+                renderer.as_mut().unwrap().resize(size.width, size.height);
             }
             if let Event::AboutToWait = event {
                 elapsed_this_leg += VIRTUAL_DT;
@@ -1378,14 +1631,17 @@ fn run_flythrough(
                             find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
                         eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
-                        renderer = pollster::block_on(LiveRenderer::new(
-                            window.clone(),
-                            &new_scene.map_mesh,
-                            &new_scene.map_textures,
-                            &new_scene.models,
-                            new_scene.skybox.as_ref(),
-                        ))
-                        .expect("create live renderer for new map");
+                        drop(renderer.take());
+                        renderer = Some(
+                            pollster::block_on(LiveRenderer::new(
+                                window.clone(),
+                                &new_scene.map_mesh,
+                                &new_scene.map_textures,
+                                &new_scene.models,
+                                new_scene.skybox.as_ref(),
+                            ))
+                            .expect("create live renderer for new map"),
+                        );
                         scene = new_scene;
                         break;
                     }
@@ -1399,7 +1655,7 @@ fn run_flythrough(
 
                 let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                match renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                match renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
                     Ok(drawn) => {
                         if target_index != last_target && (close_enough || elapsed_this_leg >= SECONDS_PER_WAYPOINT) {
                             last_target = target_index;
@@ -1429,7 +1685,7 @@ fn run_flythrough(
                     }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         let size = window.inner_size();
-                        renderer.resize(size.width, size.height);
+                        renderer.as_mut().unwrap().resize(size.width, size.height);
                     }
                     Err(e) => eprintln!("render error: {e}"),
                 }
@@ -1741,20 +1997,31 @@ fn run_dialogue_demo(
 /// `GAMEFLOW.dat` `.ape` dialogue on the HUD), gravity + ground-snap +
 /// slide-move + step-up collision against the world, static submodels, and
 /// solid animated doors, plus `trigger_changelevel` map transitions.
+const SAVE_PATH: &str = "savegame.txt";
+
+#[allow(clippy::too_many_arguments)]
 fn run_walking(
     mut scene: Scene,
     hud: HudAssets,
-    mut renderer: LiveRenderer,
+    renderer: LiveRenderer,
     window: Arc<Window>,
     event_loop: EventLoop<()>,
     data_dir: String,
     populate: bool,
+    initial_load: Option<SaveGame>,
 ) {
-    let waypoints = pick_waypoints(&scene.bsp, 1);
-    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
-    let mut vertical_vel = 0f32;
-    let mut yaw = 0f32;
-    let mut pitch = 0f32;
+    let mut eye = if let Some(sg) = &initial_load {
+        sg.eye
+    } else {
+        let waypoints = pick_waypoints(&scene.bsp, 1);
+        drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0))
+    };
+    let mut vertical_vel = initial_load.as_ref().map(|s| s.vertical_vel).unwrap_or(0.0);
+    let mut yaw = initial_load.as_ref().map(|s| s.yaw).unwrap_or(0.0);
+    let mut pitch = initial_load.as_ref().map(|s| s.pitch).unwrap_or(0.0);
+    if initial_load.is_some() {
+        println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name);
+    }
     let mut keys = Keys::default();
     let mut jump_pressed = false;
     let mut last_frame = Instant::now();
@@ -1773,11 +2040,16 @@ fn run_walking(
     let mut active_dialogue: Option<(usize, usize)> = None;
     let mut last_ui_key: UiStateKey = (None, None, None, (0, 0));
     const MOUSE_SENS: f32 = 0.0025;
+    // `Option` so the map-transition sites below (`trigger_changelevel`
+    // crossings and `F7` quickload) can drop the old `LiveRenderer` (and
+    // its `wgpu::Surface`) via `.take()` - see the note in `run_save_demo`
+    // on why a captured `FnMut` variable can't be moved out of directly.
+    let mut renderer = Some(renderer);
 
     event_loop
         .run(move |event, elwt| match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.as_mut().unwrap().resize(size.width, size.height),
             Event::WindowEvent { event: WindowEvent::MouseInput { state: ElementState::Pressed, .. }, .. } => {
                 if !menu_open
                     && window
@@ -1862,6 +2134,42 @@ fn run_walking(
                             elwt.exit();
                         }
                     }
+                    KeyCode::F5 if pressed && !repeat => {
+                        let save = SaveGame { map_name: scene.map_name.clone(), eye, yaw, pitch, vertical_vel, populate };
+                        match save_game(SAVE_PATH, &save) {
+                            Ok(()) => println!("saved game to {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name),
+                            Err(e) => eprintln!("save failed: {e}"),
+                        }
+                    }
+                    KeyCode::F7 if pressed && !repeat => {
+                        if let Some(save) = load_game(SAVE_PATH) {
+                            if save.map_name != scene.map_name {
+                                let new_scene = load_scene(&data_dir, &save.map_name, populate);
+                                drop(renderer.take());
+                                renderer = Some(
+                                    pollster::block_on(LiveRenderer::new(
+                                        window.clone(),
+                                        &new_scene.map_mesh,
+                                        &new_scene.map_textures,
+                                        &new_scene.models,
+                                        new_scene.skybox.as_ref(),
+                                    ))
+                                    .expect("create live renderer for loaded map"),
+                                );
+                                scene = new_scene;
+                            }
+                            eye = save.eye;
+                            yaw = save.yaw;
+                            pitch = save.pitch;
+                            vertical_vel = save.vertical_vel;
+                            active_dialogue = None;
+                            menu_open = false;
+                            last_ui_key = (None, None, None, (0, 0));
+                            println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name);
+                        } else {
+                            println!("no save file found at {SAVE_PATH}");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1915,14 +2223,17 @@ fn run_walking(
                         active_dialogue = None;
                         menu_open = false;
                         last_ui_key = (None, None, None, (0, 0));
-                        renderer = pollster::block_on(LiveRenderer::new(
-                            window.clone(),
-                            &new_scene.map_mesh,
-                            &new_scene.map_textures,
-                            &new_scene.models,
-                            new_scene.skybox.as_ref(),
-                        ))
-                        .expect("create live renderer for new map");
+                        drop(renderer.take());
+                        renderer = Some(
+                            pollster::block_on(LiveRenderer::new(
+                                window.clone(),
+                                &new_scene.map_mesh,
+                                &new_scene.map_textures,
+                                &new_scene.models,
+                                new_scene.skybox.as_ref(),
+                            ))
+                            .expect("create live renderer for new map"),
+                        );
                         scene = new_scene;
                         break;
                     }
@@ -1931,9 +2242,9 @@ fn run_walking(
                 // Refresh live HUD / Fatima menu / NPC prompt / APE dialogue overlay only when state changes.
                 let near = nearest_npc(&scene.npcs, eye, 155.0);
                 let menu_key = menu_open.then_some((menu_state.tab, menu_state.selected));
-                let ui_key = (near, active_dialogue, menu_key, renderer.size());
+                let ui_key = (near, active_dialogue, menu_key, renderer.as_ref().unwrap().size());
                 if ui_key != last_ui_key {
-                    let (w, h) = renderer.size();
+                    let (w, h) = renderer.as_ref().unwrap().size();
                     let ui = if menu_open {
                         build_fatima_menu_ui(&hud, &menu_data, &menu_state, w, h)
                     } else if let Some((npc_i, line_i)) = active_dialogue {
@@ -1949,21 +2260,21 @@ fn run_walking(
                     } else {
                         hud.build_ui(w, h, None, None)
                     };
-                    renderer.set_ui(&ui);
+                    renderer.as_mut().unwrap().set_ui(&ui);
                     last_ui_key = ui_key;
                 }
 
                 let view = Mat4::look_at_rh(eye, eye + forward_look, Vec3::Z);
-                let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
+                let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
                 let view_proj = proj * view;
 
                 let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                match renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                match renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
                     Ok(_) => {}
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         let size = window.inner_size();
-                        renderer.resize(size.width, size.height);
+                        renderer.as_mut().unwrap().resize(size.width, size.height);
                     }
                     Err(e) => eprintln!("render error: {e}"),
                 }
