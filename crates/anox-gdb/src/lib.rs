@@ -52,7 +52,10 @@
 //!   - `#level` (81) — battle encounter and weapon-balance level configs
 //!     (`masterlevel`, `xp_levels`, `xp_battles`, `monster_1..`)
 //!   - `#mystech` (56) — MysTech devices and Elementor hosts (`Function1a..`,
-//!     `HexNode*`, `buy_value`, `sell_value`)
+//!     `HexNode*`, `buy_value`, `sell_value`); 40/56 are real attack devices
+//!     (8 elemental families × 5 power tiers) further classified by
+//!     [`mystech_element`]/[`mystech_tier`], the remaining 16 being Hex
+//!     Core host/balance config entries
 //!   - `#npc` (7) — playable party members (`Boots`, `Grumpos`, `Stiletto`,
 //!     `PAL`, `Rho`, `Democratus`, `Paco`)
 //! - **Field types** (4 observed across all 5,745 retail fields, 184 distinct
@@ -367,6 +370,80 @@ fn split_drop_name_quantity(s: &str) -> (String, u32) {
         }
     }
     (s.to_string(), 1)
+}
+
+/// A `#mystech` attack device's elemental family, derived from the first
+/// comma-separated token of its `"Function1a"` field (e.g. `Firestorm`'s
+/// `"RedBeetle,green,white,yellow,red"` -> `Fire`). Confirmed across all 40
+/// real attack devices (8 families × 5 power tiers); the remaining 16
+/// `#mystech` objects are Hex Core host/balance config entries whose
+/// `Function1a` (when present at all) doesn't start with a recognized
+/// `*Beetle` token, so [`mystech_element`] returns `None` for those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MystechElement {
+    Fire,
+    Poison,
+    Insanity,
+    Erratic,
+    Slow,
+    Freeze,
+    Bane,
+    PsySlave,
+}
+
+impl MystechElement {
+    /// Short uppercase label for combat-log/UI text (e.g. `"FIRE"`).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fire => "FIRE",
+            Self::Poison => "POISON",
+            Self::Insanity => "INSANITY",
+            Self::Erratic => "ERRATIC",
+            Self::Slow => "SLOW",
+            Self::Freeze => "FREEZE",
+            Self::Bane => "BANE",
+            Self::PsySlave => "PSYSLAVE",
+        }
+    }
+}
+
+/// Classifies a `#mystech` object's elemental family from `"Function1a"`'s
+/// leading `*Beetle` token. Returns `None` for non-attack `#mystech`
+/// entries (Hex Core hosts like `"Elementor Host"`, and the 3 global
+/// `*Balance`/`*Levels` config objects).
+pub fn mystech_element(obj: &GdbObject) -> Option<MystechElement> {
+    let first = obj.get_str("Function1a")?.split(',').next()?.trim();
+    match first {
+        "RedBeetle" => Some(MystechElement::Fire),
+        "GreenBeetle" => Some(MystechElement::Poison),
+        "YellowBeetle" => Some(MystechElement::Insanity),
+        "PurpleBeetle" => Some(MystechElement::Erratic),
+        "BlueBeetle" => Some(MystechElement::Slow),
+        "CyanBeetle" => Some(MystechElement::Freeze),
+        "WhiteBeetle" => Some(MystechElement::Bane),
+        "ObsidianBeetle" => Some(MystechElement::PsySlave),
+        _ => None,
+    }
+}
+
+/// Classifies a `#mystech` attack device's power tier (1..=5) from its
+/// `"buy_value"`, which takes exactly one of 5 real retail values across
+/// all 40 attack devices - `500`/`1000`/`2000`/`4000`/`8000` - matching the
+/// tier word in that device's own `"desc"` (`"fair"`/`"good"`/`"great"`/
+/// `"excellent"`/`"most excellent"`). Returns `None` for any other
+/// `buy_value` (the 13 Hex Core host objects use unrelated values like
+/// `500`/`240`, which collide with tier 1 by `buy_value` alone - always
+/// check [`mystech_element`] is also `Some` before trusting this as "a real
+/// attack device").
+pub fn mystech_tier(obj: &GdbObject) -> Option<u8> {
+    match obj.get_int("buy_value")? {
+        500 => Some(1),
+        1000 => Some(2),
+        2000 => Some(3),
+        4000 => Some(4),
+        8000 => Some(5),
+        _ => None,
+    }
 }
 
 /// All object definitions parsed from a single `.gdb` file.

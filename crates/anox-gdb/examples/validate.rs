@@ -139,7 +139,31 @@ fn main() {
         "expected Gorian Drug Runner's battle_drop to decode money + guaranteed + chance item entries"
     );
 
-    if failures > 0 || unknown_kinds > 0 || name_collisions > 0 || drop_parse_empty > 0 {
+    // `#mystech` attack devices: 8 elemental families x 5 power tiers = 40 real devices.
+    let mut mystech_classified = 0usize;
+    let mut element_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut tier_counts: BTreeMap<u8, usize> = BTreeMap::new();
+    for o in db.mystech() {
+        if let (Some(elem), Some(tier)) = (anox_gdb::mystech_element(o), anox_gdb::mystech_tier(o)) {
+            mystech_classified += 1;
+            *element_counts.entry(elem.label()).or_default() += 1;
+            *tier_counts.entry(tier).or_default() += 1;
+        }
+    }
+    println!("mystech: {mystech_classified}/{} #mystech objects classified as real attack devices", db.mystech().count());
+    println!("  elements: {element_counts:?}");
+    println!("  tiers: {tier_counts:?}");
+    assert_eq!(mystech_classified, 40, "expected exactly 40 real mystech attack devices (8 elements x 5 tiers)");
+    for count in element_counts.values() {
+        assert_eq!(*count, 5, "expected every elemental family to have exactly 5 power tiers");
+    }
+    assert_eq!(
+        db.get("FreezeCubist").and_then(|o| Some((anox_gdb::mystech_element(o)?, anox_gdb::mystech_tier(o)?))),
+        Some((anox_gdb::MystechElement::Freeze, 3)),
+        "expected FreezeCubist to classify as Freeze tier 3 (great, buy_value=2000)"
+    );
+
+    if failures > 0 || unknown_kinds > 0 || name_collisions > 0 || drop_parse_empty > 0 || mystech_classified != 40 {
         process::exit(1);
     }
 }
