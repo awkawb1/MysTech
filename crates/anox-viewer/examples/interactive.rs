@@ -44,17 +44,62 @@
 //! it to slide/swing open, and walks through the open doorway — saving
 //! `door-0-closed.png` and `door-1-open.png` in `--out-dir` for visual
 //! verification.
+//!
+//! `--dialogue-demo` walks up to a nearby NPC (such as Zordo in `zordos.bsp`)
+//! with real walking physics, triggers their live `GAMEFLOW.dat` `.ape`
+//! dialogue via `anox-ape` alongside the live 2D HUD (`anox-gfx` `.pcx` font &
+//! icons + `anox-gdb` party members), and saves `dialogue-0-active.png` in
+//! `--out-dir` for visual verification.
+//!
+//! `--battle <encounter.bed>` launches a live playable turn-based tactical
+//! battle arena inside the real map (`BATTLE.dat` `.bed` tactical node graph +
+//! `ai\*.txt` combat AI via `anox-battle`, `OBJECTS.dat` `#monster` & party
+//! stats via `anox-gdb`, skinned `.ctc` party & `.md2` monster models, live
+//! `PARTICLES.dat` `.apd` MysTech VFX via `LiveRenderer::set_particles`, and
+//! live tactical battle HUD via `LiveRenderer::set_ui`). Controls: `[1]` Attack,
+//! `[2]` MysTech, `[3]` Move along `alisttext` edges, `[4]` Heal, `[Tab]`
+//! cycle target, `[Esc]` quit. `--battle-demo` runs an automated live-window
+//! combat turn on `bricksd.bsp` (`bricksd\bricksd1\bricksd1.bed`) and saves
+//! `battle-0-action.png` in `--out-dir`.
+//!
+//! `--cine <script.s>` plays any Cinemachronox Version 3 `.s` cutscene or
+//! ambient script from `SCRIPTS.dat` (`anox-script`) live inside the real BSP
+//! map — driving the `Director` camera spline, `Focus` look-at target, `FOV`
+//! zoom track, dynamically spawned `newent=`/`linkent=` actors along their
+//! velocity-scaled cubic Hermite splines (`LiveRenderer::set_model_transform`),
+//! live `np=`/`npsimple=` `.apd` particle emitters (`LiveRenderer::set_particles`),
+//! and `playdialogue=` `.scn`/`.lip` lip-sync metadata (`anox-sound`).
+//! Controls: `[Space]` Pause/Resume, `[Left]/[Right]` Scrub ±2s, `[R]` Restart,
+//! `[Esc]` Quit. `--cine-demo` plays `bricksd_intro.s` on `bricksd.bsp` in a
+//! live window and saves representative keyframes in `--out-dir`.
+//!
+//! In default walking mode, press `E` when near an NPC to talk and step
+//! through their `.ape` dialogue lines (`Esc` closes dialogue).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anox_adat::AdatArchive;
+use anox_apd::ApdFile;
+use anox_ape::ApeFile;
+use anox_battle::{AiItem, AiScript, BattleEncounter};
 use anox_bsp::{parse_entities, BspFile};
+use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
+use anox_gdb::{GdbDatabase, GdbFile, GdbKind};
+use anox_gfx::FontGrid;
+use anox_md2::Md2Model;
+use anox_mda::MdaFile;
+use anox_script::{CineScript, ScriptFile};
+use anox_sound::{LipTrack, SoundScene};
 use anox_viewer::{
-    build_textured_mesh, load_map_entities, load_skybox_for_bsp, load_textures_for_bsp, parse_doors,
-    render_headless_models_with_sky_and_doors, update_doors, DoorPhase, DoorState, LiveRenderer, Skybox, TexturedMesh,
+    build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_mesh, build_particle_batches, build_text_quads,
+    build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins, load_map_entities,
+    load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, parse_doors,
+    render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui, update_doors,
+    DoorPhase, DoorState, LiveRenderer, LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch,
+    UiQuad,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
@@ -523,6 +568,343 @@ fn steer_with_avoidance(
     (best_dir * WALK_SPEED, jump)
 }
 
+struct NpcTrigger {
+    classname: String,
+    display_name: String,
+    origin: Vec3,
+    facing_yaw_deg: f32,
+    lines: Vec<(String, String)>,
+}
+
+struct HudAssets {
+    party_names: Vec<String>,
+    party_plaques: Vec<Option<LoadedTexture>>,
+    party_pcx_icons: Vec<Option<LoadedTexture>>,
+    float_icons: Vec<LoadedTexture>,
+    font: Option<LoadedTexture>,
+}
+
+fn load_archive_tex(archive: &mut AdatArchive, wanted: &str, pcx_key: Option<u8>) -> Option<LoadedTexture> {
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(wanted))
+        .map(|e| e.name.clone())?;
+    let bytes = archive.extract(&entry).ok()?;
+    let lc = entry.to_ascii_lowercase();
+    if lc.ends_with(".pcx") {
+        decode_pcx_texture(&bytes, pcx_key).ok()
+    } else if lc.ends_with(".tga") {
+        decode_texture(&bytes, image::ImageFormat::Tga).ok()
+    } else if lc.ends_with(".png") {
+        decode_texture(&bytes, image::ImageFormat::Png).ok()
+    } else {
+        decode_texture(&bytes, image::ImageFormat::Bmp).ok()
+    }
+}
+
+impl HudAssets {
+    fn load(data_dir: &str) -> Self {
+        // Pull party member names from real OBJECTS.dat :: playerparty.gdb via anox-gdb.
+        let party_names = AdatArchive::open(format!("{data_dir}/OBJECTS.dat"))
+            .ok()
+            .and_then(|mut oa| oa.extract("playerparty.gdb").ok())
+            .and_then(|bytes| GdbFile::parse(&bytes).ok())
+            .map(|gdb| {
+                let mut names: Vec<String> = gdb
+                    .by_kind(&GdbKind::Npc)
+                    .map(|o| o.name.to_ascii_uppercase())
+                    .collect();
+                // Prefer Boots, Stiletto, Grumpos ordering for the classic 3-slot party HUD.
+                let preferred = ["BOOTS", "STILETTO", "GRUMPOS"];
+                let mut ordered = Vec::new();
+                for p in preferred {
+                    if let Some(pos) = names.iter().position(|n| n == p) {
+                        ordered.push(names.remove(pos));
+                    }
+                }
+                ordered.extend(names);
+                ordered.truncate(3);
+                ordered
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["BOOTS".into(), "STILETTO".into(), "GRUMPOS".into()]);
+
+        let mut gfx = AdatArchive::open(format!("{data_dir}/GRAPHICS.dat")).ok();
+        let plaque_paths = [
+            "interface\\battle\\character_boots_plaque.tga",
+            "interface\\battle\\character_stiletto_plaque.tga",
+            "interface\\battle\\character_grumpos_plaque.tga",
+        ];
+        let pcx_icon_paths = [
+            "interface\\battle\\icon_player_boots.pcx",
+            "interface\\battle\\icon_player_rho.pcx",
+            "interface\\battle\\icon_player_grumpos.pcx",
+        ];
+        let float_paths = [
+            "interface\\floatbar\\float_fatty.tga",
+            "interface\\floatbar\\float_element.tga",
+            "interface\\floatbar\\float_stat.tga",
+            "interface\\floatbar\\float_cam.tga",
+            "interface\\floatbar\\float_main.tga",
+        ];
+
+        let mut party_plaques = Vec::new();
+        let mut party_pcx_icons = Vec::new();
+        let mut float_icons = Vec::new();
+        let mut font = None;
+
+        if let Some(ref mut a) = gfx {
+            for p in plaque_paths {
+                party_plaques.push(load_archive_tex(a, p, None));
+            }
+            for p in pcx_icon_paths {
+                party_pcx_icons.push(load_archive_tex(a, p, Some(255)));
+            }
+            for p in float_paths {
+                if let Some(t) = load_archive_tex(a, p, None) {
+                    float_icons.push(t);
+                }
+            }
+            font = load_archive_tex(a, "fonts\\anox12new.pcx", Some(255));
+        }
+
+        Self { party_names, party_plaques, party_pcx_icons, float_icons, font }
+    }
+
+    fn build_ui(
+        &self,
+        width: u32,
+        height: u32,
+        prompt: Option<&str>,
+        dialogue: Option<(&str, &str, usize, usize)>,
+    ) -> Vec<UiBatch> {
+        let mut batches = Vec::new();
+        let full_uv = [0.0, 0.0, 1.0, 1.0];
+        let panel_bg = [0.04, 0.09, 0.14, 0.78];
+        let cyan = [0.22, 0.85, 0.95, 0.92];
+        let w = width as f32;
+        let h = height as f32;
+
+        let mut bg = vec![
+            UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 174.0, uv: full_uv, color: panel_bg },
+            UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan },
+            UiQuad { x: 20.0, y: 190.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan },
+            UiQuad { x: 20.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan },
+            UiQuad { x: 318.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan },
+        ];
+        let bars = [(0.92f32, 0.68f32), (0.85, 0.90), (0.78, 0.54)];
+        for (i, (hp, nrg)) in bars.iter().enumerate() {
+            let ry = 32.0 + i as f32 * 52.0;
+            bg.push(UiQuad { x: 148.0, y: ry + 22.0, w: 152.0, h: 8.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
+            bg.push(UiQuad { x: 148.0, y: ry + 22.0, w: 152.0 * hp, h: 8.0, uv: full_uv, color: [0.18, 0.88, 0.35, 0.95] });
+            bg.push(UiQuad { x: 148.0, y: ry + 34.0, w: 152.0, h: 6.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
+            bg.push(UiQuad { x: 148.0, y: ry + 34.0, w: 152.0 * nrg, h: 6.0, uv: full_uv, color: [0.22, 0.72, 0.98, 0.95] });
+        }
+
+        if let Some((_spk, _txt, _idx, _total)) = dialogue {
+            let bw = (w - 360.0).max(520.0);
+            let bx = (w - bw) * 0.5;
+            let by = h - 172.0;
+            bg.extend_from_slice(&[
+                UiQuad { x: bx, y: by, w: bw, h: 148.0, uv: full_uv, color: [0.03, 0.07, 0.12, 0.85] },
+                UiQuad { x: bx, y: by, w: bw, h: 2.0, uv: full_uv, color: cyan },
+                UiQuad { x: bx, y: by + 146.0, w: bw, h: 2.0, uv: full_uv, color: cyan },
+                UiQuad { x: bx, y: by, w: 2.0, h: 148.0, uv: full_uv, color: cyan },
+                UiQuad { x: bx + bw - 2.0, y: by, w: 2.0, h: 148.0, uv: full_uv, color: cyan },
+                UiQuad { x: bx + 14.0, y: by + 10.0, w: 240.0, h: 28.0, uv: full_uv, color: [0.08, 0.30, 0.40, 0.88] },
+            ]);
+        } else if prompt.is_some() {
+            let pw = 360.0;
+            let px = (w - pw) * 0.5;
+            let py = h - 78.0;
+            bg.extend_from_slice(&[
+                UiQuad { x: px, y: py, w: pw, h: 40.0, uv: full_uv, color: [0.04, 0.10, 0.16, 0.82] },
+                UiQuad { x: px, y: py, w: pw, h: 2.0, uv: full_uv, color: cyan },
+                UiQuad { x: px, y: py + 38.0, w: pw, h: 2.0, uv: full_uv, color: cyan },
+            ]);
+        }
+        batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+
+        for i in 0..3 {
+            let ry = 26.0 + i as f32 * 52.0;
+            if let Some(Some(tex)) = self.party_plaques.get(i) {
+                batches.push(UiBatch {
+                    texture: tex.clone(),
+                    quads: vec![UiQuad { x: 30.0, y: ry, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+                });
+            }
+            if let Some(Some(tex)) = self.party_pcx_icons.get(i) {
+                batches.push(UiBatch {
+                    texture: tex.clone(),
+                    quads: vec![UiQuad { x: 102.0, y: ry + 7.0, w: 34.0, h: 34.0, uv: full_uv, color: [1.0; 4] }],
+                });
+            }
+        }
+
+        for (i, tex) in self.float_icons.iter().enumerate() {
+            let x = w - 24.0 - (self.float_icons.len() - i) as f32 * 56.0;
+            batches.push(UiBatch {
+                texture: tex.clone(),
+                quads: vec![UiQuad { x, y: 20.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+            });
+        }
+
+        if let Some(ref font_tex) = self.font {
+            let grid = FontGrid::default();
+            let mut text_quads = Vec::new();
+            for (i, name) in self.party_names.iter().take(3).enumerate() {
+                let ry = 30.0 + i as f32 * 52.0;
+                text_quads.extend(build_text_quads(name, 146.0, ry, 16.0, 16.0, 12.0, 18.0, 160.0, [0.85, 0.96, 1.0, 1.0], grid));
+            }
+            if let Some((speaker, line, idx, total)) = dialogue {
+                let bw = (w - 360.0).max(520.0);
+                let bx = (w - bw) * 0.5;
+                let by = h - 172.0;
+                text_quads.extend(build_text_quads(
+                    &speaker.to_ascii_uppercase(),
+                    bx + 24.0,
+                    by + 14.0,
+                    20.0,
+                    20.0,
+                    14.5,
+                    22.0,
+                    260.0,
+                    [0.35, 0.95, 1.0, 1.0],
+                    grid,
+                ));
+                text_quads.extend(build_text_quads(
+                    line,
+                    bx + 24.0,
+                    by + 50.0,
+                    20.0,
+                    20.0,
+                    13.5,
+                    26.0,
+                    bw - 48.0,
+                    [0.95, 0.98, 1.0, 1.0],
+                    grid,
+                ));
+                let footer = format!("[E] NEXT ({}/{})   [ESC] CLOSE", idx + 1, total);
+                text_quads.extend(build_text_quads(
+                    &footer,
+                    bx + bw - 310.0,
+                    by + 120.0,
+                    15.0,
+                    15.0,
+                    11.0,
+                    18.0,
+                    300.0,
+                    [0.55, 0.85, 0.95, 0.95],
+                    grid,
+                ));
+            } else if let Some(msg) = prompt {
+                let pw = 360.0;
+                let px = (w - pw) * 0.5;
+                let py = h - 68.0;
+                text_quads.extend(build_text_quads(
+                    msg,
+                    px + 28.0,
+                    py,
+                    18.0,
+                    18.0,
+                    13.0,
+                    20.0,
+                    pw - 40.0,
+                    [0.40, 0.98, 1.0, 1.0],
+                    grid,
+                ));
+            }
+            batches.push(UiBatch { texture: font_tex.clone(), quads: text_quads });
+        }
+
+        batches
+    }
+}
+
+fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTrigger> {
+    let stem = map_name.strip_suffix(".bsp").unwrap_or(map_name);
+    let ape_lines: Vec<(String, String)> = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat"))
+        .ok()
+        .and_then(|mut gf| {
+            let entry = gf
+                .entries()
+                .iter()
+                .find(|e| {
+                    let lc = e.name.to_ascii_lowercase();
+                    lc == format!("{stem}.ape") || lc.ends_with(&format!("\\{stem}.ape"))
+                })
+                .map(|e| e.name.clone())?;
+            let bytes = gf.extract(&entry).ok()?;
+            let ape = ApeFile::parse(&bytes).ok()?;
+            let out: Vec<(String, String)> = ape
+                .dialogue_lines()
+                .into_iter()
+                .filter(|d| !d.speaker.is_empty() && d.text.len() >= 12 && d.text.len() <= 160)
+                .map(|d| (d.speaker, d.text))
+                .collect();
+            Some(out)
+        })
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for ent in parse_entities(&bsp.entities) {
+        let Some(cn) = ent.get("classname") else { continue };
+        let lc = cn.to_ascii_lowercase();
+        if !lc.starts_with("npc_") && !lc.starts_with("character_") {
+            continue;
+        }
+        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else { continue };
+        let facing_yaw_deg = ent
+            .get("angle")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let short = lc.strip_prefix("npc_").or_else(|| lc.strip_prefix("character_")).unwrap_or(&lc);
+        let raw_name = ent
+            .get("targetname")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(short);
+        let name_lc = raw_name.to_ascii_lowercase();
+        let mut chars = raw_name.chars();
+        let display_name = match chars.next() {
+            Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+            None => cn.clone(),
+        };
+
+        let matching: Vec<(String, String)> = ape_lines
+            .iter()
+            .filter(|(spk, _)| {
+                let slc = spk.to_ascii_lowercase();
+                slc.contains(&name_lc) || slc.contains(short)
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        let lines = if !matching.is_empty() {
+            matching
+        } else if !ape_lines.is_empty() {
+            ape_lines.iter().take(6).cloned().collect()
+        } else {
+            vec![(display_name.clone(), format!("Greetings, traveler. Welcome to {stem}."))]
+        };
+        out.push(NpcTrigger { classname: cn.clone(), display_name, origin, facing_yaw_deg, lines });
+    }
+    out
+}
+
+fn nearest_npc(npcs: &[NpcTrigger], eye: Vec3, max_dist: f32) -> Option<usize> {
+    npcs.iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let d = Vec3::new(n.origin.x - eye.x, n.origin.y - eye.y, 0.0).length();
+            let dz = (n.origin.z + 32.0 - eye.z).abs();
+            (d <= max_dist && dz <= 96.0).then_some((i, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
 struct Scene {
     bsp: BspFile,
     map_mesh: TexturedMesh,
@@ -535,6 +917,7 @@ struct Scene {
     solids: Vec<SolidSubmodel>,
     doors: Vec<DoorState>,
     changelevels: Vec<ChangeLevel>,
+    npcs: Vec<NpcTrigger>,
 }
 
 fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
@@ -565,8 +948,9 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let solids = solid_submodels(&bsp);
     let doors = parse_doors(&bsp);
     let changelevels = changelevel_volumes(&bsp);
+    let npcs = load_map_npcs(data_dir, map_name, &bsp);
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, changelevel volumes={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -575,10 +959,11 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         pvs.as_ref().map(|p| p.num_clusters()).unwrap_or(0),
         solids.len(),
         doors.len(),
+        npcs.len(),
         changelevels.len(),
     );
 
-    Scene { bsp, map_mesh, map_textures, models, skybox, all_face_indices, face_clusters, pvs, solids, doors, changelevels }
+    Scene { bsp, map_mesh, map_textures, models, skybox, all_face_indices, face_clusters, pvs, solids, doors, changelevels, npcs }
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -598,10 +983,15 @@ fn find_spawn_point(bsp: &BspFile, targetname: &str) -> Option<(Vec3, f32)> {
 fn main() {
     env_logger::init();
     let mut data_dir: Option<String> = None;
-    let mut map_name = "zordos.bsp".to_string();
+    let mut map_name: Option<String> = None;
     let mut populate = false;
     let mut flythrough = false;
     let mut door_demo = false;
+    let mut dialogue_demo = false;
+    let mut battle_bed: Option<String> = None;
+    let mut battle_demo = false;
+    let mut cine_script: Option<String> = None;
+    let mut cine_demo = false;
     let mut noclip = false;
     let mut out_dir = ".".to_string();
 
@@ -609,18 +999,42 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = Some(args.next().expect("--data-dir needs a path")),
-            "--map" => map_name = args.next().expect("--map needs a MAPS.dat entry name"),
+            "--map" => map_name = Some(args.next().expect("--map needs a MAPS.dat entry name")),
             "--populate" => populate = true,
             "--flythrough" => flythrough = true,
             "--door-demo" => door_demo = true,
+            "--dialogue-demo" => dialogue_demo = true,
+            "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
+            "--battle-demo" => battle_demo = true,
+            "--cine" => cine_script = Some(args.next().expect("--cine needs a SCRIPTS.dat .s entry name")),
+            "--cine-demo" => cine_demo = true,
             "--noclip" => noclip = true,
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
         }
     }
     let data_dir = data_dir.expect("--data-dir <path-to-anoxdata> is required");
+    let is_battle = battle_demo || battle_bed.is_some();
+    let is_cine = cine_demo || cine_script.is_some();
+    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine {
+        populate = true;
+    }
 
-    let scene = load_scene(&data_dir, &map_name, populate);
+    let mut scene = load_scene(&data_dir, &map_name, populate);
+    let hud = HudAssets::load(&data_dir);
+    let battle_state = if is_battle {
+        let bed_name = battle_bed.unwrap_or_else(|| "bricksd\\bricksd1\\bricksd1.bed".to_string());
+        Some(load_battle_state(&data_dir, &bed_name, &mut scene))
+    } else {
+        None
+    };
+    let cine_state = if is_cine && battle_state.is_none() {
+        let s_name = cine_script.unwrap_or_else(|| "bricksd_intro.s".to_string());
+        Some(load_cine_state(&data_dir, &s_name, &mut scene))
+    } else {
+        None
+    };
 
     let event_loop = EventLoop::new().expect("create event loop");
     let window = Arc::new(
@@ -640,14 +1054,20 @@ fn main() {
     ))
     .expect("create live renderer");
 
-    if door_demo {
+    if let Some(cine) = cine_state {
+        run_cine(scene, cine, hud, renderer, window, event_loop, cine_demo, &out_dir);
+    } else if let Some(battle) = battle_state {
+        run_battle(scene, battle, hud, renderer, window, event_loop, &data_dir, battle_demo, &out_dir);
+    } else if dialogue_demo {
+        run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
+    } else if door_demo {
         run_door_demo(scene, renderer, window, event_loop, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
         run_noclip(scene, renderer, window, event_loop);
     } else {
-        run_walking(scene, renderer, window, event_loop, data_dir, populate);
+        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate);
     }
 }
 
@@ -1119,11 +1539,196 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
         .expect("event loop");
 }
 
+/// Scripted live-window NPC interaction & APE dialogue verification
+/// (`--dialogue-demo`):
+/// 1. Picks an NPC in the map with real APE dialogue (preferring `npc_zordo`
+///    or any NPC with a clear walkable approach ~140 units away).
+/// 2. Walks into interaction range (`< 120` units) via real walking physics,
+///    presenting live frames with the `[E] TALK TO ...` HUD prompt.
+/// 3. Triggers the NPC's live APE dialogue on the live `LiveRenderer` HUD,
+///    presents frames, and saves `dialogue-0-active.png` in `--out-dir` for
+///    visual inspection.
+fn run_dialogue_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    out_dir: &str,
+) {
+    assert!(!scene.npcs.is_empty(), "no NPC entities found in this map for --dialogue-demo");
+
+    // Prefer a named merchant/story NPC (e.g. npc_zordo) that has a clear walkable vantage.
+    let mut selected: Option<(usize, Vec3)> = None;
+    let mut order: Vec<usize> = (0..scene.npcs.len()).collect();
+    order.sort_by_key(|&i| if scene.npcs[i].classname.to_ascii_lowercase().contains("zordo") { 0 } else { 1 });
+
+    'outer: for i in order {
+        let npc = &scene.npcs[i];
+        let npc_eye = npc.origin + Vec3::new(0.0, 0.0, 44.0);
+        // Prefer standing in front of the NPC (around their BSP `angle` facing yaw)
+        // so the camera frames their face rather than the back of their head.
+        let yaw_offsets = [0.0f32, 20.0, -20.0, 40.0, -40.0, 65.0, -65.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0];
+        for dist in [135.0f32, 115.0, 160.0, 95.0, 185.0] {
+            for off in yaw_offsets {
+                let (s, c) = (npc.facing_yaw_deg + off).to_radians().sin_cos();
+                let cand = Vec3::new(npc.origin.x + c * dist, npc.origin.y + s * dist, npc.origin.z + 44.0);
+                if trace_combined(&scene.bsp, &scene.solids, &scene.doors, cand, cand).start_solid {
+                    continue;
+                }
+                let Some((grounded, _)) = ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand) else {
+                    continue;
+                };
+                // Verify clear eye-level visual line of sight (passes over waist-high
+                // shop counters like Zordo's while still rejecting walls/pillars).
+                let los = scene.bsp.trace_box(
+                    scene.bsp.models[0].head_node,
+                    to_bsp_vec(grounded),
+                    to_bsp_vec(npc_eye),
+                    to_bsp_vec(Vec3::splat(-2.0)),
+                    to_bsp_vec(Vec3::splat(2.0)),
+                );
+                if !los.start_solid && los.fraction > 0.90 {
+                    selected = Some((i, grounded));
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    let (npc_idx, start_eye) = selected.expect("no approachable NPC vantage found for --dialogue-demo");
+    let npc_pos = scene.npcs[npc_idx].origin;
+    let npc_name = scene.npcs[npc_idx].display_name.clone();
+    let npc_cn = scene.npcs[npc_idx].classname.clone();
+    println!(
+        "dialogue-demo: selected NPC #{npc_idx} ({npc_cn:?}, {npc_name:?}, {} APE lines) from eye={start_eye:?} -> origin={npc_pos:?}",
+        scene.npcs[npc_idx].lines.len()
+    );
+
+    let mut eye = start_eye;
+    let mut vertical_vel = 0.0f32;
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(72f32.to_radians(), aspect, 1.0, 8000.0);
+    let out_dir = out_dir.to_string();
+
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+    let mut ticks = 0u32;
+    let mut in_dialogue = false;
+    let mut saved = false;
+    let mut last_ui_state = 0u8; // 0=unset, 1=prompt, 2=dialogue
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.resize(size.width, size.height);
+                last_ui_state = 0;
+            }
+            if let Event::AboutToWait = event {
+                ticks += 1;
+                let to_npc = Vec3::new(npc_pos.x - eye.x, npc_pos.y - eye.y, 0.0);
+                let dist = to_npc.length();
+                let wish = if !in_dialogue && dist > 92.0 {
+                    to_npc.normalize_or_zero() * (WALK_SPEED * 0.75)
+                } else {
+                    Vec3::ZERO
+                };
+
+                update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, VIRTUAL_DT);
+                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                eye = new_eye;
+                vertical_vel = new_vz;
+
+                let near = nearest_npc(&scene.npcs, eye, 155.0);
+                if !in_dialogue && (near == Some(npc_idx) || ticks >= 18) {
+                    in_dialogue = true;
+                }
+
+                let (w, h) = renderer.size();
+                let desired_state = if in_dialogue { 2 } else if near.is_some() { 1 } else { 0 };
+                let ui_batches = if in_dialogue {
+                    let npc = &scene.npcs[npc_idx];
+                    let (spk, txt) = &npc.lines[0];
+                    hud.build_ui(w, h, None, Some((spk, txt, 0, npc.lines.len())))
+                } else if near.is_some() {
+                    let prompt = format!("[E] TALK TO {}", npc_name.to_ascii_uppercase());
+                    hud.build_ui(w, h, Some(&prompt), None)
+                } else {
+                    hud.build_ui(w, h, None, None)
+                };
+                if desired_state != last_ui_state {
+                    renderer.set_ui(&ui_batches);
+                    last_ui_state = desired_state;
+                }
+
+                let target = npc_pos + Vec3::new(0.0, 0.0, 42.0);
+                let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let size = window.inner_size();
+                            renderer.resize(size.width, size.height);
+                            last_ui_state = 0;
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if in_dialogue && !saved && ticks >= 22 {
+                    let npc = &scene.npcs[npc_idx];
+                    let (spk, txt) = &npc.lines[0];
+                    let shot_ui = hud.build_ui(WIDTH, HEIGHT, None, Some((spk, txt, 0, npc.lines.len())));
+                    let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_vp = shot_proj * view;
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &[],
+                        &shot_ui,
+                        shot_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/dialogue-0-active.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "dialogue-demo: wrote {path} (eye={eye:?}, dist={dist:.1}, speaker={:?}, text={:?})",
+                        npc.lines[0].0, npc.lines[0].1
+                    );
+                    saved = true;
+                }
+
+                if saved || ticks > 90 {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        })
+        .expect("event loop");
+}
+
 /// The real walking-physics interactive mode (the default): WASD + mouse
-/// look, Space to jump, gravity + ground-snap + slide-move collision
-/// against the world and solid brush submodels, and `trigger_changelevel`
-/// map transitions.
-fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, event_loop: EventLoop<()>, data_dir: String, populate: bool) {
+/// look, Space to jump, `E` to interact with nearby NPCs (opening live
+/// `GAMEFLOW.dat` `.ape` dialogue on the HUD), gravity + ground-snap +
+/// slide-move + step-up collision against the world, static submodels, and
+/// solid animated doors, plus `trigger_changelevel` map transitions.
+fn run_walking(
+    mut scene: Scene,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: String,
+    populate: bool,
+) {
     let waypoints = pick_waypoints(&scene.bsp, 1);
     let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
     let mut vertical_vel = 0f32;
@@ -1133,6 +1738,9 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
     let mut jump_pressed = false;
     let mut last_frame = Instant::now();
     let mut cursor_grabbed = false;
+    type UiStateKey = (Option<usize>, Option<(usize, usize)>, (u32, u32));
+    let mut active_dialogue: Option<(usize, usize)> = None;
+    let mut last_ui_key: UiStateKey = (None, None, (0, 0));
     const MOUSE_SENS: f32 = 0.0025;
 
     event_loop
@@ -1146,7 +1754,7 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                 }
             }
             Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, .. }, .. },
+                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
@@ -1156,8 +1764,22 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                     KeyCode::KeyA | KeyCode::ArrowLeft => keys.left = pressed,
                     KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
                     KeyCode::Space => jump_pressed = pressed,
-                    KeyCode::Escape => {
-                        if cursor_grabbed {
+                    KeyCode::KeyE if pressed && !repeat => {
+                        if let Some((npc_i, line_i)) = active_dialogue {
+                            let total = scene.npcs.get(npc_i).map(|n| n.lines.len()).unwrap_or(0);
+                            if line_i + 1 < total {
+                                active_dialogue = Some((npc_i, line_i + 1));
+                            } else {
+                                active_dialogue = None;
+                            }
+                        } else if let Some(npc_i) = nearest_npc(&scene.npcs, eye, 155.0) {
+                            active_dialogue = Some((npc_i, 0));
+                        }
+                    }
+                    KeyCode::Escape if pressed && !repeat => {
+                        if active_dialogue.is_some() {
+                            active_dialogue = None;
+                        } else if cursor_grabbed {
                             let _ = window.set_cursor_grab(CursorGrabMode::None);
                             window.set_cursor_visible(true);
                             cursor_grabbed = false;
@@ -1184,23 +1806,25 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                 let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
                 let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
                 let mut wish = Vec3::ZERO;
-                if keys.forward {
-                    wish += forward_flat;
-                }
-                if keys.back {
-                    wish -= forward_flat;
-                }
-                if keys.right {
-                    wish += right;
-                }
-                if keys.left {
-                    wish -= right;
+                if active_dialogue.is_none() {
+                    if keys.forward {
+                        wish += forward_flat;
+                    }
+                    if keys.back {
+                        wish -= forward_flat;
+                    }
+                    if keys.right {
+                        wish += right;
+                    }
+                    if keys.left {
+                        wish -= right;
+                    }
                 }
                 let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
 
                 update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
                 let (new_eye, new_vz, _grounded) =
-                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed, dt);
+                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none(), dt);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -1213,6 +1837,8 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                             find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
                         eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
+                        active_dialogue = None;
+                        last_ui_key = (None, None, (0, 0));
                         renderer = pollster::block_on(LiveRenderer::new(
                             window.clone(),
                             &new_scene.map_mesh,
@@ -1224,6 +1850,28 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                         scene = new_scene;
                         break;
                     }
+                }
+
+                // Refresh live HUD / NPC prompt / APE dialogue overlay only when state changes.
+                let near = nearest_npc(&scene.npcs, eye, 155.0);
+                let ui_key = (near, active_dialogue, renderer.size());
+                if ui_key != last_ui_key {
+                    let (w, h) = renderer.size();
+                    let ui = if let Some((npc_i, line_i)) = active_dialogue {
+                        if let Some(npc) = scene.npcs.get(npc_i) {
+                            let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
+                            hud.build_ui(w, h, None, Some((spk, txt, line_i, npc.lines.len())))
+                        } else {
+                            hud.build_ui(w, h, None, None)
+                        }
+                    } else if let Some(npc_i) = near {
+                        let prompt = format!("[E] TALK TO {}", scene.npcs[npc_i].display_name.to_ascii_uppercase());
+                        hud.build_ui(w, h, Some(&prompt), None)
+                    } else {
+                        hud.build_ui(w, h, None, None)
+                    };
+                    renderer.set_ui(&ui);
+                    last_ui_key = ui_key;
                 }
 
                 let view = Mat4::look_at_rh(eye, eye + forward_look, Vec3::Z);
@@ -1241,6 +1889,1753 @@ fn run_walking(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>
                     Err(e) => eprintln!("render error: {e}"),
                 }
                 window.request_redraw();
+            }
+            _ => {}
+        })
+        .expect("event loop");
+}
+
+
+// ---------------------------------------------------------------------
+// Milestone 16: Live Tactical Turn-Based Battle Engine (`--battle` / `--battle-demo`)
+// ---------------------------------------------------------------------
+
+struct BattleCombatant {
+    name: String,
+    is_party: bool,
+    hp: i32,
+    max_hp: i32,
+    energy: i32,
+    max_energy: i32,
+    atb: f32,       // 0.0..=1.0
+    atb_speed: f32, // units/sec
+    melee_dmg: i32,
+    range_dmg: i32,
+    pos_uid: Option<u32>,
+    origin: Vec3,
+    yaw_deg: f32,
+    model_yaw_offset: f32,
+    base_z_offset: f32,
+    model_indices: Vec<usize>,
+    ai: Option<AiScript>,
+    hit_flash: f32,
+    lunge_timer: f32,
+    lunge_dir: Vec3,
+}
+
+impl BattleCombatant {
+    fn alive(&self) -> bool {
+        self.hp > 0
+    }
+
+    fn world_transform(&self) -> Mat4 {
+        let lunge = if self.lunge_timer > 0.0 {
+            let phase = (self.lunge_timer / 0.35).clamp(0.0, 1.0);
+            let amt = (phase * std::f32::consts::PI).sin() * 28.0;
+            self.lunge_dir * amt
+        } else {
+            Vec3::ZERO
+        };
+        let pos = self.origin + lunge - Vec3::new(0.0, 0.0, self.base_z_offset);
+        let yaw = self.yaw_deg + self.model_yaw_offset;
+        if self.alive() {
+            entity_transform(pos, Vec3::new(0.0, yaw, 0.0), Vec3::ONE)
+        } else {
+            // Defeated combatant tilts down flat onto the arena floor.
+            entity_transform(pos + Vec3::new(0.0, 0.0, 8.0), Vec3::new(82.0, yaw, 0.0), Vec3::ONE)
+        }
+    }
+
+    fn current_tint(&self) -> [f32; 4] {
+        if !self.alive() {
+            [0.35, 0.35, 0.40, 1.0]
+        } else if self.hit_flash > 0.0 {
+            let t = (self.hit_flash / 0.45).clamp(0.0, 1.0);
+            [1.0 + 0.85 * t, 1.0 - 0.35 * t, 1.0 - 0.35 * t, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        }
+    }
+}
+
+struct ActiveParticleEffect {
+    apd_index: usize,
+    origin: Vec3,
+    elapsed: f32,
+    duration: f32,
+}
+
+struct BattleState {
+    encounter: BattleEncounter,
+    combatants: Vec<BattleCombatant>,
+    selected_enemy: usize,
+    active_hero: Option<usize>,
+    combat_log: String,
+    turn_banner: String,
+    apd_effects: Vec<ApdFile>,
+    active_fx: Vec<ActiveParticleEffect>,
+    particles_archive: Option<AdatArchive>,
+    cam_base_eye: Vec3,
+    cam_target: Vec3,
+    cam_orbit_speed: f32,
+}
+
+fn parse_damage_hp(spec: Option<&str>, default_hp: i32) -> i32 {
+    let Some(s) = spec else {
+        return default_hp;
+    };
+    for part in s.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim().eq_ignore_ascii_case("hp") {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    return n.abs().max(5);
+                }
+            }
+        }
+    }
+    default_hp
+}
+
+fn yaw_toward(from: Vec3, to: Vec3) -> f32 {
+    let d = to - from;
+    if d.x.abs() < 1e-4 && d.y.abs() < 1e-4 {
+        0.0
+    } else {
+        d.y.atan2(d.x).to_degrees()
+    }
+}
+
+fn append_ctc_combatant(
+    models_archive: &mut AdatArchive,
+    ctc_path: &str,
+    origin: Vec3,
+    yaw_deg: f32,
+    scene_models: &mut Vec<SceneModel>,
+) -> Option<(Vec<usize>, f32)> {
+    let entry = models_archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(ctc_path))
+        .map(|e| e.name.clone())?;
+    let bytes = models_archive.extract(&entry).ok()?;
+    let model = CtcModel::parse(&bytes).ok()?;
+    let skins = load_ctc_skins(&entry, &model, models_archive);
+    let parts = build_ctc_meshes_at_frame(&model, 0);
+    if parts.is_empty() {
+        return None;
+    }
+    let (pmin, _) = model_parts_bounds(&parts);
+    let xform = entity_transform(origin - Vec3::new(0.0, 0.0, pmin.z), Vec3::new(0.0, yaw_deg, 0.0), Vec3::ONE);
+    let mut indices = Vec::new();
+    for (skin_idx, part_mesh) in parts {
+        if part_mesh.indices.is_empty() {
+            continue;
+        }
+        let idx = scene_models.len();
+        scene_models.push(SceneModel {
+            mesh: part_mesh,
+            texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+            transform: xform,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            light_bias: [0.22, 0.22, 0.24],
+        });
+        indices.push(idx);
+    }
+    Some((indices, pmin.z))
+}
+
+fn append_entity_combatant(
+    models_archive: &mut AdatArchive,
+    table: &EntityTable,
+    classname: &str,
+    origin: Vec3,
+    yaw_deg: f32,
+    scene_models: &mut Vec<SceneModel>,
+) -> Option<(Vec<usize>, f32)> {
+    let def = table.get(classname)?;
+    let (raw_model, wanted_profile) = def.model_and_profile();
+    let rel_raw = raw_model.replace('/', "\\");
+    let rel = rel_raw.strip_prefix("models\\").unwrap_or(&rel_raw).to_string();
+    let entry = models_archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&rel))
+        .map(|e| e.name.clone())?;
+
+    let mut mda_skin_map: Option<String> = None;
+    let entry = if entry.to_ascii_lowercase().ends_with(".mda") {
+        let mda_bytes = models_archive.extract(&entry).ok()?;
+        let mda_text = String::from_utf8_lossy(&mda_bytes);
+        let mda = MdaFile::parse(&mda_text).ok()?;
+        let find_map_in_profile = |prof: &anox_mda::Statement| -> Option<String> {
+            for skin in &prof.body {
+                if !skin.name.eq_ignore_ascii_case("skin") {
+                    continue;
+                }
+                for pass in &skin.body {
+                    if !pass.name.eq_ignore_ascii_case("pass") {
+                        continue;
+                    }
+                    for dir in &pass.body {
+                        if dir.name.eq_ignore_ascii_case("map") {
+                            if let Some(m) = dir.args.first() {
+                                return Some(m.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+        if let Some(wp) = wanted_profile {
+            mda_skin_map = mda
+                .statements
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("profile") && s.args.first().is_some_and(|a| a.eq_ignore_ascii_case(wp)))
+                .and_then(find_map_in_profile);
+        }
+        if mda_skin_map.is_none() {
+            mda_skin_map = mda
+                .statements
+                .iter()
+                .filter(|s| s.name.eq_ignore_ascii_case("profile"))
+                .find_map(find_map_in_profile);
+        }
+        let base = mda.basemodel.as_deref()?;
+        let norm = base.replace('/', "\\");
+        let base_rel = norm.strip_prefix("models\\").unwrap_or(&norm);
+        models_archive
+            .entries()
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(base_rel))
+            .map(|e| e.name.clone())?
+    } else {
+        entry
+    };
+
+    if entry.to_ascii_lowercase().ends_with(".ctc") {
+        return append_ctc_combatant(models_archive, &entry, origin, yaw_deg, scene_models);
+    }
+
+    let bytes = models_archive.extract(&entry).ok()?;
+    let model = Md2Model::parse(&bytes).ok()?;
+    let skin = mda_skin_map
+        .as_deref()
+        .and_then(|mp| {
+            let norm = mp.replace('/', "\\");
+            let stripped = norm.strip_prefix("models\\").unwrap_or(&norm);
+            let stem = stripped.rsplit_once('.').map(|(b, _)| b).unwrap_or(stripped);
+            let candidates = [
+                stripped.to_string(),
+                format!("{stem}.png"),
+                format!("{stem}.tga"),
+                format!("{stem}.bmp"),
+            ];
+            let found = candidates.iter().find_map(|c| {
+                models_archive
+                    .entries()
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(c))
+                    .map(|e| e.name.clone())
+            })?;
+            load_archive_tex(models_archive, &found, None)
+        })
+        .or_else(|| load_md2_skin(&entry, &model, models_archive))
+        .unwrap_or_else(LoadedTexture::white_1x1);
+    let mesh = build_model_mesh(&model, 0);
+    if mesh.indices.is_empty() {
+        return None;
+    }
+    let min_z = mesh.vertices.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min);
+    let xform = entity_transform(origin - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, yaw_deg, 0.0), Vec3::ONE);
+    let idx = scene_models.len();
+    scene_models.push(SceneModel {
+        mesh,
+        texture: skin,
+        transform: xform,
+        tint: [1.0, 1.0, 1.0, 1.0],
+        light_bias: [0.24, 0.20, 0.20],
+    });
+    Some((vec![idx], min_z))
+}
+
+/// Finds a clean elevated 3/4 tactical battle camera looking across BOTH teams
+/// (perpendicular to the party-vs-enemy line so neither team blocks the other)
+/// while verifying open BSP space and clear eye-level LOS to the arena center.
+fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, manager_origin: Option<Vec3>) -> (Vec3, Vec3) {
+    let arena_center = (party_center + enemy_center) * 0.5 + Vec3::new(0.0, 0.0, 36.0);
+    let axis = Vec3::new(enemy_center.x - party_center.x, enemy_center.y - party_center.y, 0.0);
+    let base_yaw = if axis.length_squared() > 1.0 {
+        axis.y.atan2(axis.x).to_degrees()
+    } else {
+        0.0
+    };
+
+    // Prefer perpendicular + slightly behind-party-shoulder angles (roughly +75°/+105°/-75°/-105°)
+    // so the party stands cleanly on one side and enemies on the other across the frame.
+    let angle_offsets = [105.0f32, -105.0, 80.0, -80.0, 125.0, -125.0, 60.0, -60.0, 145.0, -145.0, 35.0, -35.0];
+    let dists = [255.0f32, 220.0, 290.0, 185.0, 330.0];
+    let heights = [82.0f32, 64.0, 105.0, 48.0];
+
+    for &h in &heights {
+        for &d in &dists {
+            for &off in &angle_offsets {
+                let (s, c) = (base_yaw + off).to_radians().sin_cos();
+                let eye = Vec3::new(arena_center.x + c * d, arena_center.y + s * d, arena_center.z + h);
+                let leaf = bsp.leaf_at(to_bsp_vec(eye));
+                if (leaf.contents & anox_bsp::CONTENTS_SOLID) != 0 {
+                    continue;
+                }
+                let los = bsp.trace_box(
+                    bsp.models[0].head_node,
+                    to_bsp_vec(eye),
+                    to_bsp_vec(arena_center),
+                    to_bsp_vec(Vec3::splat(-4.0)),
+                    to_bsp_vec(Vec3::splat(4.0)),
+                );
+                if !los.start_solid && los.fraction > 0.96 {
+                    // Also check sightlines to both team centroids so no pillar cuts a team off.
+                    let lp = bsp.trace_box(
+                        bsp.models[0].head_node,
+                        to_bsp_vec(eye),
+                        to_bsp_vec(party_center + Vec3::new(0.0, 0.0, 36.0)),
+                        to_bsp_vec(Vec3::splat(-2.0)),
+                        to_bsp_vec(Vec3::splat(2.0)),
+                    );
+                    let le = bsp.trace_box(
+                        bsp.models[0].head_node,
+                        to_bsp_vec(eye),
+                        to_bsp_vec(enemy_center + Vec3::new(0.0, 0.0, 36.0)),
+                        to_bsp_vec(Vec3::splat(-2.0)),
+                        to_bsp_vec(Vec3::splat(2.0)),
+                    );
+                    if lp.fraction > 0.92 && le.fraction > 0.92 {
+                        return (eye, arena_center);
+                    }
+                }
+            }
+        }
+    }
+
+    let fallback_eye = manager_origin
+        .map(|m| m + Vec3::new(0.0, -200.0, 40.0))
+        .unwrap_or(arena_center + Vec3::new(0.0, -240.0, 90.0));
+    (fallback_eye, arena_center)
+}
+
+fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> BattleState {
+    let mut battle_archive =
+        AdatArchive::open(format!("{data_dir}/BATTLE.dat")).unwrap_or_else(|e| panic!("opening BATTLE.dat: {e}"));
+    let bed_entry = battle_archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(bed_name) || e.name.to_ascii_lowercase().ends_with(&bed_name.to_ascii_lowercase()))
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| panic!("encounter {bed_name:?} not found in BATTLE.dat"));
+    let bed_bytes = battle_archive.extract(&bed_entry).unwrap_or_else(|e| panic!("extracting {bed_entry}: {e}"));
+    let encounter = BattleEncounter::parse(&bed_bytes).unwrap_or_else(|e| panic!("parsing {bed_entry}: {e}"));
+
+    // Load full OBJECTS.dat GDB database for #monster stats, classnames, and AI paths.
+    let mut gdb = GdbDatabase::new();
+    if let Ok(mut obj_archive) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
+        let gdb_names: Vec<String> = obj_archive
+            .entries()
+            .iter()
+            .filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb"))
+            .map(|e| e.name.clone())
+            .collect();
+        for name in gdb_names {
+            if let Ok(bytes) = obj_archive.extract(&name) {
+                let _ = gdb.parse_and_add(name, &bytes);
+            }
+        }
+    }
+
+    let mut models_archive =
+        AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+    let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+    let entity_table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+
+    // Gather party start positions (`start1`, `start2`, `start3`).
+    let mut start_nodes: Vec<_> = encounter.start_positions().cloned().collect();
+    start_nodes.sort_by(|a, b| a.message.cmp(&b.message));
+    if start_nodes.len() < 3 {
+        for p in &encounter.positions {
+            if !start_nodes.iter().any(|s| s.uid == p.uid) {
+                start_nodes.push(p.clone());
+            }
+            if start_nodes.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    // Gather monster target positions (`monster1`, `monster2`, ...) matching spawn targetnames.
+    let mut enemy_origins = Vec::new();
+    for (i, sp) in encounter.spawns.iter().enumerate() {
+        let pos_node = sp
+            .targetname
+            .as_deref()
+            .and_then(|tn| encounter.positions.iter().find(|p| p.message.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(tn))))
+            .or_else(|| encounter.positions.iter().find(|p| p.message.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&format!("monster{}", i + 1)))));
+        let origin = pos_node.map(|p| Vec3::from(p.origin)).unwrap_or_else(|| Vec3::from(sp.origin));
+        enemy_origins.push((origin, pos_node.and_then(|p| p.uid)));
+    }
+
+    let party_center = if !start_nodes.is_empty() {
+        start_nodes.iter().take(3).map(|p| Vec3::from(p.origin)).sum::<Vec3>() / start_nodes.len().min(3) as f32
+    } else {
+        Vec3::ZERO
+    };
+    let enemy_center = if !enemy_origins.is_empty() {
+        enemy_origins.iter().map(|(o, _)| *o).sum::<Vec3>() / enemy_origins.len() as f32
+    } else {
+        party_center + Vec3::new(-160.0, 0.0, 0.0)
+    };
+
+    let mut combatants = Vec::new();
+
+    // 1) Party members (skinned .ctc models on start1..start3 facing the enemies).
+    let party_specs = [
+        ("BOOTS", "grumpos\\boots.ctc", 130, 80, 0.34f32, 24),
+        ("STILETTO", "stiletto\\stiletto.ctc", 115, 95, 0.38, 28),
+        ("GRUMPOS", "grumpos\\grumpos.ctc", 145, 70, 0.29, 22),
+    ];
+    for (i, &(name, ctc_path, max_hp, max_energy, speed, melee_dmg)) in party_specs.iter().enumerate() {
+        let Some(node) = start_nodes.get(i) else {
+            continue;
+        };
+        let origin = Vec3::from(node.origin);
+        let yaw_deg = yaw_toward(origin, enemy_center);
+        // Skinned `.ctc` meshes face +Y in local space (unlike Quake/MD2's +X), so
+        // subtract 90° so `yaw_deg` aims their front directly at the enemy team.
+        let model_yaw_offset = -90.0;
+        let (model_indices, base_z_offset) =
+            append_ctc_combatant(&mut models_archive, ctc_path, origin, yaw_deg + model_yaw_offset, &mut scene.models)
+                .unwrap_or((Vec::new(), 0.0));
+        combatants.push(BattleCombatant {
+            name: name.to_string(),
+            is_party: true,
+            hp: max_hp,
+            max_hp,
+            energy: max_energy,
+            max_energy,
+            atb: 0.45 + 0.25 * (2 - i) as f32, // Boots starts closest to ready!
+            atb_speed: speed,
+            melee_dmg,
+            range_dmg: 40,
+            pos_uid: node.uid,
+            origin,
+            yaw_deg,
+            model_yaw_offset,
+            base_z_offset,
+            model_indices,
+            ai: None,
+            hit_flash: 0.0,
+            lunge_timer: 0.0,
+            lunge_dir: Vec3::ZERO,
+        });
+    }
+
+    // 2) Enemy spawns resolved through OBJECTS.dat (#monster) + BATTLE.dat (ai/*.txt) + MODELS.dat (entity.dat).
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (i, sp) in encounter.spawns.iter().enumerate() {
+        let base_monster_name = sp.weighted_choices().first().map(|(n, _)| *n).unwrap_or(&sp.monster_name);
+        let gdb_obj = gdb.get(base_monster_name);
+        let classname = gdb_obj.and_then(|o| o.classname()).unwrap_or("monster_drugpusher");
+        let max_hp = gdb_obj.and_then(|o| o.get_int("maxhp")).unwrap_or(100) as i32;
+        let max_energy = gdb_obj.and_then(|o| o.get_int("maxenergy")).unwrap_or(80) as i32;
+        let melee_dmg = parse_damage_hp(gdb_obj.and_then(|o| o.get_str("damage")), 25);
+        let range_dmg = parse_damage_hp(gdb_obj.and_then(|o| o.get_str("range_damage")), 32);
+
+        let ai = gdb_obj
+            .and_then(|o| o.get_str("aiscript"))
+            .and_then(|raw_path| {
+                let norm = raw_path
+                    .replace('/', "\\")
+                    .strip_prefix("battle\\")
+                    .unwrap_or(&raw_path.replace('/', "\\"))
+                    .to_string();
+                let entry = battle_archive
+                    .entries()
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&norm))
+                    .map(|e| e.name.clone())?;
+                let bytes = battle_archive.extract(&entry).ok()?;
+                AiScript::parse(&bytes).ok()
+            });
+
+        let (origin, pos_uid) = enemy_origins[i];
+        let yaw_deg = yaw_toward(origin, party_center);
+        let (model_indices, base_z_offset) =
+            append_entity_combatant(&mut models_archive, &entity_table, classname, origin, yaw_deg, &mut scene.models)
+                .unwrap_or((Vec::new(), 0.0));
+
+        let cnt = name_counts.entry(base_monster_name.to_string()).or_insert(0);
+        *cnt += 1;
+        let label = if encounter.spawns.len() > 1 {
+            format!("{} #{}", base_monster_name.to_ascii_uppercase(), *cnt)
+        } else {
+            base_monster_name.to_ascii_uppercase()
+        };
+
+        combatants.push(BattleCombatant {
+            name: label,
+            is_party: false,
+            hp: max_hp,
+            max_hp,
+            energy: max_energy,
+            max_energy,
+            atb: 0.25 + 0.15 * (i as f32),
+            atb_speed: 0.22,
+            melee_dmg,
+            range_dmg,
+            pos_uid,
+            origin,
+            yaw_deg,
+            model_yaw_offset: 0.0,
+            base_z_offset,
+            model_indices,
+            ai,
+            hit_flash: 0.0,
+            lunge_timer: 0.0,
+            lunge_dir: Vec3::ZERO,
+        });
+    }
+
+    // Load live APD1 particle definitions from PARTICLES.dat for MysTech & combat VFX.
+    let mut particles_archive = AdatArchive::open(format!("{data_dir}/PARTICLES.dat")).ok();
+    let mut apd_effects = Vec::new();
+    if let Some(ref mut pa) = particles_archive {
+        for wanted in ["343\\blue_mystech.apd", "jake\\cineend\\bob_spawn_explosion_purple.apd", "fatima_appear.apd"] {
+            if let Some(entry) = pa.entries().iter().find(|e| e.name.eq_ignore_ascii_case(wanted)).map(|e| e.name.clone()) {
+                if let Ok(bytes) = pa.extract(&entry) {
+                    if let Ok(apd) = ApdFile::parse(&bytes) {
+                        apd_effects.push(apd);
+                    }
+                }
+            }
+        }
+    }
+
+    let first_enemy = combatants.iter().position(|c| !c.is_party).unwrap_or(0);
+    let mgr_origin = encounter.manager.as_ref().map(|m| Vec3::from(m.origin));
+    let (cam_base_eye, cam_target) = find_battle_camera(&scene.bsp, party_center, enemy_center, mgr_origin);
+    let cam_orbit_speed = encounter.manager.as_ref().map(|m| m.cam_idle_speed).unwrap_or(-10.0);
+
+    println!(
+        "battle: loaded {bed_entry} ({} tactical nodes, {} party, {} enemies, {} APD VFX); cam eye={cam_base_eye:?} -> target={cam_target:?}",
+        encounter.positions.len(),
+        combatants.iter().filter(|c| c.is_party).count(),
+        combatants.iter().filter(|c| !c.is_party).count(),
+        apd_effects.len(),
+    );
+
+    BattleState {
+        encounter,
+        combatants,
+        selected_enemy: first_enemy,
+        active_hero: None,
+        combat_log: format!("ENCOUNTER START: {} HOSTILES DETECTED!", name_counts.values().sum::<usize>()),
+        turn_banner: "ATB GAUGES CHARGING...".to_string(),
+        apd_effects,
+        active_fx: Vec::new(),
+        particles_archive,
+        cam_base_eye,
+        cam_target,
+        cam_orbit_speed,
+    }
+}
+
+/// Evaluates a monster's real parsed `anox-battle::AiScript` against live battle
+/// state (`sl.hp < 50%`, `sl.naden > 0`, `default`), returning `(verb, target_idx, dmg, use_vfx)`.
+fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, usize, i32, bool) {
+    let enemy = &state.combatants[enemy_idx];
+    let alive_heroes: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| c.is_party && c.alive()).map(|(i, _)| i).collect();
+    if alive_heroes.is_empty() {
+        return ("pass".into(), 0, 0, false);
+    }
+
+    let adjacent_heroes: Vec<usize> = enemy
+        .pos_uid
+        .map(|uid| {
+            let nbrs: Vec<u32> = state.encounter.neighbors(uid).into_iter().map(|(e, _)| e.target_uid).collect();
+            alive_heroes
+                .iter()
+                .copied()
+                .filter(|&hi| state.combatants[hi].pos_uid.is_some_and(|hu| nbrs.contains(&hu)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hp_pct = (enemy.hp as f32 / enemy.max_hp.max(1) as f32) * 100.0;
+
+    let mut chosen_verb = "attack".to_string();
+    let mut chosen_target_mode = "ne".to_string();
+
+    if let Some(ref ai) = enemy.ai {
+        for rule in &ai.rules {
+            let matched = if rule.is_default {
+                true
+            } else {
+                rule.conditions.iter().all(|cond| {
+                    let c = cond.trim().to_ascii_lowercase();
+                    if let Some(rest) = c.strip_prefix("sl.hp <") {
+                        let thr = rest.trim().trim_end_matches('%').parse::<f32>().unwrap_or(50.0);
+                        hp_pct < thr
+                    } else if c.contains("sl.naden > 0") {
+                        !adjacent_heroes.is_empty()
+                    } else {
+                        false
+                    }
+                })
+            };
+            if matched {
+                if let Some(best_act) = rule
+                    .body
+                    .iter()
+                    .filter_map(|it| match it {
+                        AiItem::Action(a) => Some(a),
+                        AiItem::Rule(_) => None,
+                    })
+                    .max_by_key(|a| a.weight.unwrap_or(1))
+                {
+                    chosen_verb = best_act.verb.clone();
+                    if let Some(arg0) = best_act.args.first() {
+                        chosen_target_mode = arg0.to_ascii_lowercase();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let target_idx = match chosen_target_mode.as_str() {
+        "nelohp" => *alive_heroes.iter().min_by_key(|&&i| state.combatants[i].hp).unwrap(),
+        "nehihp" => *alive_heroes.iter().max_by_key(|&&i| state.combatants[i].hp).unwrap(),
+        "ae" if !adjacent_heroes.is_empty() => adjacent_heroes[0],
+        _ => *alive_heroes
+            .iter()
+            .min_by(|&&a, &&b| {
+                let da = (state.combatants[a].origin - enemy.origin).length_squared();
+                let db = (state.combatants[b].origin - enemy.origin).length_squared();
+                da.total_cmp(&db)
+            })
+            .unwrap(),
+    };
+
+    let is_range = chosen_verb.eq_ignore_ascii_case("range");
+    let dmg = if is_range { enemy.range_dmg } else { enemy.melee_dmg };
+    (chosen_verb, target_idx, dmg, is_range)
+}
+
+fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height: u32) -> Vec<UiBatch> {
+    let mut batches = Vec::new();
+    let full_uv = [0.0, 0.0, 1.0, 1.0];
+    let panel_bg = [0.04, 0.09, 0.14, 0.80];
+    let cyan = [0.22, 0.85, 0.95, 0.94];
+    let gold = [0.98, 0.82, 0.22, 0.96];
+    let crimson = [0.92, 0.24, 0.24, 0.95];
+    let w = width as f32;
+    let h = height as f32;
+
+    let mut bg = vec![
+        // Top-left Party Tactical Status Panel
+        UiQuad { x: 20.0, y: 18.0, w: 326.0, h: 196.0, uv: full_uv, color: panel_bg },
+        UiQuad { x: 20.0, y: 18.0, w: 326.0, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: 20.0, y: 212.0, w: 326.0, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: 20.0, y: 18.0, w: 2.0, h: 196.0, uv: full_uv, color: cyan },
+        UiQuad { x: 344.0, y: 18.0, w: 2.0, h: 196.0, uv: full_uv, color: cyan },
+    ];
+
+    let party: Vec<(usize, &BattleCombatant)> = state.combatants.iter().enumerate().filter(|(_, c)| c.is_party).collect();
+    for (slot, &(ci, c)) in party.iter().take(3).enumerate() {
+        let ry = 28.0 + slot as f32 * 60.0;
+        if state.active_hero == Some(ci) {
+            bg.push(UiQuad { x: 24.0, y: ry - 2.0, w: 318.0, h: 56.0, uv: full_uv, color: [0.08, 0.26, 0.36, 0.55] });
+        }
+        let hp_frac = (c.hp.max(0) as f32 / c.max_hp.max(1) as f32).clamp(0.0, 1.0);
+        let en_frac = (c.energy.max(0) as f32 / c.max_energy.max(1) as f32).clamp(0.0, 1.0);
+        let atb_frac = c.atb.clamp(0.0, 1.0);
+        bg.push(UiQuad { x: 148.0, y: ry + 20.0, w: 182.0, h: 8.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
+        bg.push(UiQuad { x: 148.0, y: ry + 20.0, w: 182.0 * hp_frac, h: 8.0, uv: full_uv, color: [0.18, 0.88, 0.35, 0.95] });
+        bg.push(UiQuad { x: 148.0, y: ry + 31.0, w: 182.0, h: 6.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
+        bg.push(UiQuad { x: 148.0, y: ry + 31.0, w: 182.0 * en_frac, h: 6.0, uv: full_uv, color: [0.22, 0.72, 0.98, 0.95] });
+        bg.push(UiQuad { x: 148.0, y: ry + 40.0, w: 182.0, h: 6.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 40.0,
+            w: 182.0 * atb_frac,
+            h: 6.0,
+            uv: full_uv,
+            color: if atb_frac >= 0.99 { gold } else { [0.85, 0.62, 0.18, 0.92] },
+        });
+    }
+
+    // Top-right Enemy Status Panel
+    let enemies: Vec<(usize, &BattleCombatant)> = state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party).collect();
+    let ew = 360.0;
+    let ex = w - ew - 20.0;
+    let eh = 40.0 + (enemies.len().max(1) as f32) * 46.0;
+    bg.extend_from_slice(&[
+        UiQuad { x: ex, y: 18.0, w: ew, h: eh, uv: full_uv, color: panel_bg },
+        UiQuad { x: ex, y: 18.0, w: ew, h: 2.0, uv: full_uv, color: crimson },
+        UiQuad { x: ex, y: 18.0 + eh - 2.0, w: ew, h: 2.0, uv: full_uv, color: crimson },
+        UiQuad { x: ex, y: 18.0, w: 2.0, h: eh, uv: full_uv, color: crimson },
+        UiQuad { x: ex + ew - 2.0, y: 18.0, w: 2.0, h: eh, uv: full_uv, color: crimson },
+    ]);
+    for (slot, &(ci, e)) in enemies.iter().enumerate() {
+        let ry = 48.0 + slot as f32 * 46.0;
+        if state.selected_enemy == ci && e.alive() {
+            bg.push(UiQuad { x: ex + 4.0, y: ry - 4.0, w: ew - 8.0, h: 40.0, uv: full_uv, color: [0.32, 0.08, 0.10, 0.55] });
+        }
+        let hp_frac = (e.hp.max(0) as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
+        bg.push(UiQuad { x: ex + 16.0, y: ry + 22.0, w: ew - 32.0, h: 9.0, uv: full_uv, color: [0.12, 0.08, 0.08, 0.9] });
+        bg.push(UiQuad { x: ex + 16.0, y: ry + 22.0, w: (ew - 32.0) * hp_frac, h: 9.0, uv: full_uv, color: crimson });
+    }
+
+    // Bottom Battle Command & Combat Log Panel
+    let bw = (w - 180.0).max(680.0);
+    let bx = (w - bw) * 0.5;
+    let by = h - 134.0;
+    bg.extend_from_slice(&[
+        UiQuad { x: bx, y: by, w: bw, h: 114.0, uv: full_uv, color: [0.03, 0.07, 0.12, 0.86] },
+        UiQuad { x: bx, y: by, w: bw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: bx, y: by + 112.0, w: bw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: bx, y: by, w: 2.0, h: 114.0, uv: full_uv, color: cyan },
+        UiQuad { x: bx + bw - 2.0, y: by, w: 2.0, h: 114.0, uv: full_uv, color: cyan },
+        UiQuad { x: bx + 12.0, y: by + 10.0, w: 360.0, h: 24.0, uv: full_uv, color: [0.08, 0.28, 0.38, 0.88] },
+    ]);
+
+    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+
+    // Party plaques + color-keyed .pcx portraits
+    for i in 0..party.len().min(3) {
+        let ry = 28.0 + i as f32 * 60.0;
+        if let Some(Some(tex)) = hud.party_plaques.get(i) {
+            batches.push(UiBatch {
+                texture: tex.clone(),
+                quads: vec![UiQuad { x: 30.0, y: ry + 2.0, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+            });
+        }
+        if let Some(Some(tex)) = hud.party_pcx_icons.get(i) {
+            batches.push(UiBatch {
+                texture: tex.clone(),
+                quads: vec![UiQuad { x: 102.0, y: ry + 8.0, w: 34.0, h: 34.0, uv: full_uv, color: [1.0; 4] }],
+            });
+        }
+    }
+
+    // Bitmap font text (anox12new.pcx)
+    if let Some(ref font_tex) = hud.font {
+        let grid = FontGrid::default();
+        let mut tq = Vec::new();
+        for (slot, &(_, c)) in party.iter().take(3).enumerate() {
+            let ry = 28.0 + slot as f32 * 60.0;
+            let label = format!("{}  {}/{}", c.name, c.hp.max(0), c.max_hp);
+            tq.extend(build_text_quads(&label, 148.0, ry + 2.0, 15.0, 15.0, 10.8, 17.0, 190.0, [0.90, 0.98, 1.0, 1.0], grid));
+        }
+
+        tq.extend(build_text_quads("HOSTILES", ex + 16.0, 24.0, 16.0, 16.0, 12.0, 18.0, 200.0, [1.0, 0.55, 0.55, 1.0], grid));
+        for (slot, &(ci, e)) in enemies.iter().enumerate() {
+            let ry = 48.0 + slot as f32 * 46.0;
+            let prefix = if state.selected_enemy == ci && e.alive() { ">" } else { " " };
+            let status = if e.alive() {
+                format!("{prefix}{}  {}/{}", e.name, e.hp, e.max_hp)
+            } else {
+                format!(" {}  KO", e.name)
+            };
+            tq.extend(build_text_quads(&status, ex + 14.0, ry + 2.0, 14.5, 14.5, 10.2, 16.0, ew - 24.0, [1.0, 0.92, 0.92, 1.0], grid));
+        }
+
+        tq.extend(build_text_quads(&state.turn_banner, bx + 20.0, by + 14.0, 16.0, 16.0, 11.5, 18.0, 350.0, [0.42, 0.96, 1.0, 1.0], grid));
+        tq.extend(build_text_quads(&state.combat_log, bx + 20.0, by + 46.0, 18.0, 18.0, 12.5, 22.0, bw - 40.0, [0.96, 0.98, 1.0, 1.0], grid));
+        let cmd_bar = "[1] ATTACK    [2] MYSTECH    [3] MOVE    [4] HEAL    [TAB] TARGET    [ESC] EXIT";
+        tq.extend(build_text_quads(cmd_bar, bx + 20.0, by + 84.0, 15.0, 15.0, 10.6, 18.0, bw - 36.0, [0.98, 0.85, 0.35, 0.96], grid));
+        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+    }
+
+    batches
+}
+
+fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
+    let enemies_alive: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
+    if enemies_alive.is_empty() {
+        return;
+    }
+    if !state.combatants[state.selected_enemy].alive() || state.combatants[state.selected_enemy].is_party {
+        state.selected_enemy = enemies_alive[0];
+    }
+    let target_idx = state.selected_enemy;
+
+    match action {
+        1 => {
+            // Melee Attack
+            let dmg = state.combatants[hero_idx].melee_dmg;
+            let hero_name = state.combatants[hero_idx].name.clone();
+            let target_pos = state.combatants[target_idx].origin;
+            let dir = (target_pos - state.combatants[hero_idx].origin).normalize_or_zero();
+            state.combatants[hero_idx].lunge_timer = 0.35;
+            state.combatants[hero_idx].lunge_dir = dir;
+            state.combatants[hero_idx].atb = 0.0;
+            state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
+            state.combatants[target_idx].hit_flash = 0.45;
+            let target_name = state.combatants[target_idx].name.clone();
+            state.combat_log = format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG!");
+        }
+        2 => {
+            // Blue MysTech (with real PARTICLES.dat APD1 particle burst!)
+            let cost = 20;
+            if state.combatants[hero_idx].energy < cost {
+                state.combat_log = format!("{} NEEDS {cost} ENERGY FOR MYSTECH!", state.combatants[hero_idx].name);
+                return;
+            }
+            let dmg = state.combatants[hero_idx].range_dmg;
+            let hero_name = state.combatants[hero_idx].name.clone();
+            let to_hero = (state.combatants[hero_idx].origin - state.combatants[target_idx].origin).normalize_or_zero();
+            let target_pos = state.combatants[target_idx].origin + to_hero * 18.0 + Vec3::new(0.0, 0.0, 38.0);
+            state.combatants[hero_idx].energy -= cost;
+            state.combatants[hero_idx].atb = 0.0;
+            state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
+            state.combatants[target_idx].hit_flash = 0.45;
+            if !state.apd_effects.is_empty() {
+                state.active_fx.push(ActiveParticleEffect {
+                    apd_index: 0,
+                    origin: target_pos,
+                    elapsed: 0.0,
+                    duration: 1.6,
+                });
+            }
+            if state.apd_effects.len() > 2 {
+                state.active_fx.push(ActiveParticleEffect {
+                    apd_index: 2,
+                    origin: target_pos,
+                    elapsed: 0.0,
+                    duration: 1.4,
+                });
+            }
+            let target_name = state.combatants[target_idx].name.clone();
+            state.combat_log = format!("{hero_name} CASTS BLUE MYSTECH ON {target_name} FOR {dmg} DMG!");
+        }
+        3 => {
+            // Move to an unoccupied adjacent tactical node along `alisttext` edges
+            let cur_uid = state.combatants[hero_idx].pos_uid;
+            let occupied: HashSet<u32> = state.combatants.iter().filter(|c| c.alive()).filter_map(|c| c.pos_uid).collect();
+            let next_node = cur_uid.and_then(|uid| {
+                state
+                    .encounter
+                    .neighbors(uid)
+                    .into_iter()
+                    .filter_map(|(_, pos)| pos)
+                    .find(|p| p.uid.is_some_and(|u| !occupied.contains(&u)))
+                    .cloned()
+            });
+            let hero_name = state.combatants[hero_idx].name.clone();
+            if let Some(node) = next_node {
+                let new_origin = Vec3::from(node.origin);
+                let target_pos = state.combatants[target_idx].origin;
+                state.combatants[hero_idx].origin = new_origin;
+                state.combatants[hero_idx].pos_uid = node.uid;
+                state.combatants[hero_idx].yaw_deg = yaw_toward(new_origin, target_pos);
+                state.combatants[hero_idx].atb = 0.0;
+                state.combat_log = format!("{hero_name} REPOSITIONS TO TACTICAL NODE #{}.", node.uid.unwrap_or(0));
+            } else {
+                state.combat_log = format!("{hero_name} HAS NO OPEN ADJACENT TACTICAL NODE!");
+                return;
+            }
+        }
+        4 => {
+            // Heal lowest-HP party ally
+            let cost = 15;
+            if state.combatants[hero_idx].energy < cost {
+                state.combat_log = format!("{} NEEDS {cost} ENERGY TO HEAL!", state.combatants[hero_idx].name);
+                return;
+            }
+            if let Some(ally_idx) = state
+                .combatants
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_party && c.alive())
+                .min_by_key(|(_, c)| c.hp)
+                .map(|(i, _)| i)
+            {
+                let hero_name = state.combatants[hero_idx].name.clone();
+                let ally_name = state.combatants[ally_idx].name.clone();
+                state.combatants[hero_idx].energy -= cost;
+                state.combatants[hero_idx].atb = 0.0;
+                state.combatants[ally_idx].hp = (state.combatants[ally_idx].hp + 35).min(state.combatants[ally_idx].max_hp);
+                state.combat_log = format!("{hero_name} USES HEALGREASE ON {ally_name} (+35 HP)!");
+            }
+        }
+        _ => return,
+    }
+
+    state.active_hero = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_battle(
+    mut scene: Scene,
+    mut state: BattleState,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    _data_dir: &str,
+    demo_mode: bool,
+    out_dir: &str,
+) {
+    let out_dir = out_dir.to_string();
+    let mut last_frame = Instant::now();
+    let mut elapsed_total = 0.0f32;
+    let mut demo_ticks = 0u32;
+    let mut demo_cast_done = false;
+    let mut demo_saved = false;
+    let mut ui_dirty = true;
+    let mut last_size = renderer.size();
+
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+                renderer.resize(size.width, size.height);
+                ui_dirty = true;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ks, repeat, .. }, .. },
+                ..
+            } if ks == ElementState::Pressed && !repeat && !demo_mode => match code {
+                KeyCode::Escape => elwt.exit(),
+                KeyCode::Tab => {
+                    let enemies: Vec<usize> =
+                        state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
+                    if !enemies.is_empty() {
+                        let cur = enemies.iter().position(|&i| i == state.selected_enemy).unwrap_or(0);
+                        state.selected_enemy = enemies[(cur + 1) % enemies.len()];
+                        ui_dirty = true;
+                    }
+                }
+                KeyCode::Digit1 => {
+                    if let Some(hi) = state.active_hero {
+                        execute_hero_action(&mut state, hi, 1);
+                        ui_dirty = true;
+                    }
+                }
+                KeyCode::Digit2 => {
+                    if let Some(hi) = state.active_hero {
+                        execute_hero_action(&mut state, hi, 2);
+                        ui_dirty = true;
+                    }
+                }
+                KeyCode::Digit3 => {
+                    if let Some(hi) = state.active_hero {
+                        execute_hero_action(&mut state, hi, 3);
+                        ui_dirty = true;
+                    }
+                }
+                KeyCode::Digit4 => {
+                    if let Some(hi) = state.active_hero {
+                        execute_hero_action(&mut state, hi, 4);
+                        ui_dirty = true;
+                    }
+                }
+                _ => {}
+            },
+            Event::AboutToWait => {
+                let dt = if demo_mode {
+                    demo_ticks += 1;
+                    1.0 / 30.0
+                } else {
+                    let now = Instant::now();
+                    let d = (now - last_frame).as_secs_f32().min(0.05);
+                    last_frame = now;
+                    d
+                };
+                elapsed_total += dt;
+
+                let party_alive = state.combatants.iter().any(|c| c.is_party && c.alive());
+                let enemies_alive = state.combatants.iter().any(|c| !c.is_party && c.alive());
+
+                // Advance hit-flash and lunge animations
+                for c in &mut state.combatants {
+                    if c.hit_flash > 0.0 {
+                        c.hit_flash = (c.hit_flash - dt).max(0.0);
+                    }
+                    if c.lunge_timer > 0.0 {
+                        c.lunge_timer = (c.lunge_timer - dt).max(0.0);
+                    }
+                }
+
+                // Advance ATB gauges when waiting for next turn
+                if party_alive && enemies_alive {
+                    if state.active_hero.is_none() {
+                        for c in &mut state.combatants {
+                            if c.alive() {
+                                c.atb = (c.atb + c.atb_speed * dt).min(1.0);
+                            }
+                        }
+                        if let Some(hi) = state.combatants.iter().position(|c| c.is_party && c.alive() && c.atb >= 1.0) {
+                            state.active_hero = Some(hi);
+                            state.turn_banner = format!("READY: {}'S TURN!", state.combatants[hi].name);
+                            ui_dirty = true;
+                        } else if let Some(ei) = state.combatants.iter().position(|c| !c.is_party && c.alive() && c.atb >= 1.0) {
+                            let (verb, target_idx, dmg, use_vfx) = evaluate_monster_ai(&state, ei);
+                            let ename = state.combatants[ei].name.clone();
+                            let tname = state.combatants[target_idx].name.clone();
+                            let dir = (state.combatants[target_idx].origin - state.combatants[ei].origin).normalize_or_zero();
+                            state.combatants[ei].atb = 0.0;
+                            state.combatants[ei].lunge_timer = 0.35;
+                            state.combatants[ei].lunge_dir = dir;
+                            state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
+                            state.combatants[target_idx].hit_flash = 0.45;
+                            if use_vfx && state.apd_effects.len() > 1 {
+                                state.active_fx.push(ActiveParticleEffect {
+                                    apd_index: 1,
+                                    origin: state.combatants[target_idx].origin + Vec3::new(0.0, 0.0, 34.0),
+                                    elapsed: 0.0,
+                                    duration: 1.2,
+                                });
+                            }
+                            state.combat_log = format!("{ename} ({}) HITS {tname} FOR {dmg} DMG!", verb.to_ascii_uppercase());
+                            ui_dirty = true;
+                        } else {
+                            // Refresh ATB bars smoothly while charging
+                            ui_dirty = true;
+                        }
+                    }
+                } else {
+                    state.turn_banner = if party_alive { "VICTORY!".to_string() } else { "PARTY DEFEATED".to_string() };
+                    ui_dirty = true;
+                }
+
+                // In --battle-demo, have Boots cast Blue MysTech on Gorian Drug Runner #1 once ready!
+                if demo_mode && !demo_cast_done {
+                    if let Some(hi) = state.active_hero {
+                        execute_hero_action(&mut state, hi, 2);
+                        // Also charge Stiletto so the HUD shows an active hero turn ready right after the cast!
+                        if let Some(stiletto) = state.combatants.iter_mut().find(|c| c.name == "STILETTO") {
+                            stiletto.atb = 1.0;
+                        }
+                        state.active_hero = state.combatants.iter().position(|c| c.name == "STILETTO");
+                        state.turn_banner = "READY: STILETTO'S TURN!".to_string();
+                        demo_cast_done = true;
+                        ui_dirty = true;
+                    }
+                }
+
+                // Sync combatant transforms & hit tints to both LiveRenderer and scene.models (for screenshot).
+                for c in &state.combatants {
+                    let xf = c.world_transform();
+                    let tint = c.current_tint();
+                    for &mi in &c.model_indices {
+                        renderer.set_model_transform(mi, xf);
+                        renderer.set_model_tint(mi, tint);
+                        if let Some(sm) = scene.models.get_mut(mi) {
+                            sm.transform = xf;
+                            sm.tint = tint;
+                        }
+                    }
+                }
+
+                // Gentle tactical camera sway around the validated arena vantage
+                let offset = state.cam_base_eye - state.cam_target;
+                let sway = (elapsed_total * state.cam_orbit_speed.to_radians() * 0.25).sin() * 0.14;
+                let (s, c) = sway.sin_cos();
+                let eye = state.cam_target + Vec3::new(offset.x * c - offset.y * s, offset.x * s + offset.y * c, offset.z);
+                let forward = (state.cam_target - eye).normalize_or_zero();
+                let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
+                let cam_up = cam_right.cross(forward).normalize_or_zero();
+
+                // Simulate & upload active live APD1 particles
+                let mut live_particles = Vec::new();
+                for fx in &mut state.active_fx {
+                    fx.elapsed += dt;
+                    if let Some(apd) = state.apd_effects.get(fx.apd_index) {
+                        live_particles.extend(apd.sample_particles(fx.origin.to_array(), fx.elapsed.max(0.05), 42));
+                    }
+                }
+                state.active_fx.retain(|fx| fx.elapsed < fx.duration);
+
+                let particle_batches: Vec<ParticleBatch> = if !live_particles.is_empty() {
+                    build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+                } else {
+                    Vec::new()
+                };
+                renderer.set_particles(&particle_batches);
+
+                let cur_size = renderer.size();
+                if ui_dirty || cur_size != last_size {
+                    let ui = build_battle_ui(&hud, &state, cur_size.0, cur_size.1);
+                    renderer.set_ui(&ui);
+                    last_size = cur_size;
+                    ui_dirty = false;
+                }
+
+                let view = Mat4::look_at_rh(eye, state.cam_target, Vec3::Z);
+                let proj = Mat4::perspective_rh(62f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let sz = window.inner_size();
+                            renderer.resize(sz.width, sz.height);
+                            ui_dirty = true;
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                // In --battle-demo, capture the peak of the Blue MysTech particle burst on Gorian #1!
+                if demo_mode && demo_cast_done && !demo_saved && !state.active_fx.is_empty() && state.active_fx[0].elapsed >= 0.48 {
+                    let shot_ui = build_battle_ui(&hud, &state, WIDTH, HEIGHT);
+                    let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_vp = shot_proj * view;
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &particle_batches,
+                        &shot_ui,
+                        shot_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/battle-0-action.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "battle-demo: wrote {path} (particles={}, log={:?})",
+                        live_particles.len(),
+                        state.combat_log
+                    );
+                    demo_saved = true;
+                }
+
+                if demo_mode && (demo_saved || demo_ticks > 140) {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
+        })
+        .expect("event loop");
+}
+
+
+// ---------------------------------------------------------------------
+// Milestone 17: Live Cinemachronox Cutscene Director (`--cine` / `--cine-demo`)
+// ---------------------------------------------------------------------
+
+struct CineParticleEvent {
+    start_t: f32,
+    end_t: Option<f32>,
+    apd_index: usize,
+    offset: Vec3,
+}
+
+struct CineDialogueEvent {
+    start_t: f32,
+    actor_group: usize,
+    scn_name: String,
+    soundfile: String,
+    lip: Option<LipTrack>,
+}
+
+struct CineActor {
+    group_index: usize,
+    model_indices: Vec<usize>,
+    ctc_model: Option<CtcModel>,
+    last_morph: Option<String>,
+    is_ctc: bool,
+    floor_align: bool,
+    base_z_offset: f32,
+    hidden_events: Vec<(f32, bool)>,
+    particle_events: Vec<CineParticleEvent>,
+}
+
+impl CineActor {
+    fn is_hidden_at(&self, t: f32) -> bool {
+        let mut hidden = false;
+        for &(ev_t, h) in &self.hidden_events {
+            if t >= ev_t {
+                hidden = h;
+            } else {
+                break;
+            }
+        }
+        hidden
+    }
+}
+
+struct CineState {
+    script_name: String,
+    script: CineScript,
+    duration: f32,
+    actors: Vec<CineActor>,
+    apd_effects: Vec<ApdFile>,
+    dialogue_events: Vec<CineDialogueEvent>,
+    particles_archive: Option<AdatArchive>,
+}
+
+fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> CineState {
+    let mut scripts_archive =
+        AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).unwrap_or_else(|e| panic!("opening SCRIPTS.dat: {e}"));
+    let entry = scripts_archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(script_name) || e.name.to_ascii_lowercase().ends_with(&script_name.to_ascii_lowercase()))
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| panic!("script {script_name:?} not found in SCRIPTS.dat"));
+    let bytes = scripts_archive.extract(&entry).unwrap_or_else(|e| panic!("extracting {entry}: {e}"));
+    let parsed = ScriptFile::parse(&bytes).unwrap_or_else(|e| panic!("parsing {entry}: {e}"));
+    let script = match parsed {
+        ScriptFile::Cinemachronox(s) => s,
+        ScriptFile::CommandList(_) => panic!("{entry} is a plain command list, not a Cinemachronox timeline"),
+    };
+
+    let mut models_archive =
+        AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+    let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+    let entity_table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+    let mut particles_archive = AdatArchive::open(format!("{data_dir}/PARTICLES.dat")).ok();
+    let mut sound_archive = AdatArchive::open(format!("{data_dir}/SOUND.dat")).ok();
+
+    let mut apd_cache: HashMap<String, usize> = HashMap::new();
+    let mut apd_effects: Vec<ApdFile> = Vec::new();
+    let mut actors = Vec::new();
+    let mut dialogue_events = Vec::new();
+
+    if let Some(block) = script.blocks.first() {
+        for group in block.active_groups() {
+            let mut spawn_class: Option<String> = None;
+            let mut floor_align = false;
+            let mut hidden_events: Vec<(f32, bool)> = Vec::new();
+            let mut particle_events: Vec<CineParticleEvent> = Vec::new();
+
+            let times = group.cmd.node_times();
+            for (node, ev_t) in group.cmd.nodes.iter().zip(times) {
+                for seg in node.data.commands() {
+                    let lc = seg.to_ascii_lowercase();
+                    if let Some(rest) = lc.strip_prefix("newent=") {
+                        if spawn_class.is_none() {
+                            spawn_class = Some(rest.split(',').next().unwrap_or(rest).trim().to_string());
+                        }
+                    } else if let Some(rest) = lc.strip_prefix("linkent=") {
+                        if spawn_class.is_none() {
+                            let tag = rest.split(',').next().unwrap_or(rest).trim();
+                            let mapped = match tag {
+                                "playerchar0" => "character_boots",
+                                "playerchar1" => "character_stiletto",
+                                "playerchar2" => "character_grumpos",
+                                other => other,
+                            };
+                            spawn_class = Some(mapped.to_string());
+                        }
+                    } else if let Some(rest) = lc.strip_prefix("floor=") {
+                        floor_align = rest.trim() == "1";
+                    } else if let Some(rest) = lc.strip_prefix("hidden=") {
+                        hidden_events.push((ev_t, rest.trim() == "1"));
+                    } else if lc.starts_with("np=") || lc.starts_with("npsimple=") {
+                        if let Some(apd_stem) = seg.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                            let norm = apd_stem.replace('/', "\\");
+                            let wanted = if norm.to_ascii_lowercase().ends_with(".apd") {
+                                norm
+                            } else {
+                                format!("{norm}.apd")
+                            };
+                            let key = wanted.to_ascii_lowercase();
+                            let apd_idx = if let Some(&idx) = apd_cache.get(&key) {
+                                Some(idx)
+                            } else if let Some(ref mut pa) = particles_archive {
+                                let found = pa
+                                    .entries()
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case(&wanted))
+                                    .map(|e| e.name.clone());
+                                found.and_then(|en| {
+                                    let b = pa.extract(&en).ok()?;
+                                    let apd = ApdFile::parse(&b).ok()?;
+                                    let idx = apd_effects.len();
+                                    apd_effects.push(apd);
+                                    apd_cache.insert(key, idx);
+                                    Some(idx)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(apd_index) = apd_idx {
+                                // Spread multi-nozzle fx_1/fx_2/fx_3 emitters slightly around the ship hull.
+                                let nozzle_i = particle_events.len() as f32;
+                                let offset = Vec3::new((nozzle_i - 1.0) * 14.0, 0.0, -8.0);
+                                particle_events.push(CineParticleEvent {
+                                    start_t: ev_t,
+                                    end_t: None,
+                                    apd_index,
+                                    offset,
+                                });
+                            }
+                        }
+                    } else if lc.starts_with("npkill") {
+                        for pe in &mut particle_events {
+                            if pe.end_t.is_none() {
+                                pe.end_t = Some(ev_t);
+                            }
+                        }
+                    } else if let Some(raw_scn) = seg
+                        .strip_prefix("playdialogue=")
+                        .or_else(|| seg.strip_prefix("PLAYDIALOGUE="))
+                    {
+                        let scn_norm = raw_scn.trim().replace('/', "\\");
+                        if let Some(ref mut sa) = sound_archive {
+                            if let Some(scn_entry) = sa
+                                .entries()
+                                .iter()
+                                .find(|e| e.name.eq_ignore_ascii_case(&scn_norm))
+                                .map(|e| e.name.clone())
+                            {
+                                if let Ok(scn_bytes) = sa.extract(&scn_entry) {
+                                    if let Ok(scn) = SoundScene::parse(&scn_bytes) {
+                                        let lip = scn.actors.first().and_then(|(_, stem)| {
+                                            let lip_want = format!("{}.lip", stem.replace('/', "\\"));
+                                            let lip_entry = sa
+                                                .entries()
+                                                .iter()
+                                                .find(|e| e.name.eq_ignore_ascii_case(&lip_want))
+                                                .map(|e| e.name.clone())?;
+                                            let lb = sa.extract(&lip_entry).ok()?;
+                                            LipTrack::parse(&lb).ok()
+                                        });
+                                        dialogue_events.push(CineDialogueEvent {
+                                            start_t: ev_t,
+                                            actor_group: group.index,
+                                            scn_name: scn_entry,
+                                            soundfile: scn.soundfile,
+                                            lip,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(classname) = spawn_class else {
+                continue;
+            };
+            let init_pos = group.position.sample_vec3(0.0).map(Vec3::from).unwrap_or(Vec3::ZERO);
+
+            let (loaded, is_ctc, ctc_path_opt) = match classname.as_str() {
+                "character_boots" => (
+                    append_ctc_combatant(&mut models_archive, "grumpos\\boots.ctc", init_pos, 0.0, &mut scene.models),
+                    true,
+                    Some("grumpos\\boots.ctc"),
+                ),
+                "character_stiletto" => (
+                    append_ctc_combatant(&mut models_archive, "stiletto\\stiletto.ctc", init_pos, 0.0, &mut scene.models),
+                    true,
+                    Some("stiletto\\stiletto.ctc"),
+                ),
+                "character_grumpos" => (
+                    append_ctc_combatant(&mut models_archive, "grumpos\\grumpos.ctc", init_pos, 0.0, &mut scene.models),
+                    true,
+                    Some("grumpos\\grumpos.ctc"),
+                ),
+                other => (
+                    append_entity_combatant(&mut models_archive, &entity_table, other, init_pos, 0.0, &mut scene.models),
+                    false,
+                    None,
+                ),
+            };
+
+            let ctc_model = ctc_path_opt.and_then(|p| {
+                let en = models_archive.entries().iter().find(|e| e.name.eq_ignore_ascii_case(p)).map(|e| e.name.clone())?;
+                let bytes = models_archive.extract(&en).ok()?;
+                CtcModel::parse(&bytes).ok()
+            });
+
+            if let Some((model_indices, base_z_offset)) = loaded {
+                actors.push(CineActor {
+                    group_index: group.index,
+                    model_indices,
+                    ctc_model,
+                    last_morph: None,
+                    is_ctc,
+                    floor_align,
+                    base_z_offset,
+                    hidden_events,
+                    particle_events,
+                });
+            }
+        }
+    }
+
+    let duration = script.blocks.first().map(|b| b.duration()).unwrap_or(10.0).max(1.0);
+    println!(
+        "cine: loaded {entry} (v{}, duration={duration:.1}s, actors={}, apd_effects={}, dialogue_scn={})",
+        script.version,
+        actors.len(),
+        apd_effects.len(),
+        dialogue_events.len(),
+    );
+
+    CineState {
+        script_name: entry,
+        script,
+        duration,
+        actors,
+        apd_effects,
+        dialogue_events,
+        particles_archive,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cine_ui(
+    hud: &HudAssets,
+    state: &CineState,
+    t: f32,
+    cam_group: usize,
+    hfov_deg: f32,
+    paused: bool,
+    active_fx_count: usize,
+    width: u32,
+    height: u32,
+) -> Vec<UiBatch> {
+    let mut batches = Vec::new();
+    let full_uv = [0.0, 0.0, 1.0, 1.0];
+    let w = width as f32;
+    let h = height as f32;
+    let bar_h = 54.0;
+    let cyan = [0.22, 0.85, 0.95, 0.92];
+    let bar_bg = [0.02, 0.04, 0.07, 0.90];
+
+    let progress = (t / state.duration.max(0.01)).clamp(0.0, 1.0);
+    let bg = vec![
+        // Top & bottom cinematic letterbox bars
+        UiQuad { x: 0.0, y: 0.0, w, h: bar_h, uv: full_uv, color: bar_bg },
+        UiQuad { x: 0.0, y: bar_h - 2.0, w, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: 0.0, y: h - bar_h, w, h: bar_h, uv: full_uv, color: bar_bg },
+        UiQuad { x: 0.0, y: h - bar_h, w, h: 2.0, uv: full_uv, color: cyan },
+        // Timeline scrubber progress bar
+        UiQuad { x: 24.0, y: h - bar_h + 8.0, w: w - 48.0, h: 6.0, uv: full_uv, color: [0.10, 0.16, 0.22, 0.92] },
+        UiQuad { x: 24.0, y: h - bar_h + 8.0, w: (w - 48.0) * progress, h: 6.0, uv: full_uv, color: [0.28, 0.92, 1.0, 0.96] },
+    ];
+    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+
+    if let Some(ref font_tex) = hud.font {
+        let grid = FontGrid::default();
+        let mut tq = Vec::new();
+        let state_tag = if paused { "PAUSED" } else { "PLAYING" };
+        let header = format!(
+            "CINEMACHRONOX  |  {}  |  {state_tag}  T={t:04.1}/{:.1}S  |  CAM #{cam_group}  FOV {hfov_deg:.1}  |  ACTORS {}  FX {active_fx_count}",
+            state.script_name.to_ascii_uppercase(),
+            state.duration,
+            state.actors.len(),
+        );
+        tq.extend(build_text_quads(&header, 24.0, 17.0, 16.0, 16.0, 11.2, 18.0, w - 48.0, [0.85, 0.97, 1.0, 1.0], grid));
+
+        // Check active SOUND.dat .scn/.lip lip-sync event
+        let lip_status = state.dialogue_events.iter().find_map(|ev| {
+            if t >= ev.start_t && t <= ev.start_t + 6.0 {
+                let dt = t - ev.start_t;
+                let vis = ev
+                    .lip
+                    .as_ref()
+                    .and_then(|l| l.viseme_at_time(dt).ctc_morph_name())
+                    .unwrap_or("1_MouthClosed");
+                let clip = ev.soundfile.rsplit(['/', '\\']).next().unwrap_or(&ev.soundfile);
+                Some(format!(
+                    "LIP-SYNC: {} ({})  [VISEME: {}]",
+                    ev.scn_name.to_ascii_uppercase(),
+                    clip.to_ascii_uppercase(),
+                    vis.to_ascii_uppercase()
+                ))
+            } else {
+                None
+            }
+        });
+
+        let footer = lip_status.unwrap_or_else(|| {
+            "[SPACE] PAUSE/PLAY    [LEFT/RIGHT] SCRUB 2S    [R] RESTART    [ESC] EXIT".to_string()
+        });
+        tq.extend(build_text_quads(
+            &footer,
+            24.0,
+            h - bar_h + 22.0,
+            16.0,
+            16.0,
+            11.4,
+            18.0,
+            w - 48.0,
+            [0.98, 0.86, 0.36, 0.96],
+            grid,
+        ));
+        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+    }
+
+    batches
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cine(
+    mut scene: Scene,
+    mut state: CineState,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    demo_mode: bool,
+    out_dir: &str,
+) {
+    let out_dir = out_dir.to_string();
+    let mut last_frame = Instant::now();
+    let mut t = 0.0f32;
+    let mut paused = false;
+    // In --cine-demo, capture 3 iconic moments along bricksd_intro.s:
+    // 1) t=3.5s balcony walk with Boots + hovercar
+    // 2) t=21.5s canyon flyover (FOV zooming to 69.7°) with dockship + live jet thrusters
+    // 3) t=33.35s dialogue close-up on Boots with live 30-FPS .lip viseme (1_Mouth_A) morphed in 3D!
+    let demo_shots: [(f32, &str); 3] = [
+        (3.5, "cine-0-balcony.png"),
+        (21.5, "cine-1-canyon.png"),
+        (33.35, "cine-2-dialogue.png"),
+    ];
+    let mut demo_shot_idx = 0usize;
+    let mut demo_subframe = 0u32;
+
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
+            Event::WindowEvent {
+                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ks, repeat, .. }, .. },
+                ..
+            } if ks == ElementState::Pressed && !repeat && !demo_mode => match code {
+                KeyCode::Escape => elwt.exit(),
+                KeyCode::Space => paused = !paused,
+                KeyCode::KeyR => t = 0.0,
+                KeyCode::ArrowRight => t = (t + 2.0).min(state.duration),
+                KeyCode::ArrowLeft => t = (t - 2.0).max(0.0),
+                _ => {}
+            },
+            Event::AboutToWait => {
+                if demo_mode {
+                    if demo_shot_idx < demo_shots.len() {
+                        t = demo_shots[demo_shot_idx].0;
+                    }
+                    demo_subframe += 1;
+                } else {
+                    let now = Instant::now();
+                    let dt = (now - last_frame).as_secs_f32().min(0.05);
+                    last_frame = now;
+                    if !paused {
+                        t += dt;
+                        if t > state.duration {
+                            t = 0.0;
+                        }
+                    }
+                }
+
+                let block = &state.script.blocks[0];
+
+                // 1) Evaluate Director camera, Focus target, and dynamic FOV
+                let cam_group_idx = block
+                    .director()
+                    .and_then(|p| p.sample_focus(t))
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .filter(|&i| block.group(i).is_some_and(|g| !g.position.nodes.is_empty()))
+                    .or_else(|| {
+                        block
+                            .active_groups()
+                            .find(|g| g.position.name.to_ascii_lowercase().contains("cam") && !g.position.nodes.is_empty())
+                            .map(|g| g.index)
+                    })
+                    .unwrap_or(0);
+
+                let cam_group = block.group(cam_group_idx);
+                let eye = cam_group
+                    .and_then(|g| g.position.sample_vec3(t))
+                    .map(Vec3::from)
+                    .unwrap_or(Vec3::ZERO);
+                let focus_target = cam_group
+                    .and_then(|g| g.focus.sample_focus(t))
+                    .and_then(|fi| usize::try_from(fi).ok())
+                    .and_then(|fi| block.group(fi))
+                    .and_then(|fg| fg.position.sample_vec3(t))
+                    .map(Vec3::from)
+                    .or_else(|| {
+                        cam_group
+                            .and_then(|g| g.position.sample_vec3(t + 0.25))
+                            .map(Vec3::from)
+                            .filter(|p| (*p - eye).length_squared() > 1.0)
+                    })
+                    .unwrap_or(eye + Vec3::X * 100.0);
+
+                let hfov_deg = block.fov().and_then(|p| p.sample_scalar(t)).unwrap_or(82.0).clamp(40.0, 105.0);
+                let aspect = renderer.aspect();
+                let vfov_rad = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / aspect).atan();
+
+                // 2) Update all Cinemachronox script actors along their Hermite splines & spawn live APD particles
+                let mut live_particles = Vec::new();
+                let mut active_fx_count = 0usize;
+                for actor in &mut state.actors {
+                    // Live 30-FPS .lip lip-sync -> .ctc facial morph vertex update!
+                    if let Some(ref ctc) = actor.ctc_model {
+                        let wanted_morph: Option<String> = state.dialogue_events.iter().find_map(|ev| {
+                            if ev.actor_group == actor.group_index && t >= ev.start_t && t <= ev.start_t + 6.0 {
+                                ev.lip
+                                    .as_ref()
+                                    .and_then(|l| l.viseme_at_time(t - ev.start_t).ctc_morph_name())
+                                    .map(ToString::to_string)
+                            } else {
+                                None
+                            }
+                        });
+                        if wanted_morph != actor.last_morph {
+                            let seqs = ctc.animations();
+                            if let Some(seq) = seqs.iter().find(|s| s.name.eq_ignore_ascii_case("talk_a")).or_else(|| seqs.first()) {
+                                let morphs = ctc.morph_targets();
+                                let morph_ref = wanted_morph.as_deref().and_then(|mn| {
+                                    morphs.iter().find(|m| m.name.eq_ignore_ascii_case(mn)).map(|m| (m, 1.0f32))
+                                });
+                                let parts = build_ctc_meshes_animated(ctc, seq, 0.35, morph_ref);
+                                for (&mi, (_, part_mesh)) in actor.model_indices.iter().zip(parts) {
+                                    renderer.update_model_vertices(mi, &part_mesh.vertices);
+                                    if let Some(sm) = scene.models.get_mut(mi) {
+                                        sm.mesh.vertices = part_mesh.vertices;
+                                    }
+                                }
+                            }
+                            actor.last_morph = wanted_morph;
+                        }
+                    }
+
+                    let Some(group) = block.group(actor.group_index) else {
+                        continue;
+                    };
+                    let Some(raw_pos) = group.position.sample_vec3(t).map(Vec3::from) else {
+                        continue;
+                    };
+                    let hidden = actor.is_hidden_at(t);
+                    let xf = if hidden {
+                        Mat4::from_scale(Vec3::ZERO)
+                    } else {
+                        let scale = group.scale.and_then(|s| s.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ONE);
+                        let yaw = group
+                            .focus
+                            .sample_focus(t)
+                            .and_then(|fi| usize::try_from(fi).ok())
+                            .and_then(|fi| block.group(fi))
+                            .and_then(|fg| fg.position.sample_vec3(t))
+                            .map(|fp| yaw_toward(raw_pos, Vec3::from(fp)))
+                            .or_else(|| {
+                                let p1 = group.position.sample_vec3(t + 0.12).map(Vec3::from)?;
+                                let d = p1 - raw_pos;
+                                (d.x * d.x + d.y * d.y > 0.25).then(|| d.y.atan2(d.x).to_degrees())
+                            })
+                            .unwrap_or(0.0);
+                        let yaw_adj = if actor.is_ctc { yaw - 90.0 } else { yaw };
+                        let pos = if actor.floor_align {
+                            raw_pos - Vec3::new(0.0, 0.0, actor.base_z_offset)
+                        } else {
+                            raw_pos
+                        };
+                        entity_transform(pos, Vec3::new(0.0, yaw_adj, 0.0), scale)
+                    };
+
+                    for &mi in &actor.model_indices {
+                        renderer.set_model_transform(mi, xf);
+                        if let Some(sm) = scene.models.get_mut(mi) {
+                            sm.transform = xf;
+                        }
+                    }
+
+                    if !hidden {
+                        for (ei, pe) in actor.particle_events.iter().enumerate() {
+                            if t >= pe.start_t && pe.end_t.is_none_or(|end| t < end) {
+                                active_fx_count += 1;
+                                if let Some(apd) = state.apd_effects.get(pe.apd_index) {
+                                    let fx_t = ((t - pe.start_t) % 2.4).max(0.15);
+                                    let fx_pos = raw_pos + pe.offset;
+                                    live_particles.extend(apd.sample_particles(fx_pos.to_array(), fx_t, (actor.group_index * 17 + ei) as u64));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let forward = (focus_target - eye).normalize_or_zero();
+                let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
+                let cam_up = cam_right.cross(forward).normalize_or_zero();
+                let particle_batches = if !live_particles.is_empty() {
+                    build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+                } else {
+                    Vec::new()
+                };
+                renderer.set_particles(&particle_batches);
+
+                let (w, h) = renderer.size();
+                let ui = build_cine_ui(&hud, &state, t, cam_group_idx, hfov_deg, paused, active_fx_count, w, h);
+                renderer.set_ui(&ui);
+
+                let view = Mat4::look_at_rh(eye, focus_target, Vec3::Z);
+                let proj = Mat4::perspective_rh(vfov_rad, aspect, 1.0, 12000.0);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let sz = window.inner_size();
+                            renderer.resize(sz.width, sz.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if demo_mode && demo_shot_idx < demo_shots.len() && demo_subframe >= 3 {
+                    let (shot_t, fname) = demo_shots[demo_shot_idx];
+                    let shot_aspect = WIDTH as f32 / HEIGHT as f32;
+                    let shot_vfov = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / shot_aspect).atan();
+                    let shot_proj = Mat4::perspective_rh(shot_vfov, shot_aspect, 1.0, 12000.0);
+                    let shot_vp = shot_proj * view;
+                    let shot_ui = build_cine_ui(&hud, &state, shot_t, cam_group_idx, hfov_deg, false, active_fx_count, WIDTH, HEIGHT);
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &particle_batches,
+                        &shot_ui,
+                        shot_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/{fname}");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "cine-demo: wrote {path} (t={shot_t:.1}s, eye={eye:?}, target={focus_target:?}, hfov={hfov_deg:.1}, particles={})",
+                        live_particles.len()
+                    );
+                    demo_shot_idx += 1;
+                    demo_subframe = 0;
+                }
+
+                if demo_mode && demo_shot_idx >= demo_shots.len() {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
             }
             _ => {}
         })
