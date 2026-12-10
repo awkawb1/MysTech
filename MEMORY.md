@@ -270,8 +270,8 @@ entries once they're no longer relevant.
      `GAMEFLOW.dat` (`anox-ape` validates 38/38, 3,211 strings, 0 problems).
   4. **`.scc` (3 files)**: `vssver.scc` (`34 12 01 00`) — Microsoft Visual
      SourceSafe metadata accidentally packed into `BATTLE.dat`.
-- **anox-sound (`SOUND.dat` `.lip`/`.scn`/`.wav`) full-corpus findings
-  (3,557/3,557 validated)**:
+- **anox-sound (`SOUND.dat` + `anoxdata/MUSIC/` + `anoxdata/SOUND/`) full-corpus findings
+  (100% validated across all 4,666 audio/lip/scn files)**:
   1. **`.scn` files (943/943) are voiced-dialogue descriptors, NOT
      soundscapes**: every `.scn` contains `soundfile=<audio>` plus optional
      `actor1=` (691) and `actor2=` (1: `dialog\boots\sock.scn`) pointing to
@@ -284,8 +284,18 @@ entries once they're no longer relevant.
      All 11 observed viseme tokens (`<none>`, `closed`, `A`..`I`) map 1-to-1
      to `.ctc` character morph targets (`1_Mouth_A`..`1_Mouth_I`,
      `1_MouthClosed`).
-  3. **`.wav` files (1,932/1,932)**: 100% uncompressed PCM (`format_tag == 1`,
-     8-bit or 16-bit, mono or stereo, 11025/22050/44100 Hz, 4,079.5s total).
+  3. **`.wav` files (1,935/1,935)**: 1,932 in `SOUND.dat` + 2 in `MUSIC/` + 1
+     in `SOUND/`; 100% uncompressed PCM (`format_tag == 1`, 8-bit or 16-bit,
+     mono or stereo, 11025/22050/44100 Hz, 4,095.8s total).
+  4. **`.mp3` files (1,106/1,106)**: 2 in `SOUND.dat` + 111 in `MUSIC/` +
+     993 in `SOUND/` (18,720.1s total), all decoding cleanly via pure-Rust
+     `symphonia` (`features = ["mp3"]`, zero C dependencies).
+  5. **Live output & spectrum calibration**: `AudioOutput` streams 44.1 kHz
+     stereo s16le PCM to `pw-cat` (with `pacat`/`aplay`/silent fallback) so no
+     C audio library or `flake.nix` change is needed on NixOS. Broadband MP3
+     music distributes energy across 16 Goertzel bands, so `AudioMixer`
+     calibrates band magnitudes with `power.sqrt() / (n * 0.045)` to give
+     responsive spectrum bars without saturating.
 - **anox-apd (`PARTICLES.dat` `APD1` particles) full-corpus findings
   (855/855 files, 1,475 generators)**:
   1. All 854 `.apd` files plus extensionless `lee\untitled1` begin with
@@ -652,7 +662,10 @@ entries once they're no longer relevant.
   `18-` `.mda` `headtri`/`$BONE`/`$MRPH` facial morphs and `.atd` composited eyes on
   `newface\boots\boots.mda` across neutral and rotated-head frames in Zordo's Gun Shop,
   `19-` live 5-tab Fatima Life Cursor pause menu over populated `zordos.bsp` browsing
-  `OBJECTS.dat` Party/Quests/MysTech/Items and `GAMEFLOW.dat` Fatima Glossary)
+  `OBJECTS.dat` Party/Quests/MysTech/Items and `GAMEFLOW.dat` Fatima Glossary,
+  `20-` live 44.1 kHz stereo `anox-sound` audio mixer & spectrum jukebox console
+  (`--audio-demo`) simultaneously mixing `SomthinNew.mp3` BGM and `boots_scene4_l1.mp3`
+  voiced dialogue over populated `zordos.bsp`)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
