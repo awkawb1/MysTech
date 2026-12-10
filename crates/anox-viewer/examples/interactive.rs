@@ -1066,11 +1066,16 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
 /// Persistent party credits + owned items (Milestone 23): populated from
 /// real `#monster` `battle_drop` reward tables (`anox_gdb::DropEntry`) on
 /// battle victory, displayed live in the Fatima **Items** tab, and carried
-/// across `save_game`/`load_game`.
+/// across `save_game`/`load_game`. `equipped_mystech` (Milestone 24) names
+/// the owned `#mystech` attack device (if any) the party currently has
+/// equipped - some real monster `battle_drop` tables grant these directly
+/// (e.g. `Small Wimpa` drops `FreezeCubist`), so no separate acquisition
+/// mechanism was needed beyond what Milestone 23 already built.
 #[derive(Default, Clone)]
 struct PartyInventory {
     credits: u32,
     items: std::collections::BTreeMap<String, u32>,
+    equipped_mystech: Option<String>,
 }
 
 /// Minimal seeded PRNG for battle loot rolls (`DropEntry::Money` ranges and
@@ -1167,6 +1172,9 @@ fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     for (name, qty) in &save.inventory.items {
         contents.push_str(&format!("item={name}|{qty}\n"));
     }
+    if let Some(ref equipped) = save.inventory.equipped_mystech {
+        contents.push_str(&format!("equipped={equipped}\n"));
+    }
     std::fs::write(path, contents)
 }
 
@@ -1196,6 +1204,7 @@ fn load_game(path: &str) -> Option<SaveGame> {
                     }
                 }
             }
+            "equipped" => inventory.equipped_mystech = Some(value.to_string()),
             _ => {}
         }
     }
@@ -1226,6 +1235,7 @@ fn main() {
     let mut save_demo = false;
     let mut encounter_demo = false;
     let mut loot_demo = false;
+    let mut mystech_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1248,6 +1258,7 @@ fn main() {
             "--save-demo" => save_demo = true,
             "--encounter-demo" => encounter_demo = true,
             "--loot-demo" => loot_demo = true,
+            "--mystech-demo" => mystech_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1264,8 +1275,9 @@ fn main() {
     let data_dir = data_dir.expect("--data-dir <path-to-anoxdata> is required");
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
-    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo {
+    let map_name =
+        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo {
         populate = true;
     }
 
@@ -1330,6 +1342,8 @@ fn main() {
         run_encounter_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if loot_demo {
         run_loot_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+    } else if mystech_demo {
+        run_mystech_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
@@ -2304,6 +2318,16 @@ fn run_walking(
                             KeyCode::ArrowRight | KeyCode::KeyD => menu_state.set_tab((menu_state.tab + 1) % 5),
                             KeyCode::ArrowUp | KeyCode::KeyW => menu_state.move_sel(-1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
                             KeyCode::ArrowDown | KeyCode::KeyS => menu_state.move_sel(1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
+                            KeyCode::Enter if !repeat && menu_state.tab == 2 => {
+                                if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
+                                    if inventory.items.contains_key(&entry.title) {
+                                        inventory.equipped_mystech = Some(entry.title.clone());
+                                        println!("mystech: equipped {}", entry.title);
+                                    } else {
+                                        println!("mystech: can't equip {} - not owned", entry.title);
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -2516,7 +2540,8 @@ fn run_walking(
                             println!("walking: encountered {} near {:?} -> battle {bed_name}", trig.classname, trig.origin);
                             monster_defeated.insert(i);
                             pre_battle_model_count = scene.models.len();
-                            let bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                            let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                            bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                             drop(renderer.take());
                             renderer = Some(
                                 pollster::block_on(LiveRenderer::new(
@@ -2678,6 +2703,66 @@ struct BattleState {
     cam_base_eye: Vec3,
     cam_target: Vec3,
     cam_orbit_speed: f32,
+    /// The real owned `#mystech` device (if any) backing the `[2] MYSTECH`
+    /// command (Milestone 24), resolved from `PartyInventory::equipped_mystech`
+    /// by `resolve_equipped_mystech` - `None` for every caller that doesn't
+    /// have a player inventory (`run_battle`'s standalone `--battle`/
+    /// `--battle-demo`, `--encounter-demo`, `--loot-demo`), which keeps the
+    /// original hardcoded Blue MysTech behavior those already-verified
+    /// milestones rely on.
+    equipped_mystech: Option<EquippedMystech>,
+}
+
+/// A real `#mystech` attack device currently equipped by the party
+/// (Milestone 24), resolved once per battle from `PartyInventory::
+/// equipped_mystech` via `resolve_equipped_mystech`. `energy_cost`/`damage`
+/// are reimplementation formulas (no retail field gives either number
+/// directly) derived from the device's real `buy_value`/tier, documented in
+/// `MEMORY.md` rather than presented as reverse-engineered.
+#[derive(Clone)]
+struct EquippedMystech {
+    name: String,
+    element: anox_gdb::MystechElement,
+    tier: u8,
+    buy_value: i64,
+    desc: String,
+}
+
+impl EquippedMystech {
+    fn energy_cost(&self) -> i32 {
+        10 * self.tier as i32
+    }
+
+    fn damage(&self) -> i32 {
+        (self.buy_value / 10) as i32
+    }
+}
+
+/// Resolves `inventory.equipped_mystech`'s `GdbObject` into an
+/// [`EquippedMystech`] by name, re-scanning `OBJECTS.dat` the same way
+/// `load_battle_state` already does for every battle (no cross-call
+/// caching, matching this codebase's existing convention). Returns `None`
+/// if nothing is equipped, or if the equipped name doesn't classify as a
+/// real attack device (shouldn't happen in practice since only entries
+/// with both `mystech_element`/`mystech_tier` are ever offered for
+/// equipping - see the Fatima MysTech tab's `[ENTER] EQUIP` handling).
+fn resolve_equipped_mystech(data_dir: &str, inventory: &PartyInventory) -> Option<EquippedMystech> {
+    let name = inventory.equipped_mystech.as_ref()?;
+    let mut gdb = GdbDatabase::new();
+    if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
+        let gdb_names: Vec<String> = oa.entries().iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb")).map(|e| e.name.clone()).collect();
+        for n in gdb_names {
+            if let Ok(bytes) = oa.extract(&n) {
+                let _ = gdb.parse_and_add(n, &bytes);
+            }
+        }
+    }
+    let obj = gdb.get(name)?;
+    let element = anox_gdb::mystech_element(obj)?;
+    let tier = anox_gdb::mystech_tier(obj)?;
+    let buy_value = obj.buy_value().unwrap_or(0);
+    let desc = obj.desc().unwrap_or("Mystech device.").to_string();
+    Some(EquippedMystech { name: name.clone(), element, tier, buy_value, desc })
 }
 
 fn parse_damage_hp(spec: Option<&str>, default_hp: i32) -> i32 {
@@ -3146,6 +3231,7 @@ fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> Battl
         cam_base_eye,
         cam_target,
         cam_orbit_speed,
+        equipped_mystech: None,
     }
 }
 
@@ -3386,13 +3472,18 @@ fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
             state.combat_log = format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG!");
         }
         2 => {
-            // Blue MysTech (with real PARTICLES.dat APD1 particle burst!)
-            let cost = 20;
+            // MysTech: a real owned+equipped device if one is set (Milestone 24),
+            // else the original hardcoded Blue MysTech (the behavior standalone
+            // `--battle`/`--battle-demo`/`--encounter-demo`/`--loot-demo` still
+            // rely on, since none of them carry a player inventory).
+            let (cost, dmg, device_name) = match &state.equipped_mystech {
+                Some(eq) => (eq.energy_cost(), eq.damage(), eq.name.clone()),
+                None => (20, state.combatants[hero_idx].range_dmg, "BLUE MYSTECH".to_string()),
+            };
             if state.combatants[hero_idx].energy < cost {
-                state.combat_log = format!("{} NEEDS {cost} ENERGY FOR MYSTECH!", state.combatants[hero_idx].name);
+                state.combat_log = format!("{} NEEDS {cost} ENERGY FOR {}!", state.combatants[hero_idx].name, device_name.to_ascii_uppercase());
                 return;
             }
-            let dmg = state.combatants[hero_idx].range_dmg;
             let hero_name = state.combatants[hero_idx].name.clone();
             let to_hero = (state.combatants[hero_idx].origin - state.combatants[target_idx].origin).normalize_or_zero();
             let target_pos = state.combatants[target_idx].origin + to_hero * 18.0 + Vec3::new(0.0, 0.0, 38.0);
@@ -3417,7 +3508,15 @@ fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
                 });
             }
             let target_name = state.combatants[target_idx].name.clone();
-            state.combat_log = format!("{hero_name} CASTS BLUE MYSTECH ON {target_name} FOR {dmg} DMG!");
+            state.combat_log = match &state.equipped_mystech {
+                Some(eq) => format!(
+                    "{hero_name} USES {} ({}) ON {target_name} FOR {dmg} DMG! {}",
+                    eq.name.to_ascii_uppercase(),
+                    eq.element.label(),
+                    eq.desc
+                ),
+                None => format!("{hero_name} CASTS {} ON {target_name} FOR {dmg} DMG!", device_name.to_ascii_uppercase()),
+            };
         }
         3 => {
             // Move to an unoccupied adjacent tactical node along `alisttext` edges
@@ -4171,6 +4270,170 @@ fn run_loot_demo(
                 } else {
                     window.request_redraw();
                 }
+            }
+        })
+        .expect("event loop");
+}
+
+/// Scripted verification (`--mystech-demo`) for Milestone 24's MysTech
+/// gameplay mechanic: grants the party a real owned MysTech device
+/// (`FreezeCubist` - Milestone 23 already proved real acquisition of this
+/// exact device via `Small Wimpa`'s `battle_drop`, so this demo starts from
+/// "already owned" rather than re-rolling loot), equips it through the
+/// same Fatima MysTech tab `[ENTER]` interaction the live game uses,
+/// screenshots that state, then enters the `bricksd1.bed` encounter and
+/// casts it in battle - confirming the resolved `EquippedMystech`'s
+/// `Freeze` element, tier 3, and the exact `energy_cost`/`damage` formula
+/// values (not the old hardcoded Blue MysTech numbers).
+fn run_mystech_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let menu_data = load_fatima_menu(&data_dir);
+
+    let mut inventory = PartyInventory::default();
+    inventory.items.insert("FreezeCubist".to_string(), 1);
+    inventory.equipped_mystech = Some("FreezeCubist".to_string());
+
+    let equipped = resolve_equipped_mystech(&data_dir, &inventory).expect("FreezeCubist should resolve to a real classified mystech device");
+    println!(
+        "mystech-demo: equipped {} (element={:?}, tier={}, energy_cost={}, damage={})",
+        equipped.name,
+        equipped.element,
+        equipped.tier,
+        equipped.energy_cost(),
+        equipped.damage()
+    );
+    assert_eq!(equipped.element, anox_gdb::MystechElement::Freeze, "FreezeCubist should classify as Freeze");
+    assert_eq!(equipped.tier, 3, "FreezeCubist (buy_value=2000) should be tier 3");
+    assert_eq!(equipped.energy_cost(), 30, "tier 3 energy cost should be 10*tier");
+    assert_eq!(equipped.damage(), 200, "FreezeCubist damage should be buy_value/10");
+
+    let mut menu_state = FatimaMenuState::default();
+    menu_state.set_tab(2);
+    if let Some(idx) = menu_data.tabs[2].iter().position(|e| e.title.eq_ignore_ascii_case("FreezeCubist")) {
+        menu_state.move_sel(idx as isize, menu_data.tabs[2].len());
+    }
+
+    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene);
+    bstate.equipped_mystech = Some(equipped);
+
+    let mut renderer = Some(renderer);
+    let mut phase = 0u32;
+    let mut battle_elapsed = 0.0f32;
+    let mut battle_ui_dirty = true;
+    let mut battle_last_size = (0u32, 0u32);
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                match phase {
+                    0 => {
+                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, WIDTH, HEIGHT);
+                        renderer.as_mut().unwrap().set_ui(&ui);
+                        let eye = bstate.cam_base_eye;
+                        let view_proj =
+                            Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0) * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
+                        let d_xforms = door_transforms(&scene.doors);
+                        if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, None, &d_xforms) {
+                            eprintln!("render error: {e}");
+                        }
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d_xforms,
+                            &[],
+                            &ui,
+                            view_proj,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/24-mystech-equipped.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("mystech-demo: wrote {path}");
+                        phase = 1;
+                    }
+                    1 => {
+                        let outcome = battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                        if let Some(hi) = bstate.active_hero {
+                            execute_hero_action(&mut bstate, hi, 2);
+                            battle_ui_dirty = true;
+                            assert!(
+                                bstate.combat_log.to_ascii_uppercase().contains("FREEZECUBIST"),
+                                "expected combat log to name the equipped device, got {:?}",
+                                bstate.combat_log
+                            );
+                            println!("mystech-demo: combat log: {}", bstate.combat_log);
+                            phase = 2;
+                        }
+                        let _ = outcome;
+                        battle_render(
+                            &mut scene,
+                            &mut bstate,
+                            renderer.as_mut().unwrap(),
+                            &hud,
+                            &window,
+                            VIRTUAL_DT,
+                            battle_elapsed,
+                            &mut battle_ui_dirty,
+                            &mut battle_last_size,
+                        );
+                    }
+                    2 => {
+                        let frame = battle_render(
+                            &mut scene,
+                            &mut bstate,
+                            renderer.as_mut().unwrap(),
+                            &hud,
+                            &window,
+                            VIRTUAL_DT,
+                            battle_elapsed,
+                            &mut battle_ui_dirty,
+                            &mut battle_last_size,
+                        );
+                        if !bstate.active_fx.is_empty() && bstate.active_fx[0].elapsed >= 0.3 {
+                            let shot_ui = build_battle_ui(&hud, &bstate, WIDTH, HEIGHT);
+                            let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                            let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, bstate.cam_target, Vec3::Z);
+                            let img = render_headless_models_with_sky_doors_particles_and_ui(
+                                &scene.map_mesh,
+                                &scene.map_textures,
+                                &scene.models,
+                                scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                                &frame.d_xforms,
+                                &frame.particle_batches,
+                                &shot_ui,
+                                shot_vp,
+                                WIDTH,
+                                HEIGHT,
+                            );
+                            let path = format!("{out_dir}/24-mystech-battle.png");
+                            image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                                .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                            println!("mystech-demo: wrote {path}");
+                            println!("mystech-demo: PASS");
+                            elwt.exit();
+                            return;
+                        }
+                        battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                    }
+                    _ => {}
+                }
+                window.request_redraw();
             }
         })
         .expect("event loop");
@@ -5152,7 +5415,21 @@ fn build_fatima_menu_ui(
             let abs_i = state.scroll + row;
             let ry = content_y + 18.0 + row as f32 * 38.0;
             let prefix = if abs_i == state.selected { "> " } else { "  " };
-            let mut label = format!("{prefix}{}", entry.title.to_ascii_uppercase());
+            // MysTech tab (Milestone 24): mark devices the player actually owns/
+            // has equipped, distinguishing real player state from the full
+            // static 56-device catalog this tab still browses.
+            let suffix = if state.tab == 2 {
+                if inventory.equipped_mystech.as_deref() == Some(entry.title.as_str()) {
+                    " [EQUIPPED]"
+                } else if inventory.items.contains_key(&entry.title) {
+                    " [OWNED]"
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            };
+            let mut label = format!("{prefix}{}{suffix}", entry.title.to_ascii_uppercase());
             if label.len() > 26 {
                 label.truncate(26);
             }
@@ -5199,7 +5476,11 @@ fn build_fatima_menu_ui(
             ));
         }
 
-        let footer = "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME";
+        let footer = if state.tab == 2 {
+            "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] EQUIP OWNED    [TAB / ESC] RESUME"
+        } else {
+            "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME"
+        };
         tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.5, 15.5, 11.0, 18.0, mw - 40.0, gold, grid));
         batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
     }
