@@ -74,3 +74,37 @@ fn bone_blob_decodes_and_cross_checks_against_headtri() {
     let v1 = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     assert_eq!([v0, v1], [677, 623]);
 }
+
+#[test]
+fn decodes_anip_bone_mrph_and_applies_facial_morph() {
+    let mda = MdaFile::parse(&fixture("newface_boots.mda")).unwrap();
+
+    let anip = mda.decode_anip().unwrap().expect("expected $ANIP");
+    assert_eq!(anip.sequences.len(), 67);
+    assert_eq!(anip.sequences[0].name, "amb");
+    assert_eq!(anip.sequences[0].variant, "a");
+    assert_eq!(anip.sequences[0].start_frame, 0);
+    assert_eq!(anip.sequences[0].frame_count, 30);
+
+    let bone = mda.decode_bone().unwrap().expect("expected $BONE");
+    assert_eq!(bone.head_tris, [677, 623, 624]);
+    assert_eq!(bone.tag, "HEAD");
+    assert_eq!(bone.frames.len(), 935);
+    assert_eq!(bone.md2_stamp, anip.md2_stamp);
+    let orig = bone.frames[0].origin();
+    assert!((orig[2] - 68.5555).abs() < 0.01, "expected head origin Z ~68.56, got {orig:?}");
+
+    let morph = mda.decode_morph().unwrap().expect("expected $MRPH");
+    assert_eq!(morph.tag, "HEAD");
+    assert_eq!(morph.targets.len(), 19);
+    assert_eq!(morph.md2_stamp, bone.md2_stamp);
+    let mp08 = morph.target("mp08").expect("expected mp08 wide-mouth morph");
+    assert_eq!(mp08.deltas.len(), 41);
+
+    // Applying mp08 onto frame 0 should displace 41 facial vertices cleanly downward (jaw drop).
+    let mut verts = vec![[0.0f32; 3]; 366];
+    let touched = mda.apply_morph(0, "mp08", 1.0, &mut verts).unwrap();
+    assert_eq!(touched, 41);
+    let min_dz = verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
+    assert!(min_dz < -1.0, "expected mp08 jaw drop dz < -1.0, got {min_dz}");
+}

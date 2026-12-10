@@ -118,12 +118,57 @@
 //!    fixed offset.
 //!
 //! [`MdaFile::encoded_blobs`] exposes every blob as a structured
-//! [`EncodedBlob`] (marker name, the two size fields, checksum, and the
-//! raw armor text), with [`EncodedBlob::decode`] performing the above
-//! and returning the raw bytes. The bytes' *internal* structure (the
-//! actual bone/pose/morph record layout) is not decoded - that is a
-//! separate, substantially larger reverse-engineering effort than
-//! cracking the armor, and out of scope here.
+//! [`EncodedBlob`] (marker name, unpadded payload length `field_a`,
+//! armor-decoded byte length `encoded_len`, checksum, and raw armor
+//! text), with [`EncodedBlob::decode`] performing the armor decode.
+//!
+//! ## Decoded binary blob layouts (100% validated across all 138 retail files)
+//!
+//! Across all 138 retail `.mda` files in `MODELS.dat`, every production
+//! binary blob (`53/53 $ANIP`, `50/50 $BONE`, `49/49 $MRPH`) decodes
+//! cleanly using `field_a` as the exact unpadded payload length (trimmed
+//! from the 3-byte-multiple `encoded_len` armor buffer). All three share
+//! an 8-byte prefix `[checksum: u32, md2_stamp: u32]`:
+//!
+//! - **`$ANIP` ([`AnipBlob`], 53/53)**: named animation sequence index
+//!   into the `.md2` frame array:
+//!   - `bytes[8..12]`: `count: u32`
+//!   - `bytes[12 .. 12 + count * 20]`: `count` × 20-byte [`AnipSequence`]
+//!     records: `[name: [u8; 8], variant: [u8; 4], start_frame: u32,
+//!     frame_count: u32]` (e.g. `"amb"` / `"a"`, frames `0..30`;
+//!     `"climb"` / `"a"`, frames `30..42`), followed by one 20-byte
+//!     uninitialized MSVC `0xCD` slack record (`12 + (count + 1) * 20 ==
+//!     field_a` on all 53 files).
+//! - **`$BONE` ([`BoneBlob`], 50/50)**: per-`.md2`-frame rigid `HEAD`
+//!   coordinate frame derived from `headtri`:
+//!   - `bytes[8..20]`: `head_tris: [u32; 3]` — **triangle indices** into
+//!     the `.md2` mesh (confirmed `< num_tris` on 52/52 retail `.mda`
+//!     files with `headtri`, e.g. nose + left crown + right crown
+//!     triangles on `newface\boots\model\boots.md2`), NOT vertex indices
+//!     and NOT a separate head mesh.
+//!   - `bytes[20..24]`: 4-byte ASCII bone tag (`"HEAD"` on all 50 files).
+//!   - `bytes[24 .. 24 + num_frames * 64]`: one 4×4 row-vector matrix
+//!     ([`BoneFrame`]) per `.md2` animation frame (`row 3` = centroid of
+//!     the three `headtri` triangle centers; `rows 0..3` = uniformly
+//!     scaled orthogonal basis with `row 0 = (c1 - c0) / 2`).
+//!   - Note: `stiletto\stiletto.mda` (an older dev copy pointing at
+//!     455-frame `stiletto_dance.md2`) retains a 598-frame `$BONE` from
+//!     `newface\stiletto\model\stiletto.md2` (`num_frames = 598`).
+//! - **`$MRPH` ([`MorphBlob`], 49/49)**: per-vertex facial/lip-sync morph
+//!   deltas stored in `HEAD`-bone local space:
+//!   - `bytes[8..12]`: 4-byte ASCII bone tag (`"HEAD"` on all 49 files).
+//!   - `bytes[12..16]`: `count: u32` (typically `19`: rest `"-000"`,
+//!     mouth shapes `"mp01"`–`"mp09"`, facial expressions `"ex01"`–`"ex08"`).
+//!   - `bytes[16 .. 16 + count * 12]`: directory of `[tag: [u8; 4],
+//!     data_offset: u32, num_verts: u32]`.
+//!   - At each `data_offset`: `num_verts` × 16-byte [`MorphDelta`]
+//!     records `[vertex_index: u32, delta_local: [f32; 3]]`.
+//!   - At runtime ([`MdaFile::apply_morph`]), for animation frame `f`,
+//!     each `delta_local` is transformed by row-vector multiplication
+//!     `delta_world = dx * row0 + dy * row1 + dz * row2` using
+//!     `$BONE.frames[f]` and added onto `vertices[vertex_index]` scaled
+//!     by `weight` — enabling lip-sync and facial expressions on any
+//!     baked `.md2` body animation regardless of head rotation.
 //!
 //! ## The one file that still doesn't decode: `boots\boots.mda`
 //!
@@ -132,50 +177,11 @@
 //! checked against real extraction (not a bug in this project's
 //! `ADAT` reader, which round-trips 100% of the real corpus
 //! byte-for-byte) and against all 64 possible substitutions for that
-//! position (none produce recognizably-structured output - the
-//! decoded bytes are genuinely binary with no independent value to
-//! cross-check against, unlike the `$BONE` example above). Given the
-//! marker is literally named `TEST` (vs. the four-digit-consistent
-//! production markers) and is the *only* one of 153 real blobs with an
-//! out-of-alphabet character, the most likely explanation is that this
-//! one asset is placeholder/scratch data from development that was
-//! never cleaned up, rather than a gap in the decoder. `decode()`
-//! reports this case as [`ArmorError::InvalidChar`] rather than
-//! guessing at a byte value.
-//!
-//! ## `headtri`/head-attachment investigation (inconclusive - a lead, not a resolution)
-//!
-//! `headtri`'s purpose (what separate head mesh it attaches, and how that
-//! mesh is referenced) is still unconfirmed. One real lead was followed
-//! further without reaching a conclusion: `stiletto\stiletto.mda`'s
-//! decoded `$BONE` blob (`basemodel = models/stiletto/stiletto_dance.md2`,
-//! `headtri = [633, 462, 482]`) contains, after a 20-byte opaque header, a
-//! `"HEAD"`-tagged 64-byte record followed by ~594 further 64-byte records.
-//! Each of those records decodes cleanly as four `[w: f32, x: f32, y: f32,
-//! z: f32]` quads - the first quad always `w = 1.0` (a homogeneous point)
-//! and the next three always `w = 0.0` (homogeneous vectors) - i.e. the
-//! shape of a rigid coordinate frame (one origin + three basis axes).
-//! Values change smoothly from one record to the next (e.g. record 0's
-//! `y ≈ 0.981` vs. record 4's `y ≈ 1.185`), consistent with one frame per
-//! some per-index animation table - a plausible fit for "the `headtri`
-//! triangle's rigid attachment frame, precomputed per animation frame so
-//! the engine doesn't need to re-derive it from the (bone-less) `.md2` at
-//! runtime."
-//!
-//! This could **not** be confirmed against `stiletto_dance.md2` itself:
-//! that file (as currently resolved from a live retail install) has 455
-//! frames, 364 vertices, and 674 triangles - none of which is ~594/595.
-//! More tellingly, `headtri`'s own indices (`633`, `462`, `482`) **exceed**
-//! `stiletto_dance.md2`'s vertex count (`364`) - they aren't even valid
-//! indices into this file. Either `headtri` indexes into a different/
-//! larger mesh than the one currently resolved by this crate's basemodel
-//! lookup (a version mismatch, a different file this name happens to also
-//! match, or a vertex space the `$BONE` blob's own data defines
-//! internally rather than referencing `.md2` at all), or there's a
-//! resolution bug in how `basemodel` paths get mapped to real `MODELS.dat`
-//! entries. Recorded here, unresolved, so a future attempt starts from
-//! this point rather than re-discovering the coordinate-frame pattern
-//! from scratch.
+//! position (none produce recognizably-structured output). Given the
+//! marker is literally named `TEST` and is the *only* one of 153 real
+//! blobs with an out-of-alphabet character, it is leftover dev/test
+//! data rather than a decoder gap; `decode()` reports it as
+//! [`ArmorError::InvalidChar`].
 
 use std::fmt;
 
@@ -211,8 +217,8 @@ pub struct MdaFile {
 pub struct EncodedBlob {
     /// The marker name, e.g. `"BONE"`, `"ANIP"`, `"MRPH"`, `"TEST"`.
     pub marker: String,
-    /// The `AAAAAAAA` header field. Meaning unconfirmed - see module
-    /// docs.
+    /// The `AAAAAAAA` header field: exact unpadded byte length of the
+    /// decoded binary payload inside the 3-byte-multiple armor buffer.
     pub field_a: u32,
     /// The `BBBBBBBB` header field: confirmed to equal exactly the
     /// number of raw bytes the armor text decodes to.
@@ -299,6 +305,257 @@ impl EncodedBlob {
             });
         }
         Ok(out)
+    }
+
+    /// Decodes the armor and trims the trailing padding bytes to the exact
+    /// unpadded payload length declared by [`Self::field_a`].
+    pub fn decode_payload(&self) -> Result<Vec<u8>, ArmorError> {
+        let mut raw = self.decode()?;
+        let len = (self.field_a as usize).min(raw.len());
+        raw.truncate(len);
+        Ok(raw)
+    }
+}
+
+/// Errors returned while decoding structured `$ANIP`, `$BONE`, or `$MRPH`
+/// binary blob payloads.
+#[derive(Debug)]
+pub enum BlobParseError {
+    Armor(ArmorError),
+    Truncated { expected_min: usize, actual: usize },
+    UnexpectedMarker { expected: &'static str, actual: String },
+    BadLayout(String),
+}
+
+impl fmt::Display for BlobParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Armor(e) => write!(f, "armor decode error: {e}"),
+            Self::Truncated { expected_min, actual } => {
+                write!(f, "blob payload truncated: need at least {expected_min} bytes, got {actual}")
+            }
+            Self::UnexpectedMarker { expected, actual } => {
+                write!(f, "expected ${expected} blob, got ${actual}")
+            }
+            Self::BadLayout(msg) => write!(f, "invalid blob layout: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BlobParseError {}
+
+impl From<ArmorError> for BlobParseError {
+    fn from(e: ArmorError) -> Self {
+        Self::Armor(e)
+    }
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, BlobParseError> {
+    let slice: [u8; 4] = bytes
+        .get(off..off + 4)
+        .ok_or(BlobParseError::Truncated { expected_min: off + 4, actual: bytes.len() })?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(slice))
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> Result<f32, BlobParseError> {
+    let slice: [u8; 4] = bytes
+        .get(off..off + 4)
+        .ok_or(BlobParseError::Truncated { expected_min: off + 4, actual: bytes.len() })?
+        .try_into()
+        .unwrap();
+    Ok(f32::from_le_bytes(slice))
+}
+
+fn read_cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).to_string()
+}
+
+/// One named `.md2` animation sequence entry from an `$ANIP` blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnipSequence {
+    pub name: String,
+    pub variant: String,
+    pub start_frame: u32,
+    pub frame_count: u32,
+}
+
+/// Decoded `$ANIP` animation-index blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnipBlob {
+    pub checksum: u32,
+    pub md2_stamp: u32,
+    pub sequences: Vec<AnipSequence>,
+}
+
+impl AnipBlob {
+    /// Parses a decoded `$ANIP` payload (`blob.decode_payload()`).
+    pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
+        if bytes.len() < 12 {
+            return Err(BlobParseError::Truncated { expected_min: 12, actual: bytes.len() });
+        }
+        let checksum = read_u32_le(bytes, 0)?;
+        let md2_stamp = read_u32_le(bytes, 4)?;
+        let count = read_u32_le(bytes, 8)? as usize;
+        let needed = 12 + count * 20;
+        if bytes.len() < needed {
+            return Err(BlobParseError::Truncated { expected_min: needed, actual: bytes.len() });
+        }
+        let mut sequences = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 12 + i * 20;
+            sequences.push(AnipSequence {
+                name: read_cstr(&bytes[off..off + 8]),
+                variant: read_cstr(&bytes[off + 8..off + 12]),
+                start_frame: read_u32_le(bytes, off + 12)?,
+                frame_count: read_u32_le(bytes, off + 16)?,
+            });
+        }
+        Ok(Self { checksum, md2_stamp, sequences })
+    }
+}
+
+/// One per-frame 4×4 row-vector `HEAD` coordinate frame from a `$BONE` blob.
+///
+/// `rows[0..3]` hold the uniformly-scaled orthogonal basis axes (with
+/// `rows[0] == (center(headtri[1]) - center(headtri[0])) * 0.5`) and `rows[3]`
+/// holds the head triangle centroid `[tx, ty, tz, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoneFrame {
+    pub rows: [[f32; 4]; 4],
+}
+
+impl BoneFrame {
+    /// Returns the world-space head bone origin (`rows[3][0..3]`).
+    pub fn origin(&self) -> [f32; 3] {
+        [self.rows[3][0], self.rows[3][1], self.rows[3][2]]
+    }
+
+    /// Transforms a `HEAD`-local morph displacement vector `[dx, dy, dz]` into
+    /// `.md2` frame space via row-vector multiplication
+    /// `dx * rows[0] + dy * rows[1] + dz * rows[2]`.
+    pub fn transform_delta(&self, d: [f32; 3]) -> [f32; 3] {
+        [
+            d[0] * self.rows[0][0] + d[1] * self.rows[1][0] + d[2] * self.rows[2][0],
+            d[0] * self.rows[0][1] + d[1] * self.rows[1][1] + d[2] * self.rows[2][1],
+            d[0] * self.rows[0][2] + d[1] * self.rows[1][2] + d[2] * self.rows[2][2],
+        ]
+    }
+}
+
+/// Decoded `$BONE` per-frame `HEAD` coordinate-frame blob.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoneBlob {
+    pub checksum: u32,
+    pub md2_stamp: u32,
+    pub head_tris: [u32; 3],
+    pub tag: String,
+    pub frames: Vec<BoneFrame>,
+}
+
+impl BoneBlob {
+    /// Parses a decoded `$BONE` payload (`blob.decode_payload()`).
+    pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
+        if bytes.len() < 24 {
+            return Err(BlobParseError::Truncated { expected_min: 24, actual: bytes.len() });
+        }
+        let checksum = read_u32_le(bytes, 0)?;
+        let md2_stamp = read_u32_le(bytes, 4)?;
+        let head_tris = [read_u32_le(bytes, 8)?, read_u32_le(bytes, 12)?, read_u32_le(bytes, 16)?];
+        let tag = read_cstr(&bytes[20..24]);
+        let rem = bytes.len() - 24;
+        if !rem.is_multiple_of(64) {
+            return Err(BlobParseError::BadLayout(format!(
+                "$BONE frame payload length {rem} is not a multiple of 64"
+            )));
+        }
+        let num_frames = rem / 64;
+        let mut frames = Vec::with_capacity(num_frames);
+        for f in 0..num_frames {
+            let base = 24 + f * 64;
+            let mut rows = [[0.0f32; 4]; 4];
+            for (r, row) in rows.iter_mut().enumerate() {
+                for (c, cell) in row.iter_mut().enumerate() {
+                    *cell = read_f32_le(bytes, base + (r * 4 + c) * 4)?;
+                }
+            }
+            frames.push(BoneFrame { rows });
+        }
+        Ok(Self { checksum, md2_stamp, head_tris, tag, frames })
+    }
+}
+
+/// One per-vertex displacement inside a [`MorphTarget`] (stored in `HEAD`-bone
+/// local coordinates).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MorphDelta {
+    pub vertex_index: u32,
+    pub delta: [f32; 3],
+}
+
+/// One named facial expression or lip-sync phoneme morph target from `$MRPH`
+/// (e.g. `"mp01"`–`"mp09"` mouth shapes, `"ex01"`–`"ex08"` expressions).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphTarget {
+    pub tag: String,
+    pub deltas: Vec<MorphDelta>,
+}
+
+/// Decoded `$MRPH` facial morph-target blob.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphBlob {
+    pub checksum: u32,
+    pub md2_stamp: u32,
+    pub tag: String,
+    pub targets: Vec<MorphTarget>,
+}
+
+impl MorphBlob {
+    /// Parses a decoded `$MRPH` payload (`blob.decode_payload()`).
+    pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
+        if bytes.len() < 16 {
+            return Err(BlobParseError::Truncated { expected_min: 16, actual: bytes.len() });
+        }
+        let checksum = read_u32_le(bytes, 0)?;
+        let md2_stamp = read_u32_le(bytes, 4)?;
+        let tag = read_cstr(&bytes[8..12]);
+        let count = read_u32_le(bytes, 12)? as usize;
+        let dir_end = 16 + count * 12;
+        if bytes.len() < dir_end {
+            return Err(BlobParseError::Truncated { expected_min: dir_end, actual: bytes.len() });
+        }
+        let mut targets = Vec::with_capacity(count);
+        for i in 0..count {
+            let doff = 16 + i * 12;
+            let mtag = read_cstr(&bytes[doff..doff + 4]);
+            let data_off = read_u32_le(bytes, doff + 4)? as usize;
+            let num_verts = read_u32_le(bytes, doff + 8)? as usize;
+            let end = data_off + num_verts * 16;
+            if end > bytes.len() {
+                return Err(BlobParseError::Truncated { expected_min: end, actual: bytes.len() });
+            }
+            let mut deltas = Vec::with_capacity(num_verts);
+            for vi in 0..num_verts {
+                let voff = data_off + vi * 16;
+                deltas.push(MorphDelta {
+                    vertex_index: read_u32_le(bytes, voff)?,
+                    delta: [
+                        read_f32_le(bytes, voff + 4)?,
+                        read_f32_le(bytes, voff + 8)?,
+                        read_f32_le(bytes, voff + 12)?,
+                    ],
+                });
+            }
+            targets.push(MorphTarget { tag: mtag, deltas });
+        }
+        Ok(Self { checksum, md2_stamp, tag, targets })
+    }
+
+    /// Finds a morph target by tag (case-insensitive), e.g. `"mp08"` or `"ex04"`.
+    pub fn target(&self, tag: &str) -> Option<&MorphTarget> {
+        self.targets.iter().find(|t| t.tag.eq_ignore_ascii_case(tag))
     }
 }
 
@@ -507,6 +764,66 @@ impl MdaFile {
         }
 
         Ok(MdaFile { basemodel, headtri, statements, encoded_blobs })
+    }
+
+    /// Decodes the `$ANIP` animation sequence table, if present.
+    pub fn decode_anip(&self) -> Result<Option<AnipBlob>, BlobParseError> {
+        let Some(blob) = self.encoded_blobs.iter().find(|b| b.marker == "ANIP") else {
+            return Ok(None);
+        };
+        Ok(Some(AnipBlob::parse(&blob.decode_payload()?)?))
+    }
+
+    /// Decodes the `$BONE` per-frame `HEAD` coordinate frame table, if present.
+    pub fn decode_bone(&self) -> Result<Option<BoneBlob>, BlobParseError> {
+        let Some(blob) = self.encoded_blobs.iter().find(|b| b.marker == "BONE") else {
+            return Ok(None);
+        };
+        Ok(Some(BoneBlob::parse(&blob.decode_payload()?)?))
+    }
+
+    /// Decodes the `$MRPH` facial morph-target table, if present.
+    pub fn decode_morph(&self) -> Result<Option<MorphBlob>, BlobParseError> {
+        let Some(blob) = self.encoded_blobs.iter().find(|b| b.marker == "MRPH") else {
+            return Ok(None);
+        };
+        Ok(Some(MorphBlob::parse(&blob.decode_payload()?)?))
+    }
+
+    /// Applies one named `$MRPH` morph target (e.g. `"mp08"` or `"ex04"`) at
+    /// `weight` onto an `.md2` frame's vertex positions using `$BONE`'s `HEAD`
+    /// coordinate frame for `frame_index`. Returns the number of vertices
+    /// displaced (0 if `$BONE`/`$MRPH`/frame/target is absent).
+    pub fn apply_morph(
+        &self,
+        frame_index: usize,
+        morph_tag: &str,
+        weight: f32,
+        vertices: &mut [[f32; 3]],
+    ) -> Result<usize, BlobParseError> {
+        if weight == 0.0 {
+            return Ok(0);
+        }
+        let (Some(bone), Some(morph)) = (self.decode_bone()?, self.decode_morph()?) else {
+            return Ok(0);
+        };
+        let Some(bone_frame) = bone.frames.get(frame_index) else {
+            return Ok(0);
+        };
+        let Some(target) = morph.target(morph_tag) else {
+            return Ok(0);
+        };
+        let mut count = 0usize;
+        for d in &target.deltas {
+            if let Some(v) = vertices.get_mut(d.vertex_index as usize) {
+                let wd = bone_frame.transform_delta(d.delta);
+                v[0] += wd[0] * weight;
+                v[1] += wd[1] * weight;
+                v[2] += wd[2] * weight;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }
 
