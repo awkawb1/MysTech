@@ -1,0 +1,8 @@
+[package]
+name = "anox-gfx"
+version = "0.1.0"
+edition = "2021"
+description = "Decoders for Anachronox's 2D UI, font, and sprite formats: ZSoft .pcx images and IDS2 .sp2 sprites (GRAPHICS.dat, GAMEFLOW.dat, SPRITES.dat)"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
