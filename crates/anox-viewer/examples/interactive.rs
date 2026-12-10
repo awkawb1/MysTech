@@ -74,7 +74,12 @@
 //! live window and saves representative keyframes in `--out-dir`.
 //!
 //! In default walking mode, press `E` when near an NPC to talk and step
-//! through their `.ape` dialogue lines (`Esc` closes dialogue).
+//! through their `.ape` dialogue lines (`Esc` closes dialogue), or press
+//! `Tab` / `M` to open the 5-tab **Fatima Life Cursor** menu (Party, Quests,
+//! MysTech, Items from `OBJECTS.dat`, and Lore Glossary from `GAMEFLOW.dat ::
+//! fatima\glossary*.txt`; `[1]`–`[5]`/`Left`/`Right` switch tabs, `Up`/`Down`
+//! scroll, `Esc`/`Tab` resumes exploration). `--menu-demo` opens the Fatima
+//! menu over populated `zordos.bsp` and saves `menu-0-fatima.png` in `--out-dir`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -992,6 +997,7 @@ fn main() {
     let mut battle_demo = false;
     let mut cine_script: Option<String> = None;
     let mut cine_demo = false;
+    let mut menu_demo = false;
     let mut noclip = false;
     let mut out_dir = ".".to_string();
 
@@ -1008,6 +1014,7 @@ fn main() {
             "--battle-demo" => battle_demo = true,
             "--cine" => cine_script = Some(args.next().expect("--cine needs a SCRIPTS.dat .s entry name")),
             "--cine-demo" => cine_demo = true,
+            "--menu-demo" => menu_demo = true,
             "--noclip" => noclip = true,
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
@@ -1017,7 +1024,7 @@ fn main() {
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
     let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine {
+    if is_battle || is_cine || menu_demo {
         populate = true;
     }
 
@@ -1058,6 +1065,9 @@ fn main() {
         run_cine(scene, cine, hud, renderer, window, event_loop, cine_demo, &out_dir);
     } else if let Some(battle) = battle_state {
         run_battle(scene, battle, hud, renderer, window, event_loop, &data_dir, battle_demo, &out_dir);
+    } else if menu_demo {
+        let menu_data = load_fatima_menu(&data_dir);
+        run_menu_demo(scene, hud, menu_data, renderer, window, event_loop, &out_dir);
     } else if dialogue_demo {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
     } else if door_demo {
@@ -1738,9 +1748,12 @@ fn run_walking(
     let mut jump_pressed = false;
     let mut last_frame = Instant::now();
     let mut cursor_grabbed = false;
-    type UiStateKey = (Option<usize>, Option<(usize, usize)>, (u32, u32));
+    let menu_data = load_fatima_menu(&data_dir);
+    let mut menu_open = false;
+    let mut menu_state = FatimaMenuState::default();
+    type UiStateKey = (Option<usize>, Option<(usize, usize)>, Option<(usize, usize)>, (u32, u32));
     let mut active_dialogue: Option<(usize, usize)> = None;
-    let mut last_ui_key: UiStateKey = (None, None, (0, 0));
+    let mut last_ui_key: UiStateKey = (None, None, None, (0, 0));
     const MOUSE_SENS: f32 = 0.0025;
 
     event_loop
@@ -1748,7 +1761,12 @@ fn run_walking(
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
             Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
             Event::WindowEvent { event: WindowEvent::MouseInput { state: ElementState::Pressed, .. }, .. } => {
-                if window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked)).is_ok() {
+                if !menu_open
+                    && window
+                        .set_cursor_grab(CursorGrabMode::Confined)
+                        .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
+                        .is_ok()
+                {
                     window.set_cursor_visible(false);
                     cursor_grabbed = true;
                 }
@@ -1758,6 +1776,36 @@ fn run_walking(
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                if pressed && !repeat && matches!(code, KeyCode::Tab | KeyCode::KeyM) {
+                    menu_open = !menu_open;
+                    if menu_open {
+                        active_dialogue = None;
+                        if cursor_grabbed {
+                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            window.set_cursor_visible(true);
+                            cursor_grabbed = false;
+                        }
+                    }
+                    return;
+                }
+                if menu_open {
+                    if pressed {
+                        match code {
+                            KeyCode::Escape if !repeat => menu_open = false,
+                            KeyCode::Digit1 => menu_state.set_tab(0),
+                            KeyCode::Digit2 => menu_state.set_tab(1),
+                            KeyCode::Digit3 => menu_state.set_tab(2),
+                            KeyCode::Digit4 => menu_state.set_tab(3),
+                            KeyCode::Digit5 => menu_state.set_tab(4),
+                            KeyCode::ArrowLeft | KeyCode::KeyA => menu_state.set_tab((menu_state.tab + 4) % 5),
+                            KeyCode::ArrowRight | KeyCode::KeyD => menu_state.set_tab((menu_state.tab + 1) % 5),
+                            KeyCode::ArrowUp | KeyCode::KeyW => menu_state.move_sel(-1, menu_data.tab_len(menu_state.tab)),
+                            KeyCode::ArrowDown | KeyCode::KeyS => menu_state.move_sel(1, menu_data.tab_len(menu_state.tab)),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
                 match code {
                     KeyCode::KeyW | KeyCode::ArrowUp => keys.forward = pressed,
                     KeyCode::KeyS | KeyCode::ArrowDown => keys.back = pressed,
@@ -1791,7 +1839,7 @@ fn run_walking(
                 }
             }
             Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
-                if cursor_grabbed {
+                if cursor_grabbed && !menu_open {
                     yaw -= delta.0 as f32 * MOUSE_SENS;
                     pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
                 }
@@ -1806,7 +1854,7 @@ fn run_walking(
                 let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
                 let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
                 let mut wish = Vec3::ZERO;
-                if active_dialogue.is_none() {
+                if active_dialogue.is_none() && !menu_open {
                     if keys.forward {
                         wish += forward_flat;
                     }
@@ -1824,7 +1872,7 @@ fn run_walking(
 
                 update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
                 let (new_eye, new_vz, _grounded) =
-                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none(), dt);
+                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none() && !menu_open, dt);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -1838,7 +1886,8 @@ fn run_walking(
                         eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
                         active_dialogue = None;
-                        last_ui_key = (None, None, (0, 0));
+                        menu_open = false;
+                        last_ui_key = (None, None, None, (0, 0));
                         renderer = pollster::block_on(LiveRenderer::new(
                             window.clone(),
                             &new_scene.map_mesh,
@@ -1852,12 +1901,15 @@ fn run_walking(
                     }
                 }
 
-                // Refresh live HUD / NPC prompt / APE dialogue overlay only when state changes.
+                // Refresh live HUD / Fatima menu / NPC prompt / APE dialogue overlay only when state changes.
                 let near = nearest_npc(&scene.npcs, eye, 155.0);
-                let ui_key = (near, active_dialogue, renderer.size());
+                let menu_key = menu_open.then_some((menu_state.tab, menu_state.selected));
+                let ui_key = (near, active_dialogue, menu_key, renderer.size());
                 if ui_key != last_ui_key {
                     let (w, h) = renderer.size();
-                    let ui = if let Some((npc_i, line_i)) = active_dialogue {
+                    let ui = if menu_open {
+                        build_fatima_menu_ui(&hud, &menu_data, &menu_state, w, h)
+                    } else if let Some((npc_i, line_i)) = active_dialogue {
                         if let Some(npc) = scene.npcs.get(npc_i) {
                             let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
                             hud.build_ui(w, h, None, Some((spk, txt, line_i, npc.lines.len())))
@@ -3632,6 +3684,460 @@ fn run_cine(
                 }
 
                 if demo_mode && demo_shot_idx >= demo_shots.len() {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
+        })
+        .expect("event loop");
+}
+
+
+// ---------------------------------------------------------------------
+// Milestone 19: Interactive Fatima Life Cursor Menu (`[Tab]` / `--menu-demo`)
+// ---------------------------------------------------------------------
+
+struct FatimaEntry {
+    title: String,
+    subtitle: String,
+    body: String,
+}
+
+struct FatimaMenuData {
+    tabs: [Vec<FatimaEntry>; 5],
+}
+
+impl FatimaMenuData {
+    const TAB_NAMES: [&'static str; 5] = ["1:PARTY", "2:QUESTS", "3:MYSTECH", "4:ITEMS", "5:GLOSSARY"];
+
+    fn tab_len(&self, tab: usize) -> usize {
+        self.tabs.get(tab).map(|v| v.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Default)]
+struct FatimaMenuState {
+    tab: usize,
+    selected: usize,
+    scroll: usize,
+}
+
+impl FatimaMenuState {
+    fn set_tab(&mut self, tab: usize) {
+        self.tab = tab.min(4);
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    fn move_sel(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.selected = next;
+        const VISIBLE_ROWS: usize = 11;
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - VISIBLE_ROWS;
+        }
+    }
+}
+
+fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
+    let mut party = Vec::new();
+    let mut quests = Vec::new();
+    let mut mystech = Vec::new();
+    let mut items = Vec::new();
+    let mut glossary = Vec::new();
+
+    if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
+        let mut gdb = GdbDatabase::new();
+        let names: Vec<String> = oa
+            .entries()
+            .iter()
+            .filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb"))
+            .map(|e| e.name.clone())
+            .collect();
+        for name in names {
+            if let Ok(bytes) = oa.extract(&name) {
+                let _ = gdb.parse_and_add(name, &bytes);
+            }
+        }
+
+        for o in gdb.npcs() {
+            let cn = o.classname().unwrap_or("character");
+            let col = o.get_str("color").unwrap_or("cyan");
+            let desc = o.desc().unwrap_or("Playable Anachronox party member.");
+            party.push(FatimaEntry {
+                title: o.name.clone(),
+                subtitle: format!("CLASS: {}  |  COLOR: {}", cn.to_ascii_uppercase(), col.to_ascii_uppercase()),
+                body: desc.to_string(),
+            });
+        }
+
+        for o in gdb.quests() {
+            let parent = o.get_str("quest_parent").unwrap_or("MAIN STORYLINE");
+            let desc = o.desc().unwrap_or("Active mission objective.");
+            quests.push(FatimaEntry {
+                title: o.name.clone(),
+                subtitle: format!("QUEST ARC: {}", parent.to_ascii_uppercase()),
+                body: desc.to_string(),
+            });
+        }
+
+        for o in gdb.mystech() {
+            let ty = o.object_type().unwrap_or("mystech");
+            let elem = o.get_str("element").or_else(|| o.get_str("color")).unwrap_or("ARCANE");
+            let desc = o.desc().unwrap_or("Ancient MysTech artifact.");
+            mystech.push(FatimaEntry {
+                title: o.name.clone(),
+                subtitle: format!("TYPE: {}  |  AFFINITY: {}", ty.to_ascii_uppercase(), elem.to_ascii_uppercase()),
+                body: desc.to_string(),
+            });
+        }
+
+        for o in gdb.by_kind(&GdbKind::Object) {
+            let ty = o.object_type().unwrap_or("item");
+            if !matches!(ty.to_ascii_lowercase().as_str(), "weapon" | "item" | "shield" | "aux") {
+                continue;
+            }
+            let price = o.buy_value().unwrap_or(0);
+            let desc = o.desc().unwrap_or("Equipment or consumable.");
+            items.push(FatimaEntry {
+                title: o.name.clone(),
+                subtitle: format!("TYPE: {}  |  PRICE: {price} CREDITS", ty.to_ascii_uppercase()),
+                body: desc.to_string(),
+            });
+        }
+    }
+
+    // Load all 13 GAMEFLOW.dat :: fatima\glossary*.txt files (deduplicating terms cleanly).
+    if let Ok(mut gf) = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat")) {
+        let mut glos_names: Vec<String> = gf
+            .entries()
+            .iter()
+            .filter(|e| {
+                let lc = e.name.to_ascii_lowercase();
+                lc.contains("glossary") && lc.ends_with(".txt")
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        glos_names.sort();
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in glos_names {
+            if let Ok(bytes) = gf.extract(&name) {
+                for entry in anox_ape::parse_glossary(&bytes) {
+                    if seen.insert(entry.term.to_ascii_lowercase()) {
+                        glossary.push(FatimaEntry {
+                            title: entry.term,
+                            subtitle: format!("SOURCE: {}", name.to_ascii_uppercase()),
+                            body: entry.body,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "fatima-menu: loaded {} party, {} quests, {} mystech, {} items, {} glossary entries",
+        party.len(),
+        quests.len(),
+        mystech.len(),
+        items.len(),
+        glossary.len()
+    );
+
+    FatimaMenuData { tabs: [party, quests, mystech, items, glossary] }
+}
+
+fn build_fatima_menu_ui(
+    hud: &HudAssets,
+    data: &FatimaMenuData,
+    state: &FatimaMenuState,
+    width: u32,
+    height: u32,
+) -> Vec<UiBatch> {
+    let mut batches = Vec::new();
+    let full_uv = [0.0, 0.0, 1.0, 1.0];
+    let w = width as f32;
+    let h = height as f32;
+    let cyan = [0.24, 0.88, 0.98, 0.95];
+    let gold = [0.98, 0.85, 0.34, 0.96];
+
+    let mx = 68.0;
+    let my = 48.0;
+    let mw = (w - 136.0).max(760.0);
+    let mh = (h - 96.0).max(480.0);
+
+    let left_w = 340.0;
+    let content_y = my + 114.0;
+    let content_h = mh - 166.0;
+    let right_x = mx + left_w + 18.0;
+    let right_w = mw - left_w - 34.0;
+
+    let mut bg = vec![
+        // Outer translucent Fatima Life Cursor frame
+        UiQuad { x: mx, y: my, w: mw, h: mh, uv: full_uv, color: [0.02, 0.06, 0.11, 0.88] },
+        UiQuad { x: mx, y: my, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: mx, y: my + mh - 2.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: mx, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        UiQuad { x: mx + mw - 2.0, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        // Header strip
+        UiQuad { x: mx + 2.0, y: my + 2.0, w: mw - 4.0, h: 64.0, uv: full_uv, color: [0.05, 0.15, 0.24, 0.90] },
+        UiQuad { x: mx, y: my + 66.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        // Left scrollable entry pane
+        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.82] },
+        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        UiQuad { x: mx + 12.0, y: content_y + content_h - 1.5, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        // Right detail card pane
+        UiQuad { x: right_x, y: content_y, w: right_w, h: content_h, uv: full_uv, color: [0.03, 0.09, 0.15, 0.84] },
+        UiQuad { x: right_x, y: content_y, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        UiQuad { x: right_x, y: content_y + content_h - 1.5, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        // Selected detail title accent bar
+        UiQuad { x: right_x + 14.0, y: content_y + 14.0, w: right_w - 28.0, h: 34.0, uv: full_uv, color: [0.08, 0.28, 0.40, 0.88] },
+        // Footer separator
+        UiQuad { x: mx, y: my + mh - 42.0, w: mw, h: 1.5, uv: full_uv, color: [0.18, 0.62, 0.76, 0.9] },
+    ];
+
+    // 5 Tab buttons
+    let tab_w = (mw - 24.0 - 4.0 * 8.0) / 5.0;
+    for i in 0..5 {
+        let tx = mx + 12.0 + i as f32 * (tab_w + 8.0);
+        let ty = my + 74.0;
+        let active = i == state.tab;
+        bg.push(UiQuad {
+            x: tx,
+            y: ty,
+            w: tab_w,
+            h: 32.0,
+            uv: full_uv,
+            color: if active { [0.10, 0.38, 0.50, 0.94] } else { [0.04, 0.11, 0.18, 0.82] },
+        });
+        if active {
+            bg.push(UiQuad { x: tx, y: ty + 30.0, w: tab_w, h: 2.0, uv: full_uv, color: gold });
+        }
+    }
+
+    // Active selection row highlight in left pane
+    const VISIBLE_ROWS: usize = 11;
+    let items = &data.tabs[state.tab];
+    if !items.is_empty() && state.selected >= state.scroll && state.selected < state.scroll + VISIBLE_ROWS {
+        let vis_row = state.selected - state.scroll;
+        let ry = content_y + 10.0 + vis_row as f32 * 38.0;
+        bg.push(UiQuad {
+            x: mx + 16.0,
+            y: ry,
+            w: left_w - 8.0,
+            h: 32.0,
+            uv: full_uv,
+            color: [0.10, 0.34, 0.46, 0.78],
+        });
+    }
+
+    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+
+    // Fatima's glowing Life Cursor icon in header top-left + active party plaques top-right!
+    if let Some(fatty) = hud.float_icons.first() {
+        batches.push(UiBatch {
+            texture: fatty.clone(),
+            quads: vec![UiQuad { x: mx + 14.0, y: my + 10.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+        });
+    }
+    for i in 0..3 {
+        if let Some(Some(tex)) = hud.party_plaques.get(i) {
+            let px = mx + mw - 24.0 - (3 - i) as f32 * 74.0;
+            batches.push(UiBatch {
+                texture: tex.clone(),
+                quads: vec![UiQuad { x: px, y: my + 11.0, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+            });
+        }
+    }
+
+    // Bitmap font text (fonts\anox12new.pcx)
+    if let Some(ref font_tex) = hud.font {
+        let grid = FontGrid::default();
+        let mut tq = Vec::new();
+
+        tq.extend(build_text_quads(
+            "FATIMA LIFE CURSOR  //  ANACHRONOX PERSONAL ASSISTANT",
+            mx + 74.0,
+            my + 16.0,
+            19.0,
+            19.0,
+            13.0,
+            22.0,
+            mw - 320.0,
+            [0.42, 0.96, 1.0, 1.0],
+            grid,
+        ));
+        let counts = format!(
+            "PARTY: {}   QUESTS: {}   MYSTECH: {}   ITEMS: {}   GLOSSARY: {}",
+            data.tabs[0].len(),
+            data.tabs[1].len(),
+            data.tabs[2].len(),
+            data.tabs[3].len(),
+            data.tabs[4].len()
+        );
+        tq.extend(build_text_quads(&counts, mx + 74.0, my + 42.0, 14.5, 14.5, 10.0, 16.0, mw - 320.0, [0.80, 0.90, 0.96, 0.92], grid));
+
+        for (i, label) in FatimaMenuData::TAB_NAMES.iter().enumerate() {
+            let tx = mx + 12.0 + i as f32 * (tab_w + 8.0);
+            let ty = my + 82.0;
+            let col = if i == state.tab { gold } else { [0.78, 0.90, 0.96, 0.90] };
+            tq.extend(build_text_quads(label, tx + 16.0, ty, 16.0, 16.0, 11.4, 18.0, tab_w - 20.0, col, grid));
+        }
+
+        for (row, entry) in items.iter().skip(state.scroll).take(VISIBLE_ROWS).enumerate() {
+            let abs_i = state.scroll + row;
+            let ry = content_y + 18.0 + row as f32 * 38.0;
+            let prefix = if abs_i == state.selected { "> " } else { "  " };
+            let mut label = format!("{prefix}{}", entry.title.to_ascii_uppercase());
+            if label.len() > 26 {
+                label.truncate(26);
+            }
+            let col = if abs_i == state.selected { [1.0, 0.98, 0.85, 1.0] } else { [0.82, 0.92, 0.98, 0.92] };
+            tq.extend(build_text_quads(&label, mx + 22.0, ry, 15.5, 15.5, 10.8, 18.0, left_w - 22.0, col, grid));
+        }
+
+        if let Some(sel) = items.get(state.selected) {
+            tq.extend(build_text_quads(
+                &sel.title.to_ascii_uppercase(),
+                right_x + 24.0,
+                content_y + 22.0,
+                20.0,
+                20.0,
+                14.0,
+                24.0,
+                right_w - 48.0,
+                [0.45, 0.98, 1.0, 1.0],
+                grid,
+            ));
+            tq.extend(build_text_quads(
+                &sel.subtitle,
+                right_x + 24.0,
+                content_y + 62.0,
+                15.0,
+                15.0,
+                10.5,
+                18.0,
+                right_w - 48.0,
+                gold,
+                grid,
+            ));
+            tq.extend(build_text_quads(
+                &sel.body,
+                right_x + 24.0,
+                content_y + 98.0,
+                18.5,
+                18.5,
+                12.6,
+                25.0,
+                right_w - 48.0,
+                [0.94, 0.97, 1.0, 1.0],
+                grid,
+            ));
+        }
+
+        let footer = "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME";
+        tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.5, 15.5, 11.0, 18.0, mw - 40.0, gold, grid));
+        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+    }
+
+    batches
+}
+
+fn run_menu_demo(
+    scene: Scene,
+    hud: HudAssets,
+    menu_data: FatimaMenuData,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    out_dir: &str,
+) {
+    let out_dir = out_dir.to_string();
+    // Pick an open floor vantage inside Zordo's Gun Shop facing the neon weapon cases.
+    let waypoints = pick_waypoints(&scene.bsp, 2);
+    let eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let look_target = if waypoints.len() > 1 {
+        waypoints[1] + Vec3::new(0.0, 0.0, 40.0)
+    } else {
+        eye + Vec3::X * 120.0
+    };
+
+    // Open on Tab 4 (GLOSSARY) with "Doohan, Fatima" highlighted!
+    let mut state = FatimaMenuState::default();
+    state.set_tab(4);
+    if let Some(idx) = menu_data.tabs[4]
+        .iter()
+        .position(|e| e.title.to_ascii_lowercase().contains("fatima"))
+    {
+        state.move_sel(idx as isize, menu_data.tabs[4].len());
+    }
+
+    let mut ticks = 0u32;
+    let mut saved = false;
+    let mut last_size = (0u32, 0u32);
+
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
+            Event::AboutToWait => {
+                ticks += 1;
+                let cur_size = renderer.size();
+                if cur_size != last_size {
+                    let ui = build_fatima_menu_ui(&hud, &menu_data, &state, cur_size.0, cur_size.1);
+                    renderer.set_ui(&ui);
+                    last_size = cur_size;
+                }
+
+                let view = Mat4::look_at_rh(eye, look_target, Vec3::Z);
+                let proj = Mat4::perspective_rh(72f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let sz = window.inner_size();
+                            renderer.resize(sz.width, sz.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if !saved && ticks >= 4 {
+                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &state, WIDTH, HEIGHT);
+                    let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_vp = shot_proj * view;
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &[],
+                        &shot_ui,
+                        shot_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/menu-0-fatima.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!("menu-demo: wrote {path} (tab={}, selected={})", state.tab, state.selected);
+                    saved = true;
+                }
+
+                if saved || ticks > 30 {
                     elwt.exit();
                 } else {
                     window.request_redraw();
