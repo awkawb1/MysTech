@@ -61,9 +61,16 @@ anox-adat   (ADAT archive container — everything else lives inside one of thes
   ├─ anox-md2    (.md2 models, inside MODELS.dat)
   ├─ anox-mda    (.mda model-attachment/skin-profile scripts, inside MODELS.dat)
   ├─ anox-entity (entity.dat classname-to-model table, inside MODELS.dat)
+  ├─ anox-gdb    (.gdb RPG object database, inside OBJECTS.dat)
+  ├─ anox-script (Cinemachronox .s scene/cinematic scripts, inside SCRIPTS.dat)
+  ├─ anox-apd    (APD1 .apd particle definitions & simulation, inside PARTICLES.dat)
+  ├─ anox-sound  (.lip lip-sync, .scn dialogue descriptors, .wav PCM audio, inside SOUND.dat)
+  ├─ anox-battle (.bed tactical battle encounters & ai\*.txt combat AI, inside BATTLE.dat)
+  ├─ anox-gfx    (.pcx UI/font images & IDS2 .sp2 sprites, across GRAPHICS/GAMEFLOW/SPRITES.dat)
   ├─ anox-atd    (.atd procedural-texture defs, across MODELS/TEXTURES/GAMEFLOW/GRAPHICS.dat)
+  ├─ anox-ape    (.ape dialogue/script files, inside GAMEFLOW.dat and BATTLE.dat)
   └─ anox-ctc    (.ctc / SMDL models, inside MODELS.dat)
-anox-viewer   (wgpu renderer; depends on anox-adat + anox-atd + anox-bsp + anox-ctc + anox-md2 + anox-mda + anox-entity)
+anox-viewer   (wgpu renderer; depends on anox-adat + anox-apd + anox-atd + anox-bsp + anox-ctc + anox-entity + anox-gfx + anox-md2 + anox-mda)
 ```
 
 Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't depend on `anox-adat` in the library itself (only as a `dev-dependency`, to pull real bytes for fixtures/tests). Callers are expected to extract bytes via `AdatArchive::extract` themselves and hand them to `parse`. This keeps each crate testable/usable independently of the container format.
@@ -88,6 +95,37 @@ Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't 
 
 `entity.dat` inside `MODELS.dat` is Anachronox's master entity definition table (2,089 entries; distinct from `OBJECTS.dat`'s `.gdb` RPG database). `EntityTable::parse(&[u8])` handles Windows-1252 bytes, `;` comments, standard 24-field and shorter 20-/18-field records, and resolves BSP entity `classname`s (case-insensitively) to model paths (`.md2`, `.mda`, `.mda!<PROFILE>`, `.ctc`), default `scale`, bounding boxes, and flags.
 
+### anox-gdb — RPG object database (`OBJECTS.dat`)
+
+`.gdb` entries inside `OBJECTS.dat` (107 files, 904 globally unique objects, 5,745 typed fields) define Anachronox's RPG gameplay data: `#object` (weapons, items, aux, shield cells, battle skills, chests, money, bugs, worldskill items, `Global_Default_Values`), `#quest` (quests & `quest_parent`-linked sub-quests), `#monster` (enemies/bosses), `#level` (encounter/balance configs), `#mystech` (MysTech devices & Elementor hosts), and `#npc` (the 7 playable party members). `GdbFile::parse(&[u8])` decodes Windows-1252 (`0xF1` = `ñ`, `0x92` = `’`), strips `//` and `/* ... */` comments, parses typed `string`/`int`/`float`/`file` fields while handling retail quirks (7 strings with unescaped inner `"` quotes, `monsters\snow_snake.gdb:7`'s `10.0'` float typo, and 4 duplicate-field objects), and `GdbDatabase` indexes all files with O(1) case-insensitive lookup.
+
+### anox-script — Cinemachronox scene/cinematic scripts (`SCRIPTS.dat`)
+
+`.s` entries inside `SCRIPTS.dat` (1,617 files: 1,616 pure-ASCII Cinemachronox Version 3 scripts across `v15`–`v18` plus 1 plain command list `battle\codebattlesounds.s`) drive Anachronox's cutscenes, ambient NPC/creature paths (`ambi_*.s`), and battle choreography. `ScriptFile::parse(&[u8])` / `CineScript::parse(&[u8])` decode `cineid`, `interrupt`, `block`s, actor track groups (`v15`–`v17`: 4 tracks; `v18`: 5 tracks adding `Scale3D`), the 3 trailing global tracks (`Global Cmd`, `FOV`, `Director`), and all 6 typed node payloads (`Cubic3D`, `Roll`, `Command`, `Focus`, `Fov`, `Scale3D`), handling the 69 retail `declared_count` header mismatches. `CinePath::sample_vec3` / `sample_scalar` / `sample_focus` evaluate velocity-scaled cubic Hermite splines and step-held target tracks directly.
+
+### anox-apd — `APD1` particle definitions & simulation (`PARTICLES.dat`)
+
+`.apd` entries inside `PARTICLES.dat` (854 `.apd` files + 1 extensionless `APD1` file `lee\untitled1`, alongside 141 `.png` sprites; 1,475 generators total) define Anachronox's multi-layer particle effects (triggered from Cinemachronox scripts via `np=`/`npsimple=`). `ApdFile::parse(&[u8])` parses all 23 retail keys and C-style octal/hex/decimal integers (`genaccel`, `genblend` OpenGL blend pairs, `gendepth`, `gennorm`, `genresist`, `gentexture`, `genvol`, and millisecond keyframe curves `alpha`/`color`/`radius`/`texture`/`flow`/`burst`/`initvel`/`angle`), and `ApdFile::sample_particles` deterministically simulates live `ParticleInstance`s with zero external dependencies.
+
+### anox-sound — lip-sync, dialogue descriptors & WAV audio (`SOUND.dat`)
+
+Covers 3,557/3,570 entries in `SOUND.dat`:
+- `LipTrack::parse(&[u8])` decodes all 682 Magpie Pro 30-FPS `.lip` CSV tracks (71,658 keyframes; handles `Frame#,Mouth`, `Frame#,mouth`, and 3-column `Frame#,eyes,Mouth` including sparse frame tables like `sockg.lip`) with step-hold `viseme_at_frame`/`viseme_at_time` and 1-to-1 `Viseme::ctc_morph_name()` mapping (`1_Mouth_A`..`1_Mouth_I`, `1_MouthClosed`).
+- `SoundScene::parse(&[u8])` decodes all 943 `.scn` voiced-dialogue descriptors (`soundfile=` + `actor1`/`actor2` `.lip` stems — NOT soundscapes).
+- `WavAudio::parse(&[u8])` decodes all 1,932 uncompressed RIFF/WAVE PCM `.wav` files (8-bit/16-bit, mono/stereo, 4,079.5 total audio seconds) into `samples_i16()`/`samples_f32()` with zero external dependencies.
+
+### anox-battle — battle encounters & combat AI (`BATTLE.dat`)
+
+Covers all combat data in `BATTLE.dat` (paired with `anox-ape` for the 38 `.ape` battle scripts; the 3 `vssver.scc` entries are Visual SourceSafe metadata):
+- `BattleEncounter::parse(&[u8])` decodes all 185 `.bed` + 2 `.bed_old` encounter files (187 `info_battle_manager` arena cameras, 1,197 `info_battle_posp` tactical grid nodes with `alisttext` adjacency edges, and 499 monster spawns referencing `anox-gdb` `#monster` names; handles the `// START OF BATTLE FILE{` inline-brace quirk in `bricksc0.bed`/`routubes23.bed`/`.bed_old`).
+- `AiScript::parse(&[u8])` decodes all 93 `ai\*.txt` Windows-1252 combat AI decision-tree scripts (270 top-level rules, nested boss condition blocks, 479 weighted actions across 13 verbs).
+
+### anox-gfx — 2D UI, fonts & sprites (`GRAPHICS.dat`, `GAMEFLOW.dat`, `SPRITES.dat`)
+
+Zero-dependency decoders for Anachronox's 2D graphics formats:
+- `PcxImage::parse(&[u8])` decodes all 828/828 retail ZSoft `.pcx` v5 RLE files across `GRAPHICS.dat` (291) and `GAMEFLOW.dat` (537) — both 8-bit palettized (807 files, with `to_rgba8_color_key(255)` for Quake II/Anachronox font/icon transparency) and 24-bit planar RGB (21 files, handling odd-width `bytes_per_line` padding).
+- `Sp2Sprite::parse(&[u8])` decodes all 5/5 `IDS2` v2 `.sp2` sprite sheets in `GRAPHICS.dat` (handling the trailing 80-byte all-zero padding struct present on all 5 files) and `FontGrid` computes 16×16 ASCII glyph UVs for sheets like `fonts\anox12new.pcx`.
+
 ### anox-mda / anox-atd — small text formats, also in MODELS.dat
 
 `.mda` (138 files) is a nested-block scripting language (`basemodel`/`headtri` plus Quake III-`.shader`-style `profile { skin { pass { ... } } }` blocks) that attaches head meshes and alternate skin profiles to a base `.md2`. It also decodes a custom base64-like "armor" encoding (`$ANIP`/`$BONE`/`$MRPH`/`$TEST`-prefixed blobs, 153 of them across 54 files) used for skeletal/morph data — see `EncodedBlob::decode`.
@@ -111,9 +149,9 @@ Both a headless (no window) wgpu renderer and a live windowed (`winit` + `wgpu::
 - `load_map_entities` + `entity_transform` resolve all `.md2`, `.mda`, and `.ctc` entities in a BSP via `anox-entity` and `anox-mda` skin profiles into `SceneModel` instances (respecting `origin`, Quake II `angle`/`angles`, `scale`, and additive `rgb` lighting bias), caching shared meshes and textures.
 - `place_on_floor` — an `.md2`'s local mesh pivot is not guaranteed to be at its own base; this aligns a model's lowest vertex to a target origin instead of translating its raw pivot there (confirmed necessary: a bare translation buried a real model underground, invisible behind the floor's depth buffer).
 - `find_vantage(bsp, target, min_distance)` — finds a camera eye position near `target` that's genuinely open space (via `BspFile::leaf_at`) with a clear sightline back to it, biased toward at least `min_distance` away so the object being framed isn't bigger than the gap to the nearest wall. A blind fixed-offset camera is not reliable — it has landed inside solid geometry in practice.
-- `render_headless`/`render_headless_textured`/`render_headless_scene`/`render_headless_models`/`render_headless_models_with_sky`/`render_headless_models_with_sky_and_doors` (and `try_`-prefixed non-panicking variants) render to an off-screen texture and read back RGBA8 — no window/surface/`winit` involved. `LiveRenderer` (`render` / `render_with_doors`) drives a live `wgpu::Surface` with per-face PVS culling and backface culling.
+- `render_headless`/`render_headless_textured`/`render_headless_scene`/`render_headless_models`/`render_headless_models_with_sky`/`render_headless_models_with_sky_and_doors`/`render_headless_models_with_sky_doors_and_particles`/`render_headless_models_with_sky_doors_particles_and_ui` (and `try_`-prefixed non-panicking variants) render to an off-screen texture and read back RGBA8 — no window/surface/`winit` involved. `build_particle_batches` + `load_particle_texture` / `default_particle_texture` turn `anox-apd` `ParticleInstance`s into depth-tested additive (`GL_SRC_ALPHA, GL_ONE`) and alpha-blended billboard batches; `UiQuad`/`UiBatch`/`decode_pcx_texture`/`build_text_quads` composite 2D HUD, `.pcx` fonts/icons, and APE dialogue overlays in Pass 5. `LiveRenderer` (`render` / `render_with_doors` / `set_particles` / `set_ui` / `set_model_transform` / `set_model_tint` / `update_model_vertices` / `size`) drives a live `wgpu::Surface` with per-face PVS culling, backface culling, live Pass 4 `.apd` particles, dynamic per-model transforms/tints/vertex streaming, and persistent Pass 5 2D HUD overlays.
 
-`examples/render_headless.rs` is the off-screen screenshot entry point (bare `.bsp`, textured/populated map, isolated `.md2`/`.ctc` via `--model-only`, `--place <model@x,y,z,yaw>`, `--frame N`, `--closeup`, `--eye`, `--look-at`). `examples/interactive.rs` is the live windowed viewer with real Quake-style walking physics (`BspFile::trace_box`, gravity, slide-move, Quake II step-up, solid animated doors, `trigger_changelevel` map loading), `--noclip` free-fly, `--flythrough` (with whisker obstacle avoidance), and `--door-demo` (automated closed/open door verification). Read their module docs for exact flags.
+`examples/render_headless.rs` is the off-screen screenshot entry point (bare `.bsp`, textured/populated map, isolated `.md2`/`.ctc` via `--model-only`, `--place <model@x,y,z,yaw>`, `--particle <apd@x,y,z[,t]>`, `--hud-demo`, `--frame N`, `--closeup`, `--eye`, `--look-at`). `examples/interactive.rs` is the live windowed viewer with real Quake-style walking physics (`BspFile::trace_box`, gravity, slide-move, Quake II step-up, solid animated doors, `trigger_changelevel` map loading), live `playerparty.gdb` HUD + proximity `E`-to-talk NPC interaction (`GAMEFLOW.dat` `.ape` dialogue), playable turn-based tactical battle mode (`--battle <bed>` / `--battle-demo` using `anox-battle` `.bed`/`ai\*.txt`, `anox-gdb` `#monster`, live `.apd` MysTech VFX), live Cinemachronox cutscene director (`--cine <script.s>` / `--cine-demo` using `anox-script`, `anox-apd`, and `anox-sound` 30-FPS `.lip` → `.ctc` 3D lip-sync), `--noclip` free-fly, `--flythrough` (with whisker obstacle avoidance), `--door-demo`, and `--dialogue-demo`. Read their module docs for exact flags.
 
 ## Fixtures
 

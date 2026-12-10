@@ -243,6 +243,117 @@ entries once they're no longer relevant.
   against `leaf_at`/`CONTENTS_SOLID` and ruled out before looking
   elsewhere, following this project's established "verify, don't assume"
   discipline even under time pressure to just try something.
+- **anox-gfx (`GRAPHICS.dat`, `GAMEFLOW.dat`, `SPRITES.dat`) full-corpus
+  findings (828 `.pcx` + 5 `.sp2`)**:
+  1. **`.pcx` (828/828)**: 807 are 8-bit palettized (`planes=1`, trailing
+     `0x0C` + 768-byte VGA palette; font/icon sheets such as
+     `fonts\anox12new.pcx` and `icon_player_boots.pcx` use palette index
+     `255` as the transparent color key, matching Quake II) and 21 are 24-bit
+     planar RGB (`planes=3`, `pal=0`, with even-padded `bytes_per_line`, e.g.
+     `291x206` with `bpl=292` in `fonts\bigfont1.pcx`).
+  2. **`.sp2` (5/5 in `GRAPHICS.dat`)**: vanilla id Tech 2 `IDS2` v2
+     (`12-byte header` + `num_frames * 80-byte dsprframe_t`) followed by an
+     extra 80-byte all-zero trailing padding record (`12 + (num_frames + 1) *
+     80`) from the C `dsprframe_t frames[1]` struct sizing off-by-one.
+- **anox-battle (`BATTLE.dat` `.bed` / `ai\*.txt` / `.ape` / `.scc`)
+  full-corpus findings (100% covered)**:
+  1. **`.bed` / `.bed_old` (187/187)**: Quake-entity-style `{ "key" "value" }`
+     files (`info_battle_manager`, `info_battle_posp` with `alisttext` edges
+     `|<uid>*<no|seq>`, and monster spawns using `OBJECTS.dat` `#monster`
+     names). Two `.bed` files (`bricksc0.bed`, `routubes23.bed`) and both
+     `.bed_old` backups glue the opening `{` onto `// START OF BATTLE FILE{`.
+  2. **`ai\*.txt` (93/93)**: recursive condition-block AI DSL (boss scripts
+     like `rictus.txt`, `wimpa.txt`, `left_detta_mechanic.txt` nest condition
+     blocks inside outer blocks); `ai\hive_queen.txt` contains one
+     Windows-1252 `0x92` byte in a comment.
+  3. **`BATTLE.dat` `.ape` (38/38)**: confirmed identical format to
+     `GAMEFLOW.dat` (`anox-ape` validates 38/38, 3,211 strings, 0 problems).
+  4. **`.scc` (3 files)**: `vssver.scc` (`34 12 01 00`) — Microsoft Visual
+     SourceSafe metadata accidentally packed into `BATTLE.dat`.
+- **anox-sound (`SOUND.dat` `.lip`/`.scn`/`.wav`) full-corpus findings
+  (3,557/3,557 validated)**:
+  1. **`.scn` files (943/943) are voiced-dialogue descriptors, NOT
+     soundscapes**: every `.scn` contains `soundfile=<audio>` plus optional
+     `actor1=` (691) and `actor2=` (1: `dialog\boots\sock.scn`) pointing to
+     Magpie `.lip` tracks.
+  2. **`.lip` files (682/682, 71,658 keyframes) are 30-FPS Magpie Pro CSV
+     tables** (`FramesPerSecond=30.000000` confirmed from `paco_impaco.mgp`).
+     Two files (`sockb.lip`, `sockg.lip`) have a 3-column `Frame#,eyes,Mouth`
+     header and `sockg.lip` uses **sparse** non-contiguous frame numbers
+     (`0, 135, 136, 139, ...`), requiring binary-search step-hold lookup.
+     All 11 observed viseme tokens (`<none>`, `closed`, `A`..`I`) map 1-to-1
+     to `.ctc` character morph targets (`1_Mouth_A`..`1_Mouth_I`,
+     `1_MouthClosed`).
+  3. **`.wav` files (1,932/1,932)**: 100% uncompressed PCM (`format_tag == 1`,
+     8-bit or 16-bit, mono or stereo, 11025/22050/44100 Hz, 4,079.5s total).
+- **anox-apd (`PARTICLES.dat` `APD1` particles) full-corpus findings
+  (855/855 files, 1,475 generators)**:
+  1. All 854 `.apd` files plus extensionless `lee\untitled1` begin with
+     `APD1`, are pure ASCII (0 non-ASCII bytes), use exactly 23 keys, and
+     have `0x00000000` flags on every track keyframe.
+  2. All 259 custom `genblend` entries are `0x0302 : 0x0303` (`GL_SRC_ALPHA,
+     GL_ONE_MINUS_SRC_ALPHA`); omitting `genblend` (1,216 generators)
+     defaults to additive `GL_SRC_ALPHA, GL_ONE` glow.
+  3. 1,282/1,291 `gentexture` refs resolve directly to `.png` files inside
+     `PARTICLES.dat` (the remaining 9 are 8 artist scratch paths + 1 `.atd`
+     in `MODELS.dat`); omitting `gentexture` uses a radial soft-glow sprite.
+  4. BSP `spew` (193) and `func_particle` (18) entities use an older
+     64-digit packed `"message"` format, whereas `.apd` emitters are spawned
+     from Cinemachronox `.s` scripts via `np=`/`npsimple=` (626 ambient hits).
+- **anox-script (`SCRIPTS.dat` Cinemachronox `.s` scripts) full-corpus
+  findings (1,617/1,617 files, 566,558 paths, 211,722 nodes)**:
+  1. **1,616 / 1,617 files** are pure-ASCII Cinemachronox Version 3 scripts
+     (`v15`: 1 file / 203 paths, `v16`: 24 files / 203 paths, `v17`: 2 files /
+     283 paths, `v18`: 1,589 files / 353 paths adding `Scale3D` tracks); the
+     single outlier `battle\codebattlesounds.s` (197 lines) is a plain
+     `soundonce=<wav>` precache list (`ScriptFile::CommandList`).
+  2. **Velocity-scaled Hermite tangents**: arithmetic cross-checks on
+     consecutive `Cubic3D` keyframes in `ambi_baltown.s` confirmed that
+     stored tangent vectors are velocities in units/sec (`dP/dt`), so cubic
+     Hermite evaluation multiplies `m0`/`m1` by segment `dt`.
+  3. **69 retail paths have mismatched `declared_count` headers** (e.g.
+     `ambi_commiteon.s` path 18 declares 1 with 0 nodes; `limbus_scene86a_*.s`
+     paths 300/303/304 declare 0 with 1–3 nodes); the parser stores
+     `declared_count` verbatim and reads all actual `node:` lines until the
+     next `path:`/`block:`/EOF.
+  4. **Opaque fields**: exact bit meanings of `block.flags`, `path.flags`,
+     `node.flags`, and `Cubic3D`/`Scale3D`'s scalar `param` float are
+     preserved verbatim and not yet decoded into named bitflags.
+- **anox-gdb (`OBJECTS.dat` `.gdb` RPG database) full-corpus quirks
+  (107/107 files, 904 objects, 5,745 fields)**:
+  1. **Windows-1252 bytes (11 occurrences)**: `0xF1` (`ñ`, `"El Puño"`) in
+     `item.gdb` / `playerparty.gdb` and `0x92` (`’`, right single quotation
+     mark — Windows-1252, NOT ISO-8859-1!) in `quest.gdb`.
+  2. **7 strings with unescaped inner `"` quotes** (`item.gdb:221` and 6
+     entries in `quest.gdb`), plus inline trailing `//` comments with zero
+     whitespace after the closing `"` (`quest.gdb:1123`). Zero retail
+     `string`/`file` values contain backslashes or `//`, so stripping any
+     trailing `//` with no `"` after it and slicing from first `"` to last
+     `"` handles all 3,960 string/file fields cleanly.
+  3. **Single stray-apostrophe float typo**: `monsters\snow_snake.gdb:7`
+     has `wisdom float 10.0'` (accepted as `10.0` by C `atof`).
+  4. **4 files use multi-line `/* ... */` block comments** (`battleskills.gdb`,
+     `levels.gdb`, `shieldcell.gdb`, `weapon.gdb`), and **4 objects repeat a
+     field name** (`LaserArray.attack_type`, `Beat Does Not Work.quest_parent`,
+     `Head Detta Goon.level_adjust`, `Rictus.color`); `GdbObject::fields`
+     preserves duplicates in source order while `get()` returns the last
+     override. All 904 object names are globally unique even
+     case-insensitively.
+- **Milestone 17 (`--cine` / `--cine-demo`) Cinemachronox director & lip-sync findings**:
+  1. **`The Director` and `Focus` target integers are 0-based actor group indices** (`block.group(target)`): confirmed in `bricksd_intro.s` where `The Director` = `2` selects `path:10:Camera 1` (`groups[2]`) and `Focus control 3` = `3` selects `path:15:Cam 1 Focus` (`groups[3]`), while `Boots Path` (`groups[0]`) focuses on `1` (`path:5:F`, `groups[1]`).
+  2. **Cinemachronox `FOV` is horizontal FOV** (e.g. `90.0°` -> `69.72°` zoom), so converting to vertical FOV (`2 * atan(tan(hfov/2) / aspect)`) matches wgpu's vertical-FOV `Mat4::perspective_rh`.
+  3. **Dynamic `.mda` cutscene actors need `!PROFILE` skin lookup**: `npc_hma` (`hma.mda!HMAA`), `npc_hmc` (`hma.mda!HMCC`), and `ob_automap` (`automap.mda`) rely on `.mda` `profile -> skin -> pass -> map` textures rather than embedded `.md2` skin strings (caught visually as white silhouettes before adding `.mda` profile resolution).
+- **Milestone 16 (`--battle` / `--battle-demo`) tactical combat facing finding**:
+  skinned `.ctc` character models (`grumpos\boots.ctc`, `stiletto\stiletto.ctc`,
+  `grumpos\grumpos.ctc`) face local `+Y` (unlike Quake II / `.md2` models
+  like `models/monsters/drugpusher.md2` which face local `+X`), so aiming a
+  `.ctc` combatant toward a world-space yaw `yaw_deg` requires a `-90°` yaw
+  offset (`yaw_deg - 90.0`). Visually caught and verified on `bricksd.bsp`
+  (`bricksd\bricksd1\bricksd1.bed`).
+- **Milestone 15 (`--dialogue-demo`) live NPC interaction & HUD layout findings**:
+  1. **BSP NPC identity uses `"targetname"`, not just `classname`**: generic NPC models in `zordos.bsp` (`npc_hmi`, `npc_bmc`, `npc_hmm`, `npc_hki`) carry character names in `"targetname"` (`herman`, `jeje`, `shasta`, `ziricon`) and facing yaw in `"angle"`. Matching `GAMEFLOW.dat :: <map>.ape` speakers against both `targetname` and `classname` suffix and approaching from `angle` frames each NPC face-on with their real lines.
+  2. **Shop counter LOS**: testing line-of-sight to `npc_zordo` with the full player collision box (`PLAYER_MINS..PLAYER_MAXS`) got blocked by his waist-high gun-shop counter; tracing a thin eye-level box (`[-2,-2,-2]..[2,2,2]`) sees cleanly over the counter while still rejecting walls/pillars.
+  3. **Wayland live window resize vs. fixed-size screenshot**: on a tiling Wayland compositor the live `winit` window may resize from `1280×720`, so `--dialogue-demo` builds the saved screenshot's `UiBatch`es and projection matrix at `WIDTH×HEIGHT` (`1280×720`) rather than reusing the live window's resized `(w, h)`.
 - **Milestone 12 door traversal (`--door-demo`) failed `crossed_doorway` on
   both `ballotine.bsp` and `onegatestn.bsp` even at `open_fraction == 1.0`
   — two distinct real physics/geometry causes**:
@@ -356,9 +467,9 @@ entries once they're no longer relevant.
   detects a block's end heuristically (next occurrence of a
   non-empty/non-empty/`"left"`-or-`"right"` triple) rather than from a
   confirmed count - this works on every sampled file but isn't proven
-  universal; (4) whether the 38 `.ape` files inside `BATTLE.dat` (as
-  opposed to the 137 in `GAMEFLOW.dat`, which is all that was checked)
-  use the identical format was not investigated. Checked against the
+  universal; (4) `BATTLE.dat`'s 38 `.ape` files are now confirmed to share
+  the identical format (`anox-ape`'s `validate` passes 38/38 with 3,211
+  strings and 0 problems). Checked against the
   still-open `.mda` head-attachment mystery (see below) on the chance
   dialogue data referenced a separate head model somewhere: it doesn't -
   `.ape`'s `picture` field is a flat 2D UI portrait texture (`.pcx`), not
@@ -513,7 +624,7 @@ entries once they're no longer relevant.
 ## Design decisions worth remembering
 
 - One crate per file format (`anox-adat`, `anox-bsp`, `anox-md2`,
-  `anox-mda`, `anox-entity`, `anox-atd`, `anox-ctc`), each taking raw `&[u8]`/`&str`
+  `anox-mda`, `anox-entity`, `anox-gdb`, `anox-script`, `anox-apd`, `anox-sound`, `anox-battle`, `anox-gfx`, `anox-atd`, `anox-ape`, `anox-ctc`), each taking raw `&[u8]`/`&str`
   rather than depending on `anox-adat` in the library itself - keeps
   every format crate testable/usable independently of the container
   format, and callers (`anox-viewer`, future game logic) decide how to
@@ -538,7 +649,16 @@ entries once they're no longer relevant.
   animation sequence playback + bind-space morph blending, `10-` live
   interactive windowed viewer with PVS + backface culling, `11-` real
   Quake-style walking physics with `trace_box` collision, `12-` paired
-  solid `func_door` closed/open animation and walk-through in `ballotine.bsp`)
+  solid `func_door` closed/open animation and walk-through in `ballotine.bsp`,
+  `13-` additive & alpha-blended `APD1` billboard particle emitters inside
+  populated Zordo's Gun Shop, `14-` 2D HUD plaques, `.pcx` icons/font,
+  floating toolbar, and live `zordos.ape` dialogue overlay over the 3D scene,
+  `15-` live interactive windowed viewer HUD + Zordo proximity APE dialogue
+  verified via `--dialogue-demo`, `16-` live playable tactical turn-based
+  battle arena in `bricksd.bsp` with `BATTLE.dat` `bricksd1.bed`, `OBJECTS.dat`
+  Gorian Drug Runners, skinned `.ctc` party, and live `PARTICLES.dat` MysTech VFX,
+  `17-` live Cinemachronox cutscene director playing `SCRIPTS.dat :: bricksd_intro.s`
+  with flying spline-driven actors and real-time `SOUND.dat` `.lip` → `.ctc` 3D lip-sync)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
