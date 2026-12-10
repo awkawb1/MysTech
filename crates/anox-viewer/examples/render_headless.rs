@@ -42,13 +42,15 @@ use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
+use anox_mda::MdaFile;
 use anox_viewer::{
     bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh,
-    build_model_mesh, build_particle_batches, build_text_quads, build_textured_mesh, camera_view_proj,
-    decode_pcx_texture, decode_texture, entity_transform, find_vantage, load_ctc_skins, load_map_entities,
-    load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
-    render_headless_models_with_sky, render_headless_models_with_sky_doors_particles_and_ui, render_headless_scene,
-    render_headless_textured, DrawGroup, LoadedTexture, ModelMesh, SceneModel, TexturedMesh, UiBatch, UiQuad,
+    build_model_mesh, build_model_mesh_with_mda_morphs, build_particle_batches, build_text_quads, build_textured_mesh,
+    camera_view_proj, decode_pcx_texture, decode_texture, entity_transform, find_vantage, load_ctc_skins,
+    load_map_entities, load_md2_skin, load_mda_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
+    place_on_floor, render_headless, render_headless_models_with_sky,
+    render_headless_models_with_sky_doors_particles_and_ui, render_headless_scene, render_headless_textured,
+    DrawGroup, LoadedTexture, ModelMesh, SceneModel, TexturedMesh, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -93,17 +95,95 @@ fn parse_csv_vec3(s: &str) -> Vec3 {
     Vec3::new(parts[0], parts[1], parts[2])
 }
 
-fn parse_place_spec(s: &str) -> (String, Vec3, f32) {
+fn parse_place_spec(s: &str) -> (String, Vec3, f32, Option<String>, Option<usize>) {
     let (model, coords) = s
         .rsplit_once('@')
-        .unwrap_or_else(|| panic!("--place expects <model@x,y,z,yaw>, got {s:?}"));
-    let parts: Vec<f32> = coords
-        .split(',')
-        .map(|p| p.trim().parse::<f32>().unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}")))
-        .collect();
-    assert!(parts.len() == 3 || parts.len() == 4, "expected x,y,z[,yaw] in {s:?}");
-    let yaw = parts.get(3).copied().unwrap_or(0.0);
-    (model.to_string(), Vec3::new(parts[0], parts[1], parts[2]), yaw)
+        .unwrap_or_else(|| panic!("--place expects <model@x,y,z,yaw[,morph[,frame]]>, got {s:?}"));
+    let raw: Vec<&str> = coords.split(',').map(str::trim).collect();
+    assert!(raw.len() >= 3 && raw.len() <= 6, "expected x,y,z[,yaw[,morph[,frame]]] in {s:?}");
+    let x: f32 = raw[0].parse().unwrap_or_else(|e| panic!("invalid x in {s:?}: {e}"));
+    let y: f32 = raw[1].parse().unwrap_or_else(|e| panic!("invalid y in {s:?}: {e}"));
+    let z: f32 = raw[2].parse().unwrap_or_else(|e| panic!("invalid z in {s:?}: {e}"));
+    let yaw: f32 = raw.get(3).map(|v| v.parse().unwrap_or(0.0)).unwrap_or(0.0);
+    let morph = raw.get(4).filter(|v| !v.is_empty()).map(|v| (*v).to_string());
+    let frame = raw.get(5).filter(|v| !v.is_empty()).map(|v| v.parse().unwrap_or(0));
+    (model.to_string(), Vec3::new(x, y, z), yaw, morph, frame)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mda_mesh_and_skin(
+    mda_name: &str,
+    models_archive: &mut AdatArchive,
+    textures_archive: Option<&mut AdatArchive>,
+    frame_index: usize,
+    anim_name: Option<&str>,
+    anim_t: f32,
+    morph_name: Option<&str>,
+    morph_weight: f32,
+) -> (ModelMesh, LoadedTexture) {
+    let mda_bytes = models_archive
+        .extract(mda_name)
+        .unwrap_or_else(|e| panic!("extracting {mda_name} from MODELS.dat: {e}"));
+    let mda_text = String::from_utf8_lossy(&mda_bytes);
+    let mda = MdaFile::parse(&mda_text).unwrap_or_else(|e| panic!("parsing {mda_name}: {e}"));
+    let base = mda
+        .basemodel
+        .as_deref()
+        .unwrap_or_else(|| panic!("{mda_name} has no basemodel"));
+    let norm = base.replace('/', "\\");
+    let rel = norm.strip_prefix("models\\").unwrap_or(&norm);
+    let md2_entry = models_archive
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(rel))
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| panic!("basemodel {rel:?} for {mda_name} not found in MODELS.dat"));
+    let md2_bytes = models_archive
+        .extract(&md2_entry)
+        .unwrap_or_else(|e| panic!("extracting {md2_entry}: {e}"));
+    let md2 = Md2Model::parse(&md2_bytes).unwrap_or_else(|e| panic!("parsing {md2_entry}: {e}"));
+
+    let resolved_frame = if let Some(aname) = anim_name {
+        if let Ok(Some(anip)) = mda.decode_anip() {
+            anip.sequences
+                .iter()
+                .find(|s| {
+                    let full = format!("{}_{}", s.name, s.variant);
+                    full.eq_ignore_ascii_case(aname) || s.name.eq_ignore_ascii_case(aname)
+                })
+                .map(|s| {
+                    let span = s.frame_count.saturating_sub(1) as f32;
+                    s.start_frame as usize + (anim_t.clamp(0.0, 1.0) * span).round() as usize
+                })
+                .unwrap_or(frame_index)
+        } else {
+            frame_index
+        }
+    } else {
+        frame_index
+    }
+    .min(md2.frames.len().saturating_sub(1));
+
+    let morph_list: Vec<(&str, f32)> = morph_name
+        .map(|spec| {
+            spec.split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tag| (tag, morph_weight))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mesh = build_model_mesh_with_mda_morphs(&md2, &mda, resolved_frame, &morph_list);
+    let skin = load_mda_skin(&mda, None, models_archive, textures_archive)
+        .or_else(|| load_md2_skin(&md2_entry, &md2, models_archive))
+        .unwrap_or_else(LoadedTexture::white_1x1);
+    println!(
+        "loaded MDA {mda_name} -> {md2_entry} (frame={resolved_frame}/{}, headtri={:?}, morphs={morph_list:?})",
+        md2.frames.len(),
+        mda.headtri
+    );
+    (mesh, skin)
 }
 
 fn parse_particle_spec(s: &str) -> (String, Vec3, f32) {
@@ -140,7 +220,8 @@ fn main() {
     let mut frame_index: usize = 0;
     let mut custom_eye: Option<Vec3> = None;
     let mut custom_look_at: Option<Vec3> = None;
-    let mut placements: Vec<(String, Vec3, f32)> = Vec::new();
+    type PlaceSpec = (String, Vec3, f32, Option<String>, Option<usize>);
+    let mut placements: Vec<PlaceSpec> = Vec::new();
     let mut particle_specs: Vec<(String, Vec3, f32)> = Vec::new();
     let mut hud_demo = false;
     let mut anim_name: Option<String> = None;
@@ -228,6 +309,33 @@ fn main() {
                 }
                 (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new() }, tex_map)
             }
+        } else if model_name.to_lowercase().ends_with(".mda") {
+            let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).ok();
+            let (model_mesh, skin) = load_mda_mesh_and_skin(
+                &model_name,
+                &mut models_archive,
+                textures_archive.as_mut(),
+                frame_index,
+                anim_name.as_deref(),
+                anim_t,
+                morph_name.as_deref(),
+                morph_weight,
+            );
+            let mesh = TexturedMesh {
+                vertices: model_mesh.vertices,
+                indices: model_mesh.indices.clone(),
+                groups: vec![DrawGroup {
+                    texture: Some("model".to_string()),
+                    alpha: 1.0,
+                    index_start: 0,
+                    index_count: model_mesh.indices.len() as u32,
+                }],
+                lightmap: LoadedTexture::white_1x1(),
+                face_ranges: Vec::new(),
+                doors: Vec::new(),
+            };
+            let textures = [("model".to_string(), skin)].into_iter().collect();
+            (mesh, textures)
         } else {
             let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
             let skin = load_md2_skin(&model_name, &model, &mut models_archive)
@@ -331,7 +439,35 @@ fn main() {
             let mut scene_models = load_map_entities(&bsp, &table, &mut models_archive, &mut textures_archive);
             println!("populated {} entity models from entity.dat ({} defs)", scene_models.len(), table.len());
 
-            for (pm_name, pm_pos, pm_yaw) in &placements {
+            for (pm_name, pm_pos, pm_yaw, pm_morph, pm_frame) in &placements {
+                if pm_name.to_lowercase().ends_with(".mda") {
+                    let eff_morph = pm_morph.as_deref().or(morph_name.as_deref());
+                    let eff_frame = pm_frame.unwrap_or(frame_index);
+                    let (part_mesh, skin) = load_mda_mesh_and_skin(
+                        pm_name,
+                        &mut models_archive,
+                        Some(&mut textures_archive),
+                        eff_frame,
+                        anim_name.as_deref(),
+                        anim_t,
+                        eff_morph,
+                        morph_weight,
+                    );
+                    let mut min_z = f32::MAX;
+                    for v in &part_mesh.vertices {
+                        min_z = min_z.min(v.position[2]);
+                    }
+                    let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
+                    scene_models.push(SceneModel {
+                        mesh: part_mesh,
+                        texture: skin,
+                        transform: xform,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        light_bias: [0.22, 0.22, 0.22],
+                    });
+                    println!("placed {pm_name} at {pm_pos:?} yaw={pm_yaw} morph={eff_morph:?}");
+                    continue;
+                }
                 let bytes = models_archive
                     .extract(pm_name)
                     .unwrap_or_else(|e| panic!("extracting placed {pm_name}: {e}"));

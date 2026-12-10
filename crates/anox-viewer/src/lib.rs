@@ -592,14 +592,56 @@ pub fn evaluate_atd_texture(
             if bitmaps.is_empty() {
                 return None;
             }
-            let first_frame = atd.sections_named("frame").next();
+            let frames: Vec<_> = atd.sections_named("frame").collect();
+            let first_frame = frames.first().copied();
             let bm_idx = first_frame
                 .and_then(|f| f.get("bitmap"))
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(0)
                 .min(bitmaps.len() - 1);
             let file = bitmaps[bm_idx].get("file")?;
-            let img = decode_atd_image(file, lookup, archive)?;
+            let mut img = decode_atd_image(file, lookup, archive)?;
+
+            // If frame 0 has `wait < 0`, Anachronox chains consecutive overlay
+            // sub-patch frames (`x`, `y`) onto the base canvas until the first
+            // frame with `wait >= 0` (e.g. `boots1.atd` blits open eye patches
+            // `boots_1a.png`/`boots_1b.png` onto `boots_body.png`).
+            let first_wait = first_frame.and_then(|f| f.get("wait")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            if first_wait < 0.0 && frames.len() > 1 {
+                for f in frames.iter().skip(1) {
+                    let f_bm = f
+                        .get("bitmap")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(bitmaps.len() - 1);
+                    let px = f.get("x").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let py = f.get("y").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    if let Some(pfile) = bitmaps[f_bm].get("file") {
+                        if let Some(patch) = decode_atd_image(pfile, lookup, archive) {
+                            for row in 0..patch.height {
+                                let dy = py + row;
+                                if dy >= img.height {
+                                    break;
+                                }
+                                for col in 0..patch.width {
+                                    let dx = px + col;
+                                    if dx >= img.width {
+                                        break;
+                                    }
+                                    let src = ((row * patch.width + col) * 4) as usize;
+                                    let dst = ((dy * img.width + dx) * 4) as usize;
+                                    img.rgba[dst..dst + 4].copy_from_slice(&patch.rgba[src..src + 4]);
+                                }
+                            }
+                        }
+                    }
+                    let w = f.get("wait").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    if w >= 0.0 {
+                        break;
+                    }
+                }
+                return Some(img);
+            }
 
             // If frame 0 specifies an (x, y) sub-rectangle crop with target dimensions, apply it.
             let crop_x = first_frame.and_then(|f| f.get("x")).and_then(|s| s.parse::<u32>().ok());
@@ -1454,10 +1496,23 @@ fn resolve_mda_map_texture(
         let resolved = lookup.get(&lower).cloned().or_else(|| {
             let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
             ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
-        })?;
-        let fmt = image_format_for(&resolved)?;
-        let bytes = archive.extract(&resolved).ok()?;
-        decode_texture(&bytes, fmt).ok()
+        });
+        if let Some(res) = resolved {
+            if let Some(fmt) = image_format_for(&res) {
+                if let Ok(bytes) = archive.extract(&res) {
+                    if let Ok(tex) = decode_texture(&bytes, fmt) {
+                        return Some(tex);
+                    }
+                }
+            }
+        }
+        // Fallback: evaluate `.atd` animated/procedural face/character skins (e.g. `boots1.atd`).
+        let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
+        let atd_entry = lookup.get(&format!("{stem}.atd")).cloned()?;
+        let bytes = archive.extract(&atd_entry).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let atd = AtdFile::parse(&text).ok()?;
+        evaluate_atd_texture(&atd, lookup, archive)
     };
 
     let rel_model = strip_archive_prefix(map_path, "models\\");
@@ -1466,6 +1521,51 @@ fn resolve_mda_map_texture(
     }
     let rel_tex = strip_archive_prefix(map_path, "textures\\");
     try_archive(&rel_tex, textures_lookup, textures_archive)
+}
+
+/// Resolves and decodes the primary skin texture for an `.mda` file (matching
+/// optional `profile`, falling back to the first `profile`, supporting static
+/// `.tga`/`.png`/`.bmp` as well as `.atd` animated face skins like `boots1.atd`).
+pub fn load_mda_skin(
+    mda: &MdaFile,
+    profile: Option<&str>,
+    models_archive: &mut AdatArchive,
+    textures_archive: Option<&mut AdatArchive>,
+) -> Option<LoadedTexture> {
+    let map_path = find_mda_profile_map(mda, profile)?;
+    let models_lookup = texture_lookup(models_archive.entries().iter().map(|e| e.name.as_str()));
+    let rel_model = strip_archive_prefix(&map_path, "models\\");
+    let try_one = |rel: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive| -> Option<LoadedTexture> {
+        let lower = rel.to_lowercase();
+        let resolved = lookup.get(&lower).cloned().or_else(|| {
+            let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
+            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+        });
+        if let Some(res) = resolved {
+            if let Some(fmt) = image_format_for(&res) {
+                if let Ok(bytes) = archive.extract(&res) {
+                    if let Ok(tex) = decode_texture(&bytes, fmt) {
+                        return Some(tex);
+                    }
+                }
+            }
+        }
+        let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
+        let atd_entry = lookup.get(&format!("{stem}.atd")).cloned()?;
+        let bytes = archive.extract(&atd_entry).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let atd = AtdFile::parse(&text).ok()?;
+        evaluate_atd_texture(&atd, lookup, archive)
+    };
+    if let Some(tex) = try_one(&rel_model, &models_lookup, models_archive) {
+        return Some(tex);
+    }
+    if let Some(ta) = textures_archive {
+        let tex_lookup = texture_lookup(ta.entries().iter().map(|e| e.name.as_str()));
+        let rel_tex = strip_archive_prefix(&map_path, "textures\\");
+        return try_one(&rel_tex, &tex_lookup, ta);
+    }
+    None
 }
 
 /// Resolves and loads every renderable `.md2` and `.mda`-backed entity listed
@@ -1639,6 +1739,44 @@ pub fn build_model_mesh(model: &Md2Model, frame_index: usize) -> ModelMesh {
         let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
 
         for (i, position) in positions.iter().enumerate() {
+            let tc = model.texcoords[tri.st_indices[i] as usize];
+            let uv = [tc.s as f32 / skinw, tc.t as f32 / skinh];
+            indices.push(vertices.len() as u32);
+            vertices.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
+        }
+    }
+
+    ModelMesh { vertices, indices }
+}
+
+/// Builds a [`ModelMesh`] from frame `frame_index` of an `.md2` model after
+/// applying one or more `.mda` `$MRPH` facial/lip-sync morphs (`(tag, weight)`)
+/// transformed through `$BONE`'s per-frame `HEAD` coordinate frame.
+pub fn build_model_mesh_with_mda_morphs(
+    model: &Md2Model,
+    mda: &MdaFile,
+    frame_index: usize,
+    morphs: &[(&str, f32)],
+) -> ModelMesh {
+    let frame = &model.frames[frame_index.min(model.frames.len().saturating_sub(1))];
+    let mut positions: Vec<[f32; 3]> = frame.vertices.iter().map(|v| v.position).collect();
+    for &(tag, weight) in morphs {
+        let _ = mda.apply_morph(frame_index, tag, weight, &mut positions);
+    }
+
+    let light_dir = Vec3::new(0.4, 0.7, 0.9).normalize();
+    const AMBIENT: f32 = 0.35;
+    let (skinw, skinh) = (model.header.skinwidth as f32, model.header.skinheight as f32);
+
+    let mut vertices = Vec::with_capacity(model.triangles.len() * 3);
+    let mut indices = Vec::with_capacity(model.triangles.len() * 3);
+
+    for tri in &model.triangles {
+        let tri_pos: [Vec3; 3] = std::array::from_fn(|i| Vec3::from(positions[tri.vertex_indices[i] as usize]));
+        let normal = (tri_pos[1] - tri_pos[0]).cross(tri_pos[2] - tri_pos[0]).normalize_or_zero();
+        let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
+
+        for (i, position) in tri_pos.iter().enumerate() {
             let tc = model.texcoords[tri.st_indices[i] as usize];
             let uv = [tc.s as f32 / skinw, tc.t as f32 / skinh];
             indices.push(vertices.len() as u32);

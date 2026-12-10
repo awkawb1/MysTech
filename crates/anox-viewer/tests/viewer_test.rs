@@ -675,3 +675,58 @@ fn ui_overlay_batches_draw_screen_space_hud_and_text_quads() {
     let frac = img.non_background_fraction(img.background_sample());
     assert!(frac > 0.25, "expected visible screen-space UI panel, got fraction={frac:.4}");
 }
+
+#[test]
+fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
+    let mda_path = format!("{}/../anox-mda/tests/fixtures/newface_boots.mda", env!("CARGO_MANIFEST_DIR"));
+    let Ok(mda_text) = std::fs::read_to_string(&mda_path) else {
+        eprintln!("skipping: fixture {mda_path} not present");
+        return;
+    };
+    let mda = anox_mda::MdaFile::parse(&mda_text).unwrap();
+    let morph = mda.decode_morph().unwrap().expect("expected $MRPH");
+    let mp08 = morph.target("mp08").expect("expected mp08");
+    let v0 = mp08.deltas[0].vertex_index as u16;
+    let v1 = mp08.deltas[1].vertex_index as u16;
+    let v2 = mp08.deltas[2].vertex_index as u16;
+
+    let md2 = anox_md2::Md2Model {
+        header: anox_md2::Md2Header {
+            version: 0x2000f,
+            base_version: 15,
+            flags: 2,
+            skinwidth: 256,
+            skinheight: 256,
+            framesize: 2968,
+            num_skins: 0,
+            num_xyz: 366,
+            num_st: 3,
+            num_tris: 1,
+            num_glcmds: 0,
+            num_frames: 1,
+        },
+        skins: Vec::new(),
+        texcoords: vec![
+            anox_md2::TexCoord { s: 0, t: 0 },
+            anox_md2::TexCoord { s: 256, t: 0 },
+            anox_md2::TexCoord { s: 0, t: 256 },
+        ],
+        triangles: vec![anox_md2::Triangle { vertex_indices: [v0, v1, v2], st_indices: [0, 1, 2] }],
+        frames: vec![anox_md2::Frame {
+            name: "amb_a_007".to_string(),
+            vertices: vec![anox_md2::Vertex { position: [0.0; 3], extra: vec![0, 0] }; 366],
+        }],
+        glcmds: Vec::new(),
+    };
+
+    let neutral = anox_viewer::build_model_mesh(&md2, 0);
+    let morphed = anox_viewer::build_model_mesh_with_mda_morphs(&md2, &mda, 0, &[("mp08", 1.0)]);
+    assert_eq!(neutral.vertices.len(), morphed.vertices.len());
+    let max_delta = neutral
+        .vertices
+        .iter()
+        .zip(morphed.vertices.iter())
+        .map(|(a, b)| (Vec3::from(b.position) - Vec3::from(a.position)).length())
+        .fold(0.0f32, f32::max);
+    assert!(max_delta > 0.05, "expected $BONE+$MRPH morph to move face vertices, max_delta={max_delta}");
+}
