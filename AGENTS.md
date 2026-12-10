@@ -128,9 +128,9 @@ Zero-dependency decoders for Anachronox's 2D graphics formats:
 
 ### anox-mda / anox-atd — small text formats, also in MODELS.dat
 
-`.mda` (138 files) is a nested-block scripting language (`basemodel`/`headtri` plus Quake III-`.shader`-style `profile { skin { pass { ... } } }` blocks) that attaches head meshes and alternate skin profiles to a base `.md2`. It also decodes a custom base64-like "armor" encoding (`$ANIP`/`$BONE`/`$MRPH`/`$TEST`-prefixed blobs, 153 of them across 54 files) used for skeletal/morph data — see `EncodedBlob::decode`.
+`.mda` (138 files) is a nested-block scripting language (`basemodel`/`headtri` plus Quake III-`.shader`-style `profile { skin { pass { ... } } }` blocks) that defines skin profiles and per-frame facial morph rigs for `.md2` characters. It decodes the custom base64-like armor encoding (`EncodedBlob::decode` / `decode_payload`, 152/153 blobs across 54 files) AND all three production binary payloads: `$ANIP` (`AnipBlob`, 53/53 named `.md2` animation sequence tables), `$BONE` (`BoneBlob`, 50/50 per-frame 4×4 row-vector `HEAD` coordinate frames derived from `headtri`'s 3 `.md2` triangle indices), and `$MRPH` (`MorphBlob`, 49/49 `HEAD`-local facial/lip-sync morph targets `mp01`–`mp09`/`ex01`–`ex08`, applied via `MdaFile::apply_morph`).
 
-`.atd` (195 files across `MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, and `GRAPHICS.dat`) describes procedurally-generated textures: flat `key = value` properties (`#` and `//` comments), with `!bitmap`/`!frame` section blocks for the `animation` type (the only other two `type`s, `whitenoise`/`interform`, use properties only).
+`.atd` (195 files across `MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, and `GRAPHICS.dat`) describes procedurally-generated textures: flat `key = value` properties (`#` and `//` comments), with `!bitmap`/`!frame` section blocks for the `animation` type (including `wait < 0` sub-patch overlay chaining such as blinking eye patches on `boots1.atd`; the other two `type`s, `whitenoise`/`interform`, use properties only).
 
 ### anox-ctc — the other model format (SMDL)
 

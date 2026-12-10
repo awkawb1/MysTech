@@ -339,6 +339,10 @@ entries once they're no longer relevant.
      preserves duplicates in source order while `get()` returns the last
      override. All 904 object names are globally unique even
      case-insensitively.
+- **Milestone 18 (`anox-mda` `headtri` + `$ANIP`/`$BONE`/`$MRPH` + `.atd` eye compositing) — SOLVED**:
+  1. **`headtri` holds 3 `.md2` triangle indices (not vertex indices, and not a separate head mesh)**: verified `< num_tris` on 52/52 retail `.mda` files (e.g. `newface\boots\boots.mda` `[677, 623, 624]` = nose tip + left crown + right crown triangles on `boots.md2`). `stiletto\stiletto.mda` (which had 598 `$BONE` frames against 455-frame `stiletto_dance.md2`) is simply an older copy of `newface\stiletto\stiletto.mda` (`stiletto.md2` has 598 frames).
+  2. **100% of production armored blobs decoded (`53/53 $ANIP`, `50/50 $BONE`, `49/49 $MRPH`)**: `field_a` is the exact unpadded payload length. `$ANIP` stores `count` × 20-byte animation sequence entries (`[name;8][variant;4][start;u32][count;u32]`) + one trailing 20-byte MSVC `0xCD` slack record; `$BONE` stores `head_tris[3]`, `"HEAD"`, and `num_frames` × 64-byte row-vector 4×4 matrices (`row 0 = (c1 - c0) * 0.5`, `row 3 = (c0 + c1 + c2) / 3`); `$MRPH` stores `"HEAD"`, `count` (19: `-000`, `mp01`–`mp09`, `ex01`–`ex08`), 12-byte directory entries, and 16-byte `(vertex_index: u32, delta_local: [f32; 3])` deltas transformed by row-vector multiplication (`dx * row0 + dy * row1 + dz * row2`) onto any `.md2` animation frame.
+  3. **`.atd` `wait < 0` sub-patch overlay compositing**: `newface\boots\skin\boots1.atd` stores `boots_body.png` with blank black eye sockets on frame 0 (`wait = -1`), then blits open-eye patches `boots_1a.png` at `(76, 191)` (`wait = -1`) and `boots_1b.png` at `(14, 155)` (`wait = 4`). Compositing consecutive `wait < 0` overlay patches in `evaluate_atd_texture` immediately restored Boots's real eyes (visually verified in `screenshots/18-mda-head-morphs.png`).
 - **Milestone 17 (`--cine` / `--cine-demo`) Cinemachronox director & lip-sync findings**:
   1. **`The Director` and `Focus` target integers are 0-based actor group indices** (`block.group(target)`): confirmed in `bricksd_intro.s` where `The Director` = `2` selects `path:10:Camera 1` (`groups[2]`) and `Focus control 3` = `3` selects `path:15:Cam 1 Focus` (`groups[3]`), while `Boots Path` (`groups[0]`) focuses on `1` (`path:5:F`, `groups[1]`).
   2. **Cinemachronox `FOV` is horizontal FOV** (e.g. `90.0°` -> `69.72°` zoom), so converting to vertical FOV (`2 * atan(tan(hfov/2) / aspect)`) matches wgpu's vertical-FOV `Mat4::perspective_rh`.
@@ -494,21 +498,7 @@ entries once they're no longer relevant.
   (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
   remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
   the `.mda` head-attachment entry below for what was found there.
-- **`.mda` `headtri`/head-attachment mechanism still unconfirmed**:
-  investigated further via `stiletto.mda`'s decoded `$BONE` blob, which
-  contains a `"HEAD"`-tagged table of 64-byte records each shaped like a
-  rigid coordinate frame (`[w=1,x,y,z]` point + three `[w=0,x,y,z]` basis
-  vectors), with values varying smoothly record-to-record - plausibly one
-  per animation frame of a precomputed head-attachment transform. Could
-  not confirm against `stiletto_dance.md2` (the `.mda`'s own `basemodel`):
-  its 455 frames / 364 vertices / 674 triangles don't match the ~594-595
-  record count, and `headtri`'s own indices (`633, 462, 482`) **exceed**
-  that file's 364 vertices - they aren't valid indices into the
-  currently-resolved basemodel at all. Either a version/resolution
-  mismatch or `headtri` indexes something other than the `.md2` directly.
-  See `anox-mda`'s module docs for the full writeup; a future attempt
-  should start by figuring out why `headtri` doesn't fit the resolved
-  basemodel before going further.
+- **`.mda` multi-skin `.md2` v15 surface groups**: `newface\boots\model\boots.md2` (v15) appends per-skin `glcmds` strip counts (`u16` `[279, 14]` at `ofs_gl + ngl*4`) and 12-byte tag/surface records (`Hand_L`, `Hand_R`, `Weap_A`, `Boots1`, `Boots2`, `Foot_L`, `Foot_R`). `anox-viewer` currently renders `.md2` with a single skin (skin 0 = `boots1.atd`, covering 279/293 strips including the full head/face/coat/hands); splitting v15 `.md2` by per-skin strip counts would also map skin 1 (`boots_torso.tga`) onto Boots's small inner-shirt chest patch and `stiletto1.atd` onto Stiletto's body (skin 0 on `stiletto.mda` is hair).
 - **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
   encoding (digit-first base64-style alphabet) was fully cracked and
   validated on 152/153 real blobs across 54 files - this one specific
@@ -658,7 +648,9 @@ entries once they're no longer relevant.
   battle arena in `bricksd.bsp` with `BATTLE.dat` `bricksd1.bed`, `OBJECTS.dat`
   Gorian Drug Runners, skinned `.ctc` party, and live `PARTICLES.dat` MysTech VFX,
   `17-` live Cinemachronox cutscene director playing `SCRIPTS.dat :: bricksd_intro.s`
-  with flying spline-driven actors and real-time `SOUND.dat` `.lip` → `.ctc` 3D lip-sync)
+  with flying spline-driven actors and real-time `SOUND.dat` `.lip` → `.ctc` 3D lip-sync,
+  `18-` `.mda` `headtri`/`$BONE`/`$MRPH` facial morphs and `.atd` composited eyes on
+  `newface\boots\boots.mda` across neutral and rotated-head frames in Zordo's Gun Shop)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
