@@ -95,3 +95,18 @@ fn string_coverage_is_substantial() {
         assert!(frac > 0.2, "{name}: string coverage too low: {:.1}%", frac * 100.0);
     }
 }
+
+#[test]
+fn decodes_gameflow_text_and_fatima_glossary() {
+    let sample = b"GLOSSARY OF INFORMATION\r\n\r\n@ Anachronox. A long-dead alien city-planet.\r\n\r\n@ Doohan, Fatima.  Me. Digitized secretary.\r\nStill sarcastic in the afterlife.\r\n";
+    let entries = anox_ape::parse_glossary(sample);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].term, "Anachronox");
+    assert_eq!(entries[0].body, "A long-dead alien city-planet.");
+    assert_eq!(entries[1].term, "Doohan, Fatima");
+    assert_eq!(entries[1].body, "Me. Digitized secretary. Still sarcastic in the afterlife.");
+
+    // Windows-1252 accented characters from anox_credits.txt (0xE1='á', 0xF1='ñ')
+    let credits = anox_ape::decode_gameflow_text(b"El Pu\xf1o / Jos\xe1\r\n");
+    assert_eq!(credits, "El Puño / Josá\n");
+}

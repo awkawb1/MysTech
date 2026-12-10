@@ -60,6 +60,40 @@ fn main() {
     println!(
         "checked={checked} problems={problems} total_strings={total_strings} total_dialogue_lines={total_lines}"
     );
+
+    // Also validate all `.txt` plaintext docs & Fatima glossaries if present in the archive (50/50 in GAMEFLOW.dat).
+    let txt_names: Vec<String> = archive
+        .entries()
+        .iter()
+        .filter(|e| e.name.to_ascii_lowercase().ends_with(".txt"))
+        .map(|e| e.name.clone())
+        .collect();
+    let mut txt_ok = 0usize;
+    let mut glossary_files = 0usize;
+    let mut glossary_entries = 0usize;
+    for name in &txt_names {
+        let data = archive.extract(name).unwrap_or_else(|e| panic!("extracting {name}: {e}"));
+        let decoded = anox_ape::decode_gameflow_text(&data);
+        if decoded.trim().is_empty() {
+            println!("{name}: empty decoded text");
+            problems += 1;
+        } else {
+            txt_ok += 1;
+        }
+        if name.to_ascii_lowercase().contains("glossary") {
+            let entries = anox_ape::parse_glossary(&data);
+            if entries.is_empty() {
+                println!("{name}: expected glossary entries, got 0");
+                problems += 1;
+            }
+            glossary_files += 1;
+            glossary_entries += entries.len();
+        }
+    }
+    if !txt_names.is_empty() {
+        println!("txt_checked={txt_ok}/{} glossary_files={glossary_files} glossary_entries={glossary_entries}", txt_names.len());
+    }
+
     if problems > 0 {
         std::process::exit(1);
     }

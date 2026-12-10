@@ -324,3 +324,87 @@ fn valid_string_len_at(data: &[u8], p: usize) -> Option<usize> {
     }
     Some(len)
 }
+
+/// One lore entry parsed from a `GAMEFLOW.dat :: fatima\glossary*.txt` file
+/// (`@ <Term>. <Body>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryEntry {
+    pub term: String,
+    pub body: String,
+}
+
+/// Decodes a `GAMEFLOW.dat` `.txt` prose/terminal/credits/glossary file from
+/// Windows-1252 bytes (`0xE1` = `á`, `0xF1` = `ñ`, etc.) into a normalized
+/// LF-delimited UTF-8 `String`.
+pub fn decode_gameflow_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b'\r' {
+            continue;
+        }
+        let ch = match b {
+            0x00..=0x7F | 0xA0..=0xFF => b as char,
+            0x80 => '\u{20AC}',
+            0x82 => '\u{201A}',
+            0x83 => '\u{0192}',
+            0x84 => '\u{201E}',
+            0x85 => '\u{2026}',
+            0x86 => '\u{2020}',
+            0x87 => '\u{2021}',
+            0x88 => '\u{02C6}',
+            0x89 => '\u{2030}',
+            0x8A => '\u{0160}',
+            0x8B => '\u{2039}',
+            0x8C => '\u{0152}',
+            0x8E => '\u{017D}',
+            0x91 => '\u{2018}',
+            0x92 => '\u{2019}',
+            0x93 => '\u{201C}',
+            0x94 => '\u{201D}',
+            0x95 => '\u{2022}',
+            0x96 => '\u{2013}',
+            0x97 => '\u{2014}',
+            0x98 => '\u{02DC}',
+            0x99 => '\u{2122}',
+            0x9A => '\u{0161}',
+            0x9B => '\u{203A}',
+            0x9C => '\u{0153}',
+            0x9E => '\u{017E}',
+            0x9F => '\u{0178}',
+            _ => '\u{FFFD}',
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Parses `@ <Term>. <Body>` entries from a `GAMEFLOW.dat :: fatima\glossary*.txt`
+/// file (handling multi-line paragraphs and optional non-`@` title headers like
+/// `GLOSSARY OF INFORMATION`).
+pub fn parse_glossary(bytes: &[u8]) -> Vec<GlossaryEntry> {
+    let text = decode_gameflow_text(bytes);
+    let mut entries: Vec<GlossaryEntry> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('@') {
+            let rest = rest.trim();
+            let (term, body) = if let Some((t, b)) = rest.split_once('.') {
+                (t.trim().to_string(), b.trim().to_string())
+            } else {
+                (rest.to_string(), String::new())
+            };
+            if !term.is_empty() {
+                entries.push(GlossaryEntry { term, body });
+            }
+        } else if let Some(last) = entries.last_mut() {
+            if !last.body.is_empty() {
+                last.body.push(' ');
+            }
+            last.body.push_str(line);
+        }
+    }
+    entries
+}
