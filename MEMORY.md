@@ -386,6 +386,37 @@ entries once they're no longer relevant.
      `MIN_STEP_NORMAL = 0.7`) to `step_physics` in `examples/interactive.rs`,
      which cleanly steps over door sills, curbs, and stairs on both
      `onegatestn.bsp` and `ballotine.bsp` (`crossed_doorway=true` on both).
+- **Milestone 21 `--save-demo` hit a Wayland `wp_linux_drm_syncobj_manager_v1`
+  protocol error ("the surface already has a syncobj_surface object
+  associated") the first time a map switch was actually exercised live on
+  this machine** — every prior `trigger_changelevel` map-switch code path
+  (`run_walking`, `run_flythrough`, both since Milestone 11/12) rebuilds a
+  whole new `LiveRenderer` for the same `winit` window
+  (`renderer = pollster::block_on(LiveRenderer::new(window.clone(), ...))`),
+  but `x = pollster::block_on(...)` evaluates the RHS (constructing a brand
+  new `wgpu::Instance`/`wgpu::Surface` on the same `wl_surface`) *before*
+  dropping the LHS's old value, so for one instant two `LiveRenderer`s (and
+  two Vulkan/Wayland surfaces) existed on the same window at once. A Wayland
+  compositor with explicit-sync support refuses a second `syncobj_surface`
+  role on one `wl_surface` while the first is still registered, so this had
+  silently never actually worked on this machine's compositor until
+  `--save-demo` became the first live-window script to cross a real map
+  switch and hit it (`trigger_changelevel` was "wired up and working" per
+  Milestone 11's notes but explicitly never exercised in a live window
+  before). A quick plain-`fn main` test confirmed `x = { drop(x); build() };`
+  does work for an ordinary owned local variable (moving `x` out, then
+  reassigning, is fine when `x` isn't borrowed) - but `renderer` here is a
+  variable captured by value inside a `move |event, elwt| ...` `FnMut`
+  closure, and closures only expose captured fields through `&mut self`,
+  so moving one out directly is `E0507` regardless of reassigning it
+  afterward. Fixed by wrapping `renderer` in `Option<LiveRenderer>` in each
+  of the three affected functions (`run_walking`, `run_flythrough`,
+  `run_save_demo`) and using `drop(renderer.take())` (legal through `&mut`,
+  no full-variable move) to force the old surface to drop before
+  `LiveRenderer::new` constructs the next one. Confirmed fixed by the
+  `--save-demo` live-window run actually completing a real map switch and
+  back on this machine (previously it panicked with `ExitFailure(1)` from
+  the Wayland protocol error on the very first switch).
 
 ## Environment quirks
 

@@ -60,6 +60,10 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | `.mda` `headtri` + `$BONE` + `$MRPH` facial morphs and `.atd` `wait < 0` animated-eye compositing (`newface\boots\boots.mda` in populated Zordo's Gun Shop): neutral frame 0 (left), `mp08+ex04` speaking mouth + angry brow on frame 0 (center), and `mp09+ex02` tracking Boots's rotated head cleanly on gesture frame 81 (right) | Interactive 5-tab **Fatima Life Cursor** pause menu (`[Tab]` / `[M]` or `--menu-demo` over populated `zordos.bsp`): live browser for retail `OBJECTS.dat` Party (7), Quests (210), MysTech (56), Items (389), and `GAMEFLOW.dat` Fatima Glossary (57 lore entries) with `GRAPHICS.dat` Fatima icon, party plaques, and `fonts\anox12new.pcx` |
 | ![Live 44.1 kHz stereo audio mixer and jukebox visualizer](screenshots/20-audio-mixer-jukebox.png) | |
 | Live **Anachronox Audio Engine** (`anox-sound` + `examples/interactive.rs --audio-demo` over populated `zordos.bsp`): pure-Rust `symphonia` MP3 + RIFF/WAVE decoding (1,106 MP3 + 1,935 WAV validated), 44.1 kHz stereo multi-voice `AudioMixer` simultaneously mixing retail `MUSIC/MP3/SomthinNew.mp3` BGM and `SOUND/dialog/boots/mp3/boots_scene4_l1.mp3` (22 kHz resampled) with live 16-band spectrum analyzer, oscilloscope waveform, stereo L/R VU meters, and non-blocking `pw-cat` output | |
+| ![Save-game before](screenshots/21-save-before.png) | ![Save-game elsewhere](screenshots/21-save-elsewhere.png) |
+| Save/load (`examples/interactive.rs` `[F5]`/`[F7]`/`--load`, verified via `--save-demo`): player stands in `zordos.bsp` and quicksaves | Player has since switched to a different real map (`onegatestn.bsp`, exactly like a live `trigger_changelevel` crossing would) |
+| ![Save-game restored](screenshots/21-save-after-load.png) | |
+| Quickload reads the save back, detects the map no longer matches, reloads `zordos.bsp`, and restores the exact saved eye position - pixel-identical to the first frame above (distance from original: `0.0000` units) | |
 
 ## Building
 
