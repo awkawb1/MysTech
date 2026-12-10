@@ -578,16 +578,15 @@ entries once they're no longer relevant.
 - **A real live `winit` window needs more than `vulkan-loader` in
   `LD_LIBRARY_PATH`**: a plain `nix-shell -p cargo rustc vulkan-loader`
   (the pattern used for every headless `render_headless*`/offscreen
-  example so far) fails live window creation outright on this machine's
-  Wayland session: `WaylandError(Connection(NoWaylandLib))`. `winit`
-  needs `libwayland-client.so` (and `libxkbcommon.so` for keyboard
-  layout handling) findable too - add `wayland` and `libxkbcommon` to
-  both the `-p` list and `LD_LIBRARY_PATH` (e.g.
-  `$(nix eval --raw nixpkgs#wayland)/lib:$(nix eval --raw nixpkgs#libxkbcommon)/lib`
-  alongside the existing vulkan-loader path). `nix develop`'s devShell
-  doesn't have these wired in either as of this writing - only the
-  manual `nix-shell` path has been confirmed to actually open a real
-  window on this host.
+  example) fails live window creation outright: `winit` dynamically loads
+  `libwayland-client.so` + `libxkbcommon.so` on Wayland, and `libX11.so`,
+  `libxcb.so`, `libXcursor.so`, `libXi.so`, `libXrandr.so`, and
+  `libxkbcommon.so` on X11. `flake.nix`'s `devShell` now wires all of these
+  (`vulkan-loader`, `wayland`, `libxkbcommon`, `libx11`, `libxcb`,
+  `libxcursor`, `libxi`, `libxrandr`) into `LD_LIBRARY_PATH` via
+  `pkgs.lib.makeLibraryPath`, so `nix develop` covers both Wayland and X11
+  out of the box. If falling back to a manual `nix-shell -p`, include the
+  matching windowing libs in both `-p` and `LD_LIBRARY_PATH`.
 - **`get_physical_device_surface_support: Initialization of an object has
   failed`** (a `wgpu_hal::vulkan::adapter` error-level log line) appears
   once at live-window startup on this machine's NVIDIA driver/ICD but
