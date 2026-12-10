@@ -16,6 +16,7 @@
           pkgs.rustc
           pkgs.rust-analyzer
           pkgs.clippy
+          pkgs.rustfmt
           pkgs.vulkan-loader
         ];
         # anox-viewer (wgpu) needs to dlopen libvulkan.so.1 at runtime, and
