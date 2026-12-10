@@ -56,7 +56,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ## Near-Term Goals (Next Up)
 
-*(All format reverse-engineering and character model near-term goals are complete — next focus moves to Medium-Term audio/gameflow and Long-Term unified playable runtime milestones below.)*
+*(All format reverse-engineering, character model, and Medium-Term audio/gameflow goals are complete, and the three originally-scoped Long-Term sub-pieces — save/load, auto-triggered combat, and persistent inventory — are done as of Milestones 21–23. Focus now narrows to the remaining Long-Term gaps listed below: MysTech as a real gameplay mechanic rather than a static catalog, and deeper party/quest state tracking.)*
 
 ---
 
@@ -72,3 +72,13 @@ Inventory from full `anoxdata/` corpus (18,645 entries across 10 archives — al
 ## Long-Term Goal
 
 - [ ] **Playable Anachronox engine runtime** — Bring together map exploration, NPC interaction, APE dialogue/UI, cutscenes/cinematics, party management, inventory/MyStech, audio, save/load, and turn-based combat running directly against a user's retail `anoxdata/` install.
+  - [x] Map exploration, walking physics, doors, `trigger_changelevel` map transitions (Milestones 10–12)
+  - [x] NPC interaction & live APE dialogue (Milestone 15)
+  - [x] Cutscenes/cinematics (Milestone 17, via `--cine`/`--cine-demo` — still an explicit script name, not yet auto-triggered by a map entry/volume; see below)
+  - [x] Audio: BGM/SFX, voiced dialogue, mixer (Milestone 20)
+  - [x] Save/load game state (Milestone 21)
+  - [x] Turn-based combat, now auto-triggered from exploration instead of requiring `--battle`/`--battle-demo` (Milestones 16, 22)
+  - [x] Persistent inventory from real battle rewards (Milestone 23)
+  - [ ] **MysTech as a real gameplay mechanic, not just a static Fatima catalog tab** — `anox-gdb` already decodes all 56 `#mystech` objects (`Function1a..`, `HexNode*`, `buy_value`/`sell_value`), but nothing in `examples/interactive.rs` reads from them: `execute_hero_action`'s battle MysTech command (`[2]`) is hardcoded to always cast the same `blue_mystech.apd` VFX at a fixed cost/damage regardless of which device (if any) the party actually owns or has equipped.
+  - [ ] **Deeper party/quest state tracking** — the Fatima Quests tab (`load_fatima_menu`) still browses all 210 `#quest`/`quest_parent` entries unconditionally; there's no live "what's actually active/completed" tracker reflecting real player progress, and there's no active-party swapping (party composition in battle is hardcoded to Boots/Stiletto/Grumpos).
+  - [ ] **Auto-triggered cutscenes** — unlike Milestone 22's proximity-triggered battle encounters, nothing in walking mode currently launches a Cinemachronox `.s` script automatically from a real map trigger volume/entity; `--cine`/`--cine-demo` still require an explicit `SCRIPTS.dat` entry name passed on the command line.
