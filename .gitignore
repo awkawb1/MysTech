@@ -30,5 +30,8 @@ CLAUDE.local.md
 AGENTS.override.md
 GEMINI.local.md
 
+# Local environment overrides (machine-specific paths such as ANOXDATA_PATH)
+.env
+
 # anox-viewer runtime player save state (examples/interactive.rs F5/F7/--load)
 savegame.txt
