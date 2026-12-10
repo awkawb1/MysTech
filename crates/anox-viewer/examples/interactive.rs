@@ -1063,11 +1063,84 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     }
 }
 
+/// Persistent party credits + owned items (Milestone 23): populated from
+/// real `#monster` `battle_drop` reward tables (`anox_gdb::DropEntry`) on
+/// battle victory, displayed live in the Fatima **Items** tab, and carried
+/// across `save_game`/`load_game`.
+#[derive(Default, Clone)]
+struct PartyInventory {
+    credits: u32,
+    items: std::collections::BTreeMap<String, u32>,
+}
+
+/// Minimal seeded PRNG for battle loot rolls (`DropEntry::Money` ranges and
+/// `DropEntry::Item` percent chances) - not worth a `rand` dependency for a
+/// handful of dice rolls per battle, and anox-apd's `SplitMix64` is private
+/// to that crate (seeded for deterministic particle sampling, not live
+/// gameplay randomness anyway). Same splitmix64 mixing step as anox-apd's,
+/// just seeded from wall-clock time instead of a fixed seed.
+struct LootRng(u64);
+
+impl LootRng {
+    fn seeded() -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        LootRng(nanos ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn roll_percent(&mut self) -> u8 {
+        (self.next_u64() % 100) as u8
+    }
+
+    fn range_u32(&mut self, min: u32, max: u32) -> u32 {
+        if max <= min {
+            return min;
+        }
+        min + (self.next_u64() % (max - min + 1) as u64) as u32
+    }
+}
+
+/// Rolls every defeated enemy combatant's stored `battle_drop` table
+/// (`BattleCombatant::battle_drop`, resolved once at `load_battle_state`
+/// time) into `inventory`, returning `(credits_gained, item_descriptions)`
+/// for a combat-log-style summary.
+fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[BattleCombatant], rng: &mut LootRng) -> (u32, Vec<String>) {
+    let mut credits_gained = 0u32;
+    let mut items_gained = Vec::new();
+    for c in combatants.iter().filter(|c| !c.is_party) {
+        for entry in &c.battle_drop {
+            match entry {
+                anox_gdb::DropEntry::Money { min, max } => {
+                    let amount = rng.range_u32(*min, *max);
+                    credits_gained += amount;
+                    inventory.credits += amount;
+                }
+                anox_gdb::DropEntry::Item { name, chance_pct, quantity } => {
+                    let hit = chance_pct.is_none_or(|p| rng.roll_percent() < p);
+                    if hit {
+                        *inventory.items.entry(name.clone()).or_insert(0) += quantity;
+                        items_gained.push(if *quantity > 1 { format!("{quantity}x {name}") } else { name.clone() });
+                    }
+                }
+            }
+        }
+    }
+    (credits_gained, items_gained)
+}
+
 /// Save-game state for `--load` / in-game quicksave (`F5`) / quickload (`F7`)
 /// in `run_walking`. Written as plain `key=value` lines rather than pulling
-/// in a serialization crate for 7 scalar fields - matches the hand-rolled
-/// `key=value` parsers already used for the real game's own `.atd`/`.gdb`
-/// text formats elsewhere in this codebase.
+/// in a serialization crate for a handful of scalar fields plus a small
+/// item list - matches the hand-rolled `key=value` parsers already used for
+/// the real game's own `.atd`/`.gdb` text formats elsewhere in this
+/// codebase.
 struct SaveGame {
     map_name: String,
     eye: Vec3,
@@ -1075,13 +1148,25 @@ struct SaveGame {
     pitch: f32,
     vertical_vel: f32,
     populate: bool,
+    inventory: PartyInventory,
 }
 
 fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
-    let contents = format!(
-        "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\n",
-        save.map_name, save.eye.x, save.eye.y, save.eye.z, save.yaw, save.pitch, save.vertical_vel, save.populate as u8,
+    let mut contents = format!(
+        "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\ncredits={}\n",
+        save.map_name,
+        save.eye.x,
+        save.eye.y,
+        save.eye.z,
+        save.yaw,
+        save.pitch,
+        save.vertical_vel,
+        save.populate as u8,
+        save.inventory.credits,
     );
+    for (name, qty) in &save.inventory.items {
+        contents.push_str(&format!("item={name}|{qty}\n"));
+    }
     std::fs::write(path, contents)
 }
 
@@ -1091,6 +1176,7 @@ fn load_game(path: &str) -> Option<SaveGame> {
     let (mut x, mut y, mut z) = (None, None, None);
     let (mut yaw, mut pitch, mut vz) = (0f32, 0f32, 0f32);
     let mut populate = false;
+    let mut inventory = PartyInventory::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
@@ -1102,10 +1188,18 @@ fn load_game(path: &str) -> Option<SaveGame> {
             "pitch" => pitch = value.parse().unwrap_or(0.0),
             "vz" => vz = value.parse().unwrap_or(0.0),
             "populate" => populate = value.trim() == "1",
+            "credits" => inventory.credits = value.parse().unwrap_or(0),
+            "item" => {
+                if let Some((name, qty)) = value.rsplit_once('|') {
+                    if let Ok(qty) = qty.parse::<u32>() {
+                        *inventory.items.entry(name.to_string()).or_insert(0) += qty;
+                    }
+                }
+            }
             _ => {}
         }
     }
-    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate })
+    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate, inventory })
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -1131,6 +1225,7 @@ fn main() {
     let mut door_demo = false;
     let mut save_demo = false;
     let mut encounter_demo = false;
+    let mut loot_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1152,6 +1247,7 @@ fn main() {
             "--door-demo" => door_demo = true,
             "--save-demo" => save_demo = true,
             "--encounter-demo" => encounter_demo = true,
+            "--loot-demo" => loot_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1168,8 +1264,8 @@ fn main() {
     let data_dir = data_dir.expect("--data-dir <path-to-anoxdata> is required");
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
-    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo {
+    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo {
         populate = true;
     }
 
@@ -1232,6 +1328,8 @@ fn main() {
         run_save_demo(scene, renderer, window, event_loop, &data_dir, populate, &out_dir);
     } else if encounter_demo {
         run_encounter_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+    } else if loot_demo {
+        run_loot_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
@@ -1527,7 +1625,15 @@ fn run_save_demo(
                             .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                         println!("save-demo: wrote {path} (map={}, eye={eye:?})", scene.map_name);
 
-                        let save = SaveGame { map_name: scene.map_name.clone(), eye, yaw: yaw0, pitch: pitch0, vertical_vel: 0.0, populate };
+                        let save = SaveGame {
+                            map_name: scene.map_name.clone(),
+                            eye,
+                            yaw: yaw0,
+                            pitch: pitch0,
+                            vertical_vel: 0.0,
+                            populate,
+                            inventory: PartyInventory::default(),
+                        };
                         save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
                         println!("save-demo: wrote {SAVE_PATH}");
                         phase = 1;
@@ -2093,8 +2199,10 @@ fn run_walking(
     let mut vertical_vel = initial_load.as_ref().map(|s| s.vertical_vel).unwrap_or(0.0);
     let mut yaw = initial_load.as_ref().map(|s| s.yaw).unwrap_or(0.0);
     let mut pitch = initial_load.as_ref().map(|s| s.pitch).unwrap_or(0.0);
+    let mut inventory = initial_load.as_ref().map(|s| s.inventory.clone()).unwrap_or_default();
+    let mut loot_rng = LootRng::seeded();
     if initial_load.is_some() {
-        println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name);
+        println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
     }
     let mut keys = Keys::default();
     let mut jump_pressed = false;
@@ -2194,8 +2302,8 @@ fn run_walking(
                             KeyCode::Digit5 => menu_state.set_tab(4),
                             KeyCode::ArrowLeft | KeyCode::KeyA => menu_state.set_tab((menu_state.tab + 4) % 5),
                             KeyCode::ArrowRight | KeyCode::KeyD => menu_state.set_tab((menu_state.tab + 1) % 5),
-                            KeyCode::ArrowUp | KeyCode::KeyW => menu_state.move_sel(-1, menu_data.tab_len(menu_state.tab)),
-                            KeyCode::ArrowDown | KeyCode::KeyS => menu_state.move_sel(1, menu_data.tab_len(menu_state.tab)),
+                            KeyCode::ArrowUp | KeyCode::KeyW => menu_state.move_sel(-1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
+                            KeyCode::ArrowDown | KeyCode::KeyS => menu_state.move_sel(1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
                             _ => {}
                         }
                     }
@@ -2231,9 +2339,13 @@ fn run_walking(
                         }
                     }
                     KeyCode::F5 if pressed && !repeat => {
-                        let save = SaveGame { map_name: scene.map_name.clone(), eye, yaw, pitch, vertical_vel, populate };
+                        let save =
+                            SaveGame { map_name: scene.map_name.clone(), eye, yaw, pitch, vertical_vel, populate, inventory: inventory.clone() };
                         match save_game(SAVE_PATH, &save) {
-                            Ok(()) => println!("saved game to {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name),
+                            Ok(()) => println!(
+                                "saved game to {SAVE_PATH}: map={}, eye={eye:?}, credits={}",
+                                scene.map_name, inventory.credits
+                            ),
                             Err(e) => eprintln!("save failed: {e}"),
                         }
                     }
@@ -2259,10 +2371,11 @@ fn run_walking(
                             yaw = save.yaw;
                             pitch = save.pitch;
                             vertical_vel = save.vertical_vel;
+                            inventory = save.inventory;
                             active_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, (0, 0));
-                            println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}", scene.map_name);
+                            println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
                         } else {
                             println!("no save file found at {SAVE_PATH}");
                         }
@@ -2297,6 +2410,15 @@ fn run_walking(
                     match outcome {
                         BattleOutcome::Ongoing => battle_end_timer = None,
                         BattleOutcome::Victory | BattleOutcome::Defeat => {
+                            if battle_end_timer.is_none() && outcome == BattleOutcome::Victory {
+                                let (credits, items) = apply_battle_rewards(&mut inventory, &bstate.combatants, &mut loot_rng);
+                                if credits > 0 || !items.is_empty() {
+                                    println!(
+                                        "battle: rewards: {credits} credits ({} total), items: {items:?}",
+                                        inventory.credits
+                                    );
+                                }
+                            }
                             let timer = battle_end_timer.get_or_insert(0.0);
                             *timer += dt;
                             if *timer >= BATTLE_END_DELAY {
@@ -2428,7 +2550,7 @@ fn run_walking(
                         if ui_key != last_ui_key {
                             let (w, h) = renderer.as_ref().unwrap().size();
                             let ui = if menu_open {
-                                build_fatima_menu_ui(&hud, &menu_data, &menu_state, w, h)
+                                build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, w, h)
                             } else if let Some((npc_i, line_i)) = active_dialogue {
                                 if let Some(npc) = scene.npcs.get(npc_i) {
                                     let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
@@ -2495,6 +2617,10 @@ struct BattleCombatant {
     hit_flash: f32,
     lunge_timer: f32,
     lunge_dir: Vec3,
+    /// This enemy's `#monster` `battle_drop` reward table (empty for party
+    /// members), resolved once at spawn time and rolled via
+    /// `apply_battle_rewards` once the battle is won.
+    battle_drop: Vec<anox_gdb::DropEntry>,
 }
 
 impl BattleCombatant {
@@ -2908,6 +3034,7 @@ fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> Battl
             hit_flash: 0.0,
             lunge_timer: 0.0,
             lunge_dir: Vec3::ZERO,
+            battle_drop: Vec::new(),
         });
     }
 
@@ -2974,6 +3101,7 @@ fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> Battl
             hit_flash: 0.0,
             lunge_timer: 0.0,
             lunge_dir: Vec3::ZERO,
+            battle_drop: gdb_obj.and_then(|o| o.battle_drop()).unwrap_or_default(),
         });
     }
 
@@ -3932,6 +4060,122 @@ fn run_encounter_demo(
         .expect("event loop");
 }
 
+/// Scripted verification (`--loot-demo`) for Milestone 23's persistent
+/// party inventory: loads the real `bricksd1.bed` encounter (the same one
+/// `--battle-demo` uses - its `Gorian Drug Runner` enemy has a well-formed
+/// real `battle_drop` of `money=200~400;HealGrease Plus;
+/// 20%Blood Filter Fascia`), rolls `apply_battle_rewards` against it
+/// (proving the reward is genuinely sourced from `OBJECTS.dat`, not
+/// fabricated), confirms the extended `SaveGame` format round-trips the
+/// resulting credits/items through `save_game`/`load_game`, and screenshots
+/// the live Fatima **Items** tab showing the real owned loot instead of the
+/// old static catalog.
+fn run_loot_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let menu_data = load_fatima_menu(&data_dir);
+
+    let bed_name = "bricksd\\bricksd1\\bricksd1.bed".to_string();
+    let bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+    assert!(
+        bstate.combatants.iter().filter(|c| !c.is_party).all(|c| !c.battle_drop.is_empty()),
+        "expected every enemy in {bed_name} to carry a real OBJECTS.dat battle_drop table"
+    );
+
+    let mut inventory = PartyInventory::default();
+    let mut rng = LootRng::seeded();
+    let (credits, items) = apply_battle_rewards(&mut inventory, &bstate.combatants, &mut rng);
+    println!("loot-demo: rolled rewards from {bed_name}: {credits} credits, items={items:?}");
+    assert!(credits > 0 || !items.is_empty(), "expected at least one reward from a real encounter's battle_drop");
+
+    let save = SaveGame {
+        map_name: scene.map_name.clone(),
+        eye: Vec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_vel: 0.0,
+        populate: true,
+        inventory: inventory.clone(),
+    };
+    save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
+    let loaded = load_game(SAVE_PATH).expect("save file should exist and parse right after writing it");
+    assert_eq!(loaded.inventory.credits, inventory.credits, "credits should round-trip through save_game/load_game");
+    assert_eq!(loaded.inventory.items, inventory.items, "owned items should round-trip through save_game/load_game");
+    println!(
+        "loot-demo: save/load round-trip preserved {} credits across {} item stack(s)",
+        loaded.inventory.credits,
+        loaded.inventory.items.len()
+    );
+    let _ = std::fs::remove_file(SAVE_PATH);
+
+    let mut menu_state = FatimaMenuState::default();
+    menu_state.set_tab(3);
+    let mut renderer = Some(renderer);
+    let mut done = false;
+
+    // Reuse the same validated arena vantage `find_battle_camera` picked for
+    // `bstate` (already proven to frame the scene well by Milestone 16's own
+    // battle screenshots) rather than an arbitrary walking waypoint - this
+    // is a menu-overlay screenshot, not a battle, but it's still real
+    // populated `bricksd.bsp` geometry behind the translucent Fatima panel.
+    let eye = bstate.cam_base_eye;
+    let look_target = bstate.cam_target;
+    let proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+    let view_proj = proj * Mat4::look_at_rh(eye, look_target, Vec3::Z);
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, WIDTH, HEIGHT);
+                renderer.as_mut().unwrap().set_ui(&ui);
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    eprintln!("render error: {e}");
+                }
+
+                if !done {
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &[],
+                        &ui,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/23-loot-items-tab.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!("loot-demo: wrote {path}");
+                    println!("loot-demo: PASS");
+                    done = true;
+                }
+
+                if done {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        })
+        .expect("event loop");
+}
+
 // ---------------------------------------------------------------------
 // Milestone 17: Live Cinemachronox Cutscene Director (`--cine` / `--cine-demo`)
 // ---------------------------------------------------------------------
@@ -4728,9 +4972,46 @@ fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     FatimaMenuData { tabs: [party, quests, mystech, items, glossary] }
 }
 
+/// Builds the Fatima **Items** tab's live entry list from the player's
+/// actual `PartyInventory` (owned items + credits), replacing the static
+/// `OBJECTS.dat` item catalog that tab showed before Milestone 23 - picking
+/// up real battle loot now changes what this tab shows, not just the
+/// catalog of everything that exists in the game.
+fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
+    if inventory.items.is_empty() {
+        return vec![FatimaEntry {
+            title: "No items yet".to_string(),
+            subtitle: format!("CREDITS: {}", inventory.credits),
+            body: "Defeat enemies in battle to find loot - money and items are rolled from each monster's real OBJECTS.dat battle_drop reward table.".to_string(),
+        }];
+    }
+    inventory
+        .items
+        .iter()
+        .map(|(name, qty)| FatimaEntry {
+            title: if *qty > 1 { format!("{name} x{qty}") } else { name.clone() },
+            subtitle: format!("CREDITS: {}", inventory.credits),
+            body: format!("Owned quantity: {qty}. Found as real battle loot (see OBJECTS.dat battle_drop)."),
+        })
+        .collect()
+}
+
+/// Selection-bound row count for a Fatima menu tab, matching whatever
+/// `build_fatima_menu_ui` actually renders for that tab - tab 3 (Items)
+/// renders live owned items (`build_owned_items_tab`), not the static
+/// `FatimaMenuData` catalog `FatimaMenuData::tab_len` reports.
+fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize) -> usize {
+    if tab == 3 {
+        build_owned_items_tab(inventory).len()
+    } else {
+        data.tab_len(tab)
+    }
+}
+
 fn build_fatima_menu_ui(
     hud: &HudAssets,
     data: &FatimaMenuData,
+    inventory: &PartyInventory,
     state: &FatimaMenuState,
     width: u32,
     height: u32,
@@ -4798,7 +5079,8 @@ fn build_fatima_menu_ui(
 
     // Active selection row highlight in left pane
     const VISIBLE_ROWS: usize = 11;
-    let items = &data.tabs[state.tab];
+    let owned_items_tab = build_owned_items_tab(inventory);
+    let items: &[FatimaEntry] = if state.tab == 3 { &owned_items_tab } else { &data.tabs[state.tab] };
     if !items.is_empty() && state.selected >= state.scroll && state.selected < state.scroll + VISIBLE_ROWS {
         let vis_row = state.selected - state.scroll;
         let ry = content_y + 10.0 + vis_row as f32 * 38.0;
@@ -4849,12 +5131,13 @@ fn build_fatima_menu_ui(
             grid,
         ));
         let counts = format!(
-            "PARTY: {}   QUESTS: {}   MYSTECH: {}   ITEMS: {}   GLOSSARY: {}",
+            "PARTY: {}   QUESTS: {}   MYSTECH: {}   ITEMS: {}   GLOSSARY: {}   CREDITS: {}",
             data.tabs[0].len(),
             data.tabs[1].len(),
             data.tabs[2].len(),
-            data.tabs[3].len(),
-            data.tabs[4].len()
+            inventory.items.len(),
+            data.tabs[4].len(),
+            inventory.credits,
         );
         tq.extend(build_text_quads(&counts, mx + 74.0, my + 42.0, 14.5, 14.5, 10.0, 16.0, mw - 320.0, [0.80, 0.90, 0.96, 0.92], grid));
 
@@ -4965,7 +5248,7 @@ fn run_menu_demo(
                 ticks += 1;
                 let cur_size = renderer.size();
                 if cur_size != last_size {
-                    let ui = build_fatima_menu_ui(&hud, &menu_data, &state, cur_size.0, cur_size.1);
+                    let ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &state, cur_size.0, cur_size.1);
                     renderer.set_ui(&ui);
                     last_size = cur_size;
                 }
@@ -4987,7 +5270,7 @@ fn run_menu_demo(
                 }
 
                 if !saved && ticks >= 4 {
-                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &state, WIDTH, HEIGHT);
+                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &state, WIDTH, HEIGHT);
                     let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
                     let shot_vp = shot_proj * view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
