@@ -135,6 +135,14 @@ const JUMP_SPEED: f32 = 270.0;
 const STEP_HEIGHT: f32 = 18.0; // Quake II PM_StepSlideMove step-up height (stairs, curbs, door sills)
 const MIN_STEP_NORMAL: f32 = 0.7; // max slope we will step up onto
 const MAX_SLIDE_ITERATIONS: usize = 4;
+// No retail data gives a monster encounter's trigger radius (that lived in
+// the original executable); 160 units is a reimplementation choice,
+// consistent with this file's other proximity thresholds (NPC dialogue
+// uses 155, `find_demo_door`'s doorway proximity uses 64).
+const MONSTER_TRIGGER_RADIUS: f32 = 160.0;
+// How long to keep showing the "VICTORY!"/"PARTY DEFEATED" banner in an
+// auto-triggered battle before resolving back to exploration.
+const BATTLE_END_DELAY: f32 = 2.5;
 // Cap fall speed well short of the per-tick distance that could tunnel
 // through typical brush wall/floor thickness at the ~1/20s tick rate used
 // by both `run_walking` and `run_flythrough` - confirmed necessary: an
@@ -931,6 +939,61 @@ struct Scene {
     doors: Vec<DoorState>,
     changelevels: Vec<ChangeLevel>,
     npcs: Vec<NpcTrigger>,
+    monster_triggers: Vec<MonsterTrigger>,
+    battle_encounters: Vec<String>,
+}
+
+/// A walking-map BSP entity whose `classname` starts with `monster_`
+/// (confirmed present via real `entity.dat` lookups, e.g. `monster_noxgad`
+/// resolves to a "Nox Guard" `.ctc` model) - these already render as static
+/// populated-mode props. `run_walking` treats proximity to one as a combat
+/// encounter trigger, closing the loop between exploration and
+/// `--battle`/`--battle-demo`'s tactical combat.
+#[derive(Clone)]
+struct MonsterTrigger {
+    origin: Vec3,
+    classname: String,
+}
+
+fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
+    parse_entities(&bsp.entities)
+        .iter()
+        .filter_map(|e| {
+            let classname = e.get("classname")?;
+            if !classname.to_ascii_lowercase().starts_with("monster_") {
+                return None;
+            }
+            let origin = e.get("origin").and_then(|s| parse_vec3_field(s))?;
+            Some(MonsterTrigger { origin, classname: classname.clone() })
+        })
+        .collect()
+}
+
+/// Lists `BATTLE.dat` `.bed` encounter files belonging to a map, by the
+/// real retail naming convention confirmed across all 187 `.bed` files
+/// (e.g. `bricksd.bsp`'s encounters all live under `bricksd\bricksd<N>\...`):
+/// the top-level directory component matches the map's base name
+/// (filename minus `.bsp`) case-insensitively. There is no retail data
+/// linking a *specific* `monster_*` BSP entity to a *specific* numbered
+/// `.bed` file (that assignment lived in the original game's executable,
+/// not any asset format reverse-engineered here) - `run_walking` picks one
+/// of these deterministically per trigger as a reasonable reimplementation
+/// choice, documented in `MEMORY.md`, not a reverse-engineered fact.
+fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> {
+    let Ok(archive) = AdatArchive::open(format!("{data_dir}/BATTLE.dat")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = archive
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.name.to_ascii_lowercase().ends_with(".bed")
+                && e.name.split(['\\', '/']).next().is_some_and(|dir| dir.eq_ignore_ascii_case(map_base))
+        })
+        .map(|e| e.name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
@@ -962,8 +1025,11 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let doors = parse_doors(&bsp);
     let changelevels = changelevel_volumes(&bsp);
     let npcs = load_map_npcs(data_dir, map_name, &bsp);
+    let monster_triggers = load_monster_triggers(&bsp);
+    let map_base = map_name.trim_end_matches(".bsp").trim_end_matches(".BSP");
+    let battle_encounters = battle_encounters_for_map(data_dir, map_base);
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -974,6 +1040,8 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         doors.len(),
         npcs.len(),
         changelevels.len(),
+        monster_triggers.len(),
+        battle_encounters.len(),
     );
 
     Scene {
@@ -990,6 +1058,8 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         doors,
         changelevels,
         npcs,
+        monster_triggers,
+        battle_encounters,
     }
 }
 
@@ -1060,6 +1130,7 @@ fn main() {
     let mut flythrough = false;
     let mut door_demo = false;
     let mut save_demo = false;
+    let mut encounter_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1080,6 +1151,7 @@ fn main() {
             "--flythrough" => flythrough = true,
             "--door-demo" => door_demo = true,
             "--save-demo" => save_demo = true,
+            "--encounter-demo" => encounter_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1096,8 +1168,8 @@ fn main() {
     let data_dir = data_dir.expect("--data-dir <path-to-anoxdata> is required");
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
-    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo {
+    let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo {
         populate = true;
     }
 
@@ -1158,6 +1230,8 @@ fn main() {
         run_door_demo(scene, renderer, window, event_loop, &out_dir);
     } else if save_demo {
         run_save_demo(scene, renderer, window, event_loop, &data_dir, populate, &out_dir);
+    } else if encounter_demo {
+        run_encounter_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
@@ -2046,6 +2120,19 @@ fn run_walking(
     // on why a captured `FnMut` variable can't be moved out of directly.
     let mut renderer = Some(renderer);
 
+    // Auto-triggered battle encounters (Milestone 22): walking close to a
+    // real `monster_*` BSP entity (`scene.monster_triggers`) starts a real
+    // `BattleState` fight in place, reusing the exact same `battle_advance`/
+    // `battle_render`/`battle_handle_key` logic `--battle`/`--battle-demo`
+    // already use, rather than a parallel implementation.
+    let mut battle: Option<BattleState> = None;
+    let mut battle_elapsed = 0.0f32;
+    let mut battle_ui_dirty = true;
+    let mut battle_last_size = (0u32, 0u32);
+    let mut battle_end_timer: Option<f32> = None;
+    let mut pre_battle_model_count = 0usize;
+    let mut monster_defeated: HashSet<usize> = HashSet::new();
+
     event_loop
         .run(move |event, elwt| match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
@@ -2070,6 +2157,15 @@ fn run_walking(
                     let mut m = audio.mixer().lock().unwrap();
                     m.muted = !m.muted;
                     println!("audio: muted={}", m.muted);
+                    return;
+                }
+                if let Some(bstate) = battle.as_mut() {
+                    // Movement, Tab-menu, dialogue, and save/load all route to battle
+                    // input instead while an auto-triggered encounter is active - there
+                    // is no fleeing a forced encounter in this reimplementation.
+                    if pressed && !repeat && battle_handle_key(bstate, code) {
+                        battle_ui_dirty = true;
+                    }
                     return;
                 }
                 if pressed && !repeat && matches!(code, KeyCode::Tab | KeyCode::KeyM) {
@@ -2157,6 +2253,7 @@ fn run_walking(
                                     .expect("create live renderer for loaded map"),
                                 );
                                 scene = new_scene;
+                                monster_defeated.clear();
                             }
                             eye = save.eye;
                             yaw = save.yaw;
@@ -2184,99 +2281,186 @@ fn run_walking(
                 let dt = (now - last_frame).as_secs_f32().min(0.1);
                 last_frame = now;
 
-                let forward_look = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
-                let forward_flat = Vec3::new(yaw.cos(), yaw.sin(), 0.0).normalize_or_zero();
-                let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
-                let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
-                let mut wish = Vec3::ZERO;
-                if active_dialogue.is_none() && !menu_open {
-                    if keys.forward {
-                        wish += forward_flat;
-                    }
-                    if keys.back {
-                        wish -= forward_flat;
-                    }
-                    if keys.right {
-                        wish += right;
-                    }
-                    if keys.left {
-                        wish -= right;
-                    }
-                }
-                let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
-
-                update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
-                let (new_eye, new_vz, _grounded) =
-                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none() && !menu_open, dt);
-                eye = new_eye;
-                vertical_vel = new_vz;
-
-                for cl in &scene.changelevels {
-                    if point_in_aabb(eye, cl.mins, cl.maxs) {
-                        let map_file = format!("{}.bsp", cl.target_map);
-                        println!("crossed trigger_changelevel -> {map_file} (target {:?})", cl.target_name);
-                        let new_scene = load_scene(&data_dir, &map_file, populate);
-                        let (spawn_origin, _spawn_angle) =
-                            find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
-                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
-                        vertical_vel = 0.0;
-                        active_dialogue = None;
-                        menu_open = false;
-                        last_ui_key = (None, None, None, (0, 0));
-                        drop(renderer.take());
-                        renderer = Some(
-                            pollster::block_on(LiveRenderer::new(
-                                window.clone(),
-                                &new_scene.map_mesh,
-                                &new_scene.map_textures,
-                                &new_scene.models,
-                                new_scene.skybox.as_ref(),
-                            ))
-                            .expect("create live renderer for new map"),
-                        );
-                        scene = new_scene;
-                        break;
-                    }
-                }
-
-                // Refresh live HUD / Fatima menu / NPC prompt / APE dialogue overlay only when state changes.
-                let near = nearest_npc(&scene.npcs, eye, 155.0);
-                let menu_key = menu_open.then_some((menu_state.tab, menu_state.selected));
-                let ui_key = (near, active_dialogue, menu_key, renderer.as_ref().unwrap().size());
-                if ui_key != last_ui_key {
-                    let (w, h) = renderer.as_ref().unwrap().size();
-                    let ui = if menu_open {
-                        build_fatima_menu_ui(&hud, &menu_data, &menu_state, w, h)
-                    } else if let Some((npc_i, line_i)) = active_dialogue {
-                        if let Some(npc) = scene.npcs.get(npc_i) {
-                            let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
-                            hud.build_ui(w, h, None, Some((spk, txt, line_i, npc.lines.len())))
-                        } else {
-                            hud.build_ui(w, h, None, None)
+                if let Some(bstate) = battle.as_mut() {
+                    let outcome = battle_advance(bstate, dt, &mut battle_elapsed, &mut battle_ui_dirty);
+                    battle_render(
+                        &mut scene,
+                        bstate,
+                        renderer.as_mut().unwrap(),
+                        &hud,
+                        &window,
+                        dt,
+                        battle_elapsed,
+                        &mut battle_ui_dirty,
+                        &mut battle_last_size,
+                    );
+                    match outcome {
+                        BattleOutcome::Ongoing => battle_end_timer = None,
+                        BattleOutcome::Victory | BattleOutcome::Defeat => {
+                            let timer = battle_end_timer.get_or_insert(0.0);
+                            *timer += dt;
+                            if *timer >= BATTLE_END_DELAY {
+                                println!("battle: encounter resolved ({outcome:?}), resuming exploration");
+                                scene.models.truncate(pre_battle_model_count);
+                                drop(renderer.take());
+                                renderer = Some(
+                                    pollster::block_on(LiveRenderer::new(
+                                        window.clone(),
+                                        &scene.map_mesh,
+                                        &scene.map_textures,
+                                        &scene.models,
+                                        scene.skybox.as_ref(),
+                                    ))
+                                    .expect("create live renderer after battle"),
+                                );
+                                battle = None;
+                                battle_end_timer = None;
+                                last_ui_key = (None, None, None, (0, 0));
+                                last_frame = Instant::now();
+                            }
                         }
-                    } else if let Some(npc_i) = near {
-                        let prompt = format!("[E] TALK TO {}", scene.npcs[npc_i].display_name.to_ascii_uppercase());
-                        hud.build_ui(w, h, Some(&prompt), None)
-                    } else {
-                        hud.build_ui(w, h, None, None)
-                    };
-                    renderer.as_mut().unwrap().set_ui(&ui);
-                    last_ui_key = ui_key;
-                }
-
-                let view = Mat4::look_at_rh(eye, eye + forward_look, Vec3::Z);
-                let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
-                let view_proj = proj * view;
-
-                let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                match renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
-                    Ok(_) => {}
-                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                        let size = window.inner_size();
-                        renderer.as_mut().unwrap().resize(size.width, size.height);
                     }
-                    Err(e) => eprintln!("render error: {e}"),
+                } else {
+                    let forward_look = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
+                    let forward_flat = Vec3::new(yaw.cos(), yaw.sin(), 0.0).normalize_or_zero();
+                    let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
+                    let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
+                    let mut wish = Vec3::ZERO;
+                    if active_dialogue.is_none() && !menu_open {
+                        if keys.forward {
+                            wish += forward_flat;
+                        }
+                        if keys.back {
+                            wish -= forward_flat;
+                        }
+                        if keys.right {
+                            wish += right;
+                        }
+                        if keys.left {
+                            wish -= right;
+                        }
+                    }
+                    let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
+
+                    update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
+                    let (new_eye, new_vz, _grounded) =
+                        step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none() && !menu_open, dt);
+                    eye = new_eye;
+                    vertical_vel = new_vz;
+
+                    for cl in &scene.changelevels {
+                        if point_in_aabb(eye, cl.mins, cl.maxs) {
+                            let map_file = format!("{}.bsp", cl.target_map);
+                            println!("crossed trigger_changelevel -> {map_file} (target {:?})", cl.target_name);
+                            let new_scene = load_scene(&data_dir, &map_file, populate);
+                            let (spawn_origin, _spawn_angle) =
+                                find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
+                            eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
+                            vertical_vel = 0.0;
+                            active_dialogue = None;
+                            menu_open = false;
+                            last_ui_key = (None, None, None, (0, 0));
+                            monster_defeated.clear();
+                            drop(renderer.take());
+                            renderer = Some(
+                                pollster::block_on(LiveRenderer::new(
+                                    window.clone(),
+                                    &new_scene.map_mesh,
+                                    &new_scene.map_textures,
+                                    &new_scene.models,
+                                    new_scene.skybox.as_ref(),
+                                ))
+                                .expect("create live renderer for new map"),
+                            );
+                            scene = new_scene;
+                            break;
+                        }
+                    }
+
+                    // Auto-triggered battle encounter: walking within range of a real
+                    // `monster_*` BSP entity starts a real fight in place (see
+                    // `MonsterTrigger`/`battle_encounters_for_map` docs for how the
+                    // specific `.bed` is chosen - a reimplementation choice, not
+                    // reverse-engineered retail data).
+                    if active_dialogue.is_none() && !menu_open {
+                        for (i, trig) in scene.monster_triggers.iter().enumerate() {
+                            if monster_defeated.contains(&i) || scene.battle_encounters.is_empty() {
+                                continue;
+                            }
+                            if eye.distance(trig.origin) >= MONSTER_TRIGGER_RADIUS {
+                                continue;
+                            }
+                            let bed_name = scene.battle_encounters[i % scene.battle_encounters.len()].clone();
+                            println!("walking: encountered {} near {:?} -> battle {bed_name}", trig.classname, trig.origin);
+                            monster_defeated.insert(i);
+                            pre_battle_model_count = scene.models.len();
+                            let bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                            drop(renderer.take());
+                            renderer = Some(
+                                pollster::block_on(LiveRenderer::new(
+                                    window.clone(),
+                                    &scene.map_mesh,
+                                    &scene.map_textures,
+                                    &scene.models,
+                                    scene.skybox.as_ref(),
+                                ))
+                                .expect("create live renderer for battle"),
+                            );
+                            battle_last_size = renderer.as_ref().unwrap().size();
+                            battle = Some(bstate);
+                            battle_elapsed = 0.0;
+                            battle_ui_dirty = true;
+                            battle_end_timer = None;
+                            if cursor_grabbed {
+                                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                                window.set_cursor_visible(true);
+                                cursor_grabbed = false;
+                            }
+                            break;
+                        }
+                    }
+
+                    if battle.is_none() {
+                        // Refresh live HUD / Fatima menu / NPC prompt / APE dialogue overlay only when state changes.
+                        let near = nearest_npc(&scene.npcs, eye, 155.0);
+                        let menu_key = menu_open.then_some((menu_state.tab, menu_state.selected));
+                        let ui_key = (near, active_dialogue, menu_key, renderer.as_ref().unwrap().size());
+                        if ui_key != last_ui_key {
+                            let (w, h) = renderer.as_ref().unwrap().size();
+                            let ui = if menu_open {
+                                build_fatima_menu_ui(&hud, &menu_data, &menu_state, w, h)
+                            } else if let Some((npc_i, line_i)) = active_dialogue {
+                                if let Some(npc) = scene.npcs.get(npc_i) {
+                                    let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
+                                    hud.build_ui(w, h, None, Some((spk, txt, line_i, npc.lines.len())))
+                                } else {
+                                    hud.build_ui(w, h, None, None)
+                                }
+                            } else if let Some(npc_i) = near {
+                                let prompt = format!("[E] TALK TO {}", scene.npcs[npc_i].display_name.to_ascii_uppercase());
+                                hud.build_ui(w, h, Some(&prompt), None)
+                            } else {
+                                hud.build_ui(w, h, None, None)
+                            };
+                            renderer.as_mut().unwrap().set_ui(&ui);
+                            last_ui_key = ui_key;
+                        }
+
+                        let view = Mat4::look_at_rh(eye, eye + forward_look, Vec3::Z);
+                        let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
+                        let view_proj = proj * view;
+
+                        let d_xforms = door_transforms(&scene.doors);
+                        let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                        match renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                            Ok(_) => {}
+                            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                                let size = window.inner_size();
+                                renderer.as_mut().unwrap().resize(size.width, size.height);
+                            }
+                            Err(e) => eprintln!("render error: {e}"),
+                        }
+                    }
                 }
                 window.request_redraw();
             }
@@ -3163,6 +3347,224 @@ fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
     state.active_hero = None;
 }
 
+/// Outcome of one [`battle_tick`] call, letting a caller (standalone
+/// `run_battle`, or auto-triggered battle mode inside `run_walking`) decide
+/// what to do once the fight is over - `run_battle` just keeps showing the
+/// banner forever, while `run_walking` uses this to resolve back to
+/// exploration after a short delay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BattleOutcome {
+    Ongoing,
+    Victory,
+    Defeat,
+}
+
+/// Non-movement key input shared between standalone `--battle`/`--battle-demo`
+/// (`run_battle`) and auto-triggered battles inside `run_walking`: cycling the
+/// targeted enemy (`Tab`) and issuing the active hero's 4 battle commands
+/// (melee/MysTech/heal/etc, `Digit1`-`Digit4`). Returns whether the caller's
+/// `ui_dirty` flag should be set. Movement/camera keys and `Escape` are left
+/// to each caller since their meaning differs (standalone demo quits on
+/// `Escape`; auto-triggered battles don't support fleeing).
+fn battle_handle_key(state: &mut BattleState, code: KeyCode) -> bool {
+    match code {
+        KeyCode::Tab => {
+            let enemies: Vec<usize> =
+                state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
+            if enemies.is_empty() {
+                return false;
+            }
+            let cur = enemies.iter().position(|&i| i == state.selected_enemy).unwrap_or(0);
+            state.selected_enemy = enemies[(cur + 1) % enemies.len()];
+            true
+        }
+        KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 => {
+            let Some(hi) = state.active_hero else { return false };
+            let action = match code {
+                KeyCode::Digit1 => 1,
+                KeyCode::Digit2 => 2,
+                KeyCode::Digit3 => 3,
+                _ => 4,
+            };
+            execute_hero_action(state, hi, action);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Result of one [`battle_tick`]: the render inputs the caller needs to
+/// actually draw the frame (`render_with_doors` plus, for `--battle-demo`'s
+/// one special screenshot, a headless re-render), and whether the fight
+/// has been won or lost.
+struct BattleFrameResult {
+    eye: Vec3,
+    d_xforms: Vec<(usize, Mat4)>,
+    particle_batches: Vec<ParticleBatch>,
+    live_particle_count: usize,
+}
+
+/// Advances one tick of battle simulation only (no rendering): hit-flash/
+/// lunge animation decay, ATB gauge charging, hero/monster turn resolution
+/// (via `evaluate_monster_ai`), and the victory/defeat banner text. Split
+/// out from rendering (`battle_render`) so a caller like `--battle-demo`'s
+/// scripted auto-cast can act on a just-readied hero (`state.active_hero`)
+/// *between* turn resolution and rendering, in the same frame.
+fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32, ui_dirty: &mut bool) -> BattleOutcome {
+    *elapsed_total += dt;
+
+    let party_alive = state.combatants.iter().any(|c| c.is_party && c.alive());
+    let enemies_alive = state.combatants.iter().any(|c| !c.is_party && c.alive());
+
+    // Advance hit-flash and lunge animations
+    for c in &mut state.combatants {
+        if c.hit_flash > 0.0 {
+            c.hit_flash = (c.hit_flash - dt).max(0.0);
+        }
+        if c.lunge_timer > 0.0 {
+            c.lunge_timer = (c.lunge_timer - dt).max(0.0);
+        }
+    }
+
+    // Advance ATB gauges when waiting for next turn
+    if party_alive && enemies_alive {
+        if state.active_hero.is_none() {
+            for c in &mut state.combatants {
+                if c.alive() {
+                    c.atb = (c.atb + c.atb_speed * dt).min(1.0);
+                }
+            }
+            if let Some(hi) = state.combatants.iter().position(|c| c.is_party && c.alive() && c.atb >= 1.0) {
+                state.active_hero = Some(hi);
+                state.turn_banner = format!("READY: {}'S TURN!", state.combatants[hi].name);
+                *ui_dirty = true;
+            } else if let Some(ei) = state.combatants.iter().position(|c| !c.is_party && c.alive() && c.atb >= 1.0) {
+                let (verb, target_idx, dmg, use_vfx) = evaluate_monster_ai(state, ei);
+                let ename = state.combatants[ei].name.clone();
+                let tname = state.combatants[target_idx].name.clone();
+                let dir = (state.combatants[target_idx].origin - state.combatants[ei].origin).normalize_or_zero();
+                state.combatants[ei].atb = 0.0;
+                state.combatants[ei].lunge_timer = 0.35;
+                state.combatants[ei].lunge_dir = dir;
+                state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
+                state.combatants[target_idx].hit_flash = 0.45;
+                if use_vfx && state.apd_effects.len() > 1 {
+                    state.active_fx.push(ActiveParticleEffect {
+                        apd_index: 1,
+                        origin: state.combatants[target_idx].origin + Vec3::new(0.0, 0.0, 34.0),
+                        elapsed: 0.0,
+                        duration: 1.2,
+                    });
+                }
+                state.combat_log = format!("{ename} ({}) HITS {tname} FOR {dmg} DMG!", verb.to_ascii_uppercase());
+                *ui_dirty = true;
+            } else {
+                // Refresh ATB bars smoothly while charging
+                *ui_dirty = true;
+            }
+        }
+    } else {
+        state.turn_banner = if party_alive { "VICTORY!".to_string() } else { "PARTY DEFEATED".to_string() };
+        *ui_dirty = true;
+    }
+
+    if !party_alive {
+        BattleOutcome::Defeat
+    } else if !enemies_alive {
+        BattleOutcome::Victory
+    } else {
+        BattleOutcome::Ongoing
+    }
+}
+
+/// One frame of live tactical battle rendering, shared between standalone
+/// `run_battle` and auto-triggered battles inside `run_walking`: syncs
+/// combatant transforms/tints to both the renderer and `scene.models` (so
+/// headless screenshots see them too), computes the gently-swaying tactical
+/// camera, simulates+uploads live APD1 particle effects, rebuilds the
+/// battle HUD when dirty, and renders the frame. Call `battle_advance`
+/// first each tick to update combat state.
+#[allow(clippy::too_many_arguments)]
+fn battle_render(
+    scene: &mut Scene,
+    state: &mut BattleState,
+    renderer: &mut LiveRenderer,
+    hud: &HudAssets,
+    window: &Window,
+    dt: f32,
+    elapsed_total: f32,
+    ui_dirty: &mut bool,
+    last_size: &mut (u32, u32),
+) -> BattleFrameResult {
+    // Sync combatant transforms & hit tints to both LiveRenderer and scene.models (for screenshot).
+    for c in &state.combatants {
+        let xf = c.world_transform();
+        let tint = c.current_tint();
+        for &mi in &c.model_indices {
+            renderer.set_model_transform(mi, xf);
+            renderer.set_model_tint(mi, tint);
+            if let Some(sm) = scene.models.get_mut(mi) {
+                sm.transform = xf;
+                sm.tint = tint;
+            }
+        }
+    }
+
+    // Gentle tactical camera sway around the validated arena vantage
+    let offset = state.cam_base_eye - state.cam_target;
+    let sway = (elapsed_total * state.cam_orbit_speed.to_radians() * 0.25).sin() * 0.14;
+    let (s, c) = sway.sin_cos();
+    let eye = state.cam_target + Vec3::new(offset.x * c - offset.y * s, offset.x * s + offset.y * c, offset.z);
+    let forward = (state.cam_target - eye).normalize_or_zero();
+    let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
+    let cam_up = cam_right.cross(forward).normalize_or_zero();
+
+    // Simulate & upload active live APD1 particles
+    let mut live_particles = Vec::new();
+    for fx in &mut state.active_fx {
+        fx.elapsed += dt;
+        if let Some(apd) = state.apd_effects.get(fx.apd_index) {
+            live_particles.extend(apd.sample_particles(fx.origin.to_array(), fx.elapsed.max(0.05), 42));
+        }
+    }
+    state.active_fx.retain(|fx| fx.elapsed < fx.duration);
+
+    let particle_batches: Vec<ParticleBatch> = if !live_particles.is_empty() {
+        build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+    } else {
+        Vec::new()
+    };
+    renderer.set_particles(&particle_batches);
+
+    let cur_size = renderer.size();
+    if *ui_dirty || cur_size != *last_size {
+        let ui = build_battle_ui(hud, state, cur_size.0, cur_size.1);
+        renderer.set_ui(&ui);
+        *last_size = cur_size;
+        *ui_dirty = false;
+    }
+
+    let view = Mat4::look_at_rh(eye, state.cam_target, Vec3::Z);
+    let proj = Mat4::perspective_rh(62f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
+    let view_proj = proj * view;
+    let d_xforms = door_transforms(&scene.doors);
+    let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+    if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+        match e {
+            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                let sz = window.inner_size();
+                renderer.resize(sz.width, sz.height);
+                *ui_dirty = true;
+            }
+            other => eprintln!("render error: {other}"),
+        }
+    }
+
+    let live_particle_count = live_particles.len();
+    BattleFrameResult { eye, d_xforms, particle_batches, live_particle_count }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_battle(
     mut scene: Scene,
@@ -3194,43 +3596,13 @@ fn run_battle(
             Event::WindowEvent {
                 event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ks, repeat, .. }, .. },
                 ..
-            } if ks == ElementState::Pressed && !repeat && !demo_mode => match code {
-                KeyCode::Escape => elwt.exit(),
-                KeyCode::Tab => {
-                    let enemies: Vec<usize> =
-                        state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
-                    if !enemies.is_empty() {
-                        let cur = enemies.iter().position(|&i| i == state.selected_enemy).unwrap_or(0);
-                        state.selected_enemy = enemies[(cur + 1) % enemies.len()];
-                        ui_dirty = true;
-                    }
+            } if ks == ElementState::Pressed && !repeat && !demo_mode => {
+                if code == KeyCode::Escape {
+                    elwt.exit();
+                } else if battle_handle_key(&mut state, code) {
+                    ui_dirty = true;
                 }
-                KeyCode::Digit1 => {
-                    if let Some(hi) = state.active_hero {
-                        execute_hero_action(&mut state, hi, 1);
-                        ui_dirty = true;
-                    }
-                }
-                KeyCode::Digit2 => {
-                    if let Some(hi) = state.active_hero {
-                        execute_hero_action(&mut state, hi, 2);
-                        ui_dirty = true;
-                    }
-                }
-                KeyCode::Digit3 => {
-                    if let Some(hi) = state.active_hero {
-                        execute_hero_action(&mut state, hi, 3);
-                        ui_dirty = true;
-                    }
-                }
-                KeyCode::Digit4 => {
-                    if let Some(hi) = state.active_hero {
-                        execute_hero_action(&mut state, hi, 4);
-                        ui_dirty = true;
-                    }
-                }
-                _ => {}
-            },
+            }
             Event::AboutToWait => {
                 let dt = if demo_mode {
                     demo_ticks += 1;
@@ -3241,62 +3613,8 @@ fn run_battle(
                     last_frame = now;
                     d
                 };
-                elapsed_total += dt;
 
-                let party_alive = state.combatants.iter().any(|c| c.is_party && c.alive());
-                let enemies_alive = state.combatants.iter().any(|c| !c.is_party && c.alive());
-
-                // Advance hit-flash and lunge animations
-                for c in &mut state.combatants {
-                    if c.hit_flash > 0.0 {
-                        c.hit_flash = (c.hit_flash - dt).max(0.0);
-                    }
-                    if c.lunge_timer > 0.0 {
-                        c.lunge_timer = (c.lunge_timer - dt).max(0.0);
-                    }
-                }
-
-                // Advance ATB gauges when waiting for next turn
-                if party_alive && enemies_alive {
-                    if state.active_hero.is_none() {
-                        for c in &mut state.combatants {
-                            if c.alive() {
-                                c.atb = (c.atb + c.atb_speed * dt).min(1.0);
-                            }
-                        }
-                        if let Some(hi) = state.combatants.iter().position(|c| c.is_party && c.alive() && c.atb >= 1.0) {
-                            state.active_hero = Some(hi);
-                            state.turn_banner = format!("READY: {}'S TURN!", state.combatants[hi].name);
-                            ui_dirty = true;
-                        } else if let Some(ei) = state.combatants.iter().position(|c| !c.is_party && c.alive() && c.atb >= 1.0) {
-                            let (verb, target_idx, dmg, use_vfx) = evaluate_monster_ai(&state, ei);
-                            let ename = state.combatants[ei].name.clone();
-                            let tname = state.combatants[target_idx].name.clone();
-                            let dir = (state.combatants[target_idx].origin - state.combatants[ei].origin).normalize_or_zero();
-                            state.combatants[ei].atb = 0.0;
-                            state.combatants[ei].lunge_timer = 0.35;
-                            state.combatants[ei].lunge_dir = dir;
-                            state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
-                            state.combatants[target_idx].hit_flash = 0.45;
-                            if use_vfx && state.apd_effects.len() > 1 {
-                                state.active_fx.push(ActiveParticleEffect {
-                                    apd_index: 1,
-                                    origin: state.combatants[target_idx].origin + Vec3::new(0.0, 0.0, 34.0),
-                                    elapsed: 0.0,
-                                    duration: 1.2,
-                                });
-                            }
-                            state.combat_log = format!("{ename} ({}) HITS {tname} FOR {dmg} DMG!", verb.to_ascii_uppercase());
-                            ui_dirty = true;
-                        } else {
-                            // Refresh ATB bars smoothly while charging
-                            ui_dirty = true;
-                        }
-                    }
-                } else {
-                    state.turn_banner = if party_alive { "VICTORY!".to_string() } else { "PARTY DEFEATED".to_string() };
-                    ui_dirty = true;
-                }
+                battle_advance(&mut state, dt, &mut elapsed_total, &mut ui_dirty);
 
                 // In --battle-demo, have Boots cast Blue MysTech on Gorian Drug Runner #1 once ready!
                 if demo_mode && !demo_cast_done {
@@ -3313,83 +3631,21 @@ fn run_battle(
                     }
                 }
 
-                // Sync combatant transforms & hit tints to both LiveRenderer and scene.models (for screenshot).
-                for c in &state.combatants {
-                    let xf = c.world_transform();
-                    let tint = c.current_tint();
-                    for &mi in &c.model_indices {
-                        renderer.set_model_transform(mi, xf);
-                        renderer.set_model_tint(mi, tint);
-                        if let Some(sm) = scene.models.get_mut(mi) {
-                            sm.transform = xf;
-                            sm.tint = tint;
-                        }
-                    }
-                }
-
-                // Gentle tactical camera sway around the validated arena vantage
-                let offset = state.cam_base_eye - state.cam_target;
-                let sway = (elapsed_total * state.cam_orbit_speed.to_radians() * 0.25).sin() * 0.14;
-                let (s, c) = sway.sin_cos();
-                let eye = state.cam_target + Vec3::new(offset.x * c - offset.y * s, offset.x * s + offset.y * c, offset.z);
-                let forward = (state.cam_target - eye).normalize_or_zero();
-                let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
-                let cam_up = cam_right.cross(forward).normalize_or_zero();
-
-                // Simulate & upload active live APD1 particles
-                let mut live_particles = Vec::new();
-                for fx in &mut state.active_fx {
-                    fx.elapsed += dt;
-                    if let Some(apd) = state.apd_effects.get(fx.apd_index) {
-                        live_particles.extend(apd.sample_particles(fx.origin.to_array(), fx.elapsed.max(0.05), 42));
-                    }
-                }
-                state.active_fx.retain(|fx| fx.elapsed < fx.duration);
-
-                let particle_batches: Vec<ParticleBatch> = if !live_particles.is_empty() {
-                    build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
-                } else {
-                    Vec::new()
-                };
-                renderer.set_particles(&particle_batches);
-
-                let cur_size = renderer.size();
-                if ui_dirty || cur_size != last_size {
-                    let ui = build_battle_ui(&hud, &state, cur_size.0, cur_size.1);
-                    renderer.set_ui(&ui);
-                    last_size = cur_size;
-                    ui_dirty = false;
-                }
-
-                let view = Mat4::look_at_rh(eye, state.cam_target, Vec3::Z);
-                let proj = Mat4::perspective_rh(62f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
-                let view_proj = proj * view;
-                let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-
-                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
-                    match e {
-                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
-                            let sz = window.inner_size();
-                            renderer.resize(sz.width, sz.height);
-                            ui_dirty = true;
-                        }
-                        other => eprintln!("render error: {other}"),
-                    }
-                }
+                let frame = battle_render(&mut scene, &mut state, &mut renderer, &hud, &window, dt, elapsed_total, &mut ui_dirty, &mut last_size);
 
                 // In --battle-demo, capture the peak of the Blue MysTech particle burst on Gorian #1!
                 if demo_mode && demo_cast_done && !demo_saved && !state.active_fx.is_empty() && state.active_fx[0].elapsed >= 0.48 {
                     let shot_ui = build_battle_ui(&hud, &state, WIDTH, HEIGHT);
                     let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
-                    let shot_vp = shot_proj * view;
+                    let shot_view = Mat4::look_at_rh(frame.eye, state.cam_target, Vec3::Z);
+                    let shot_vp = shot_proj * shot_view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
                         &scene.map_mesh,
                         &scene.map_textures,
                         &scene.models,
-                        scene.skybox.as_ref().map(|s| (s, eye)),
-                        &d_xforms,
-                        &particle_batches,
+                        scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                        &frame.d_xforms,
+                        &frame.particle_batches,
                         &shot_ui,
                         shot_vp,
                         WIDTH,
@@ -3400,8 +3656,7 @@ fn run_battle(
                         .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!(
                         "battle-demo: wrote {path} (particles={}, log={:?})",
-                        live_particles.len(),
-                        state.combat_log
+                        frame.live_particle_count, state.combat_log
                     );
                     demo_saved = true;
                 }
@@ -3417,6 +3672,265 @@ fn run_battle(
         .expect("event loop");
 }
 
+/// Finds an open horizontal approach point around `target` at roughly
+/// `pref_dist`, falling back to closer distances/more directions if nothing
+/// at the preferred distance is open. Unlike `find_vantage` (which also
+/// tries looking straight down/up - ideal for framing an isolated model,
+/// not for "walk in from open ground"), every direction here stays in the
+/// XY plane.
+fn horizontal_vantage(bsp: &BspFile, target: Vec3, pref_dist: f32) -> Option<Vec3> {
+    let to_bspvec = |v: Vec3| anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z };
+    let is_open = |p: Vec3| bsp.leaf_at(to_bspvec(p)).contents & anox_bsp::CONTENTS_SOLID == 0;
+    const DIRS: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)];
+    for &dist in &[pref_dist, pref_dist * 0.75, pref_dist * 0.5, 96.0, 64.0] {
+        for (dx, dy) in DIRS {
+            let dir = Vec3::new(dx, dy, 0.0).normalize();
+            let p = target + dir * dist;
+            if is_open(p + Vec3::new(0.0, 0.0, 40.0)) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Scripted live-window verification (`--encounter-demo`) for Milestone 22's
+/// auto-triggered battle encounters: walks the *real* physics path
+/// (`step_physics`, same as `--door-demo`/`--flythrough`) toward a real
+/// `monster_*` BSP entity in `bricksd.bsp` (`Scene::monster_triggers`),
+/// crosses the exact same `MONSTER_TRIGGER_RADIUS` proximity check
+/// `run_walking` uses, and enters a real `BattleState` fight via the same
+/// `load_battle_state`/`battle_advance`/`battle_render` functions
+/// `run_walking`'s inline battle mode calls - not a parallel
+/// implementation. Forces a fast, deterministic win (enemies start at 1 HP;
+/// each hero turn automatically casts Blue MysTech on the nearest living
+/// enemy, same action `--battle-demo` showcases) so the encounter resolves
+/// quickly, then confirms the exact same resolution path `run_walking` uses
+/// actually fires: combatant models are stripped back to the pre-battle
+/// count, the `LiveRenderer` is rebuilt, and the player is back in
+/// exploration. Saves one screenshot per phase (`22-encounter-*.png`).
+fn run_encounter_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+
+    let (trig_idx, trig) = scene
+        .monster_triggers
+        .iter()
+        .cloned()
+        .enumerate()
+        .find(|_| !scene.battle_encounters.is_empty())
+        .expect("bricksd.bsp should have a monster trigger with a resolvable .bed encounter for --encounter-demo");
+    let bed_name = scene.battle_encounters[trig_idx % scene.battle_encounters.len()].clone();
+    println!("encounter-demo: targeting monster trigger #{trig_idx} ({}) at {:?} -> {bed_name}", trig.classname, trig.origin);
+
+    // `find_vantage` also tries vertical approach directions (good for framing
+    // an isolated model close-up, its original use case) - a vertical camera
+    // here would point almost straight down/up while "walking in," producing
+    // a confusing near-black establishing shot. This wants a horizontal
+    // approach clearly outside `MONSTER_TRIGGER_RADIUS` so there's real
+    // ground to walk across first.
+    let start = horizontal_vantage(&scene.bsp, trig.origin, MONSTER_TRIGGER_RADIUS + 120.0)
+        .unwrap_or(trig.origin + Vec3::new(MONSTER_TRIGGER_RADIUS + 120.0, 0.0, 0.0));
+    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, start + Vec3::new(0.0, 0.0, 40.0));
+    let mut vertical_vel = 0.0f32;
+
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
+    let mut renderer = Some(renderer);
+
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+    let mut phase = 0u32;
+    let mut battle: Option<BattleState> = None;
+    let mut battle_elapsed = 0.0f32;
+    let mut battle_ui_dirty = true;
+    let mut battle_last_size = (0u32, 0u32);
+    let mut battle_end_timer = 0.0f32;
+    let mut ticks = 0u32;
+    let mut pre_battle_model_count = 0usize;
+    let mut shot_exploring = false;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                ticks += 1;
+
+                if let Some(bstate) = battle.as_mut() {
+                    let outcome = battle_advance(bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                    if let Some(hi) = bstate.active_hero {
+                        execute_hero_action(bstate, hi, 2);
+                        battle_ui_dirty = true;
+                    }
+                    let frame = battle_render(
+                        &mut scene,
+                        bstate,
+                        renderer.as_mut().unwrap(),
+                        &hud,
+                        &window,
+                        VIRTUAL_DT,
+                        battle_elapsed,
+                        &mut battle_ui_dirty,
+                        &mut battle_last_size,
+                    );
+
+                    if phase == 1 && !bstate.active_fx.is_empty() {
+                        let shot_ui = build_battle_ui(&hud, bstate, WIDTH, HEIGHT);
+                        let shot_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                        let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, bstate.cam_target, Vec3::Z);
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                            &frame.d_xforms,
+                            &frame.particle_batches,
+                            &shot_ui,
+                            shot_vp,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/22-encounter-battle.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("encounter-demo: wrote {path} (log={:?})", bstate.combat_log);
+                        phase = 2;
+                    }
+
+                    match outcome {
+                        BattleOutcome::Ongoing => {}
+                        BattleOutcome::Victory | BattleOutcome::Defeat => {
+                            battle_end_timer += VIRTUAL_DT;
+                            if battle_end_timer >= BATTLE_END_DELAY {
+                                println!("encounter-demo: battle resolved ({outcome:?}), resuming exploration");
+                                scene.models.truncate(pre_battle_model_count);
+                                drop(renderer.take());
+                                renderer = Some(
+                                    pollster::block_on(LiveRenderer::new(
+                                        window.clone(),
+                                        &scene.map_mesh,
+                                        &scene.map_textures,
+                                        &scene.models,
+                                        scene.skybox.as_ref(),
+                                    ))
+                                    .expect("create live renderer after battle"),
+                                );
+                                battle = None;
+                                phase = 3;
+                            }
+                        }
+                    }
+                } else {
+                    match phase {
+                        0 => {
+                            let to_target = trig.origin - eye;
+                            let horiz = Vec3::new(to_target.x, to_target.y, 0.0);
+                            let wish = if horiz.length() > 4.0 { horiz.normalize() * WALK_SPEED } else { Vec3::ZERO };
+                            let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                            eye = new_eye;
+                            vertical_vel = new_vz;
+
+                            let dist = eye.distance(trig.origin);
+                            if !shot_exploring && ticks >= 5 {
+                                let look = (trig.origin - eye).normalize_or_zero();
+                                let view_proj = proj * Mat4::look_at_rh(eye, eye + look, Vec3::Z);
+                                let d_xforms = door_transforms(&scene.doors);
+                                let img = render_headless_models_with_sky_and_doors(
+                                    &scene.map_mesh,
+                                    &scene.map_textures,
+                                    &scene.models,
+                                    scene.skybox.as_ref().map(|s| (s, eye)),
+                                    &d_xforms,
+                                    view_proj,
+                                    WIDTH,
+                                    HEIGHT,
+                                );
+                                let path = format!("{out_dir}/22-encounter-exploring.png");
+                                image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                                println!("encounter-demo: wrote {path} (distance to monster={dist:.1})");
+                                shot_exploring = true;
+                            }
+
+                            if dist < MONSTER_TRIGGER_RADIUS {
+                                println!("encounter-demo: crossed MONSTER_TRIGGER_RADIUS at distance={dist:.1}, starting battle");
+                                pre_battle_model_count = scene.models.len();
+                                let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                                for c in bstate.combatants.iter_mut().filter(|c| !c.is_party) {
+                                    c.hp = 1;
+                                }
+                                drop(renderer.take());
+                                renderer = Some(
+                                    pollster::block_on(LiveRenderer::new(
+                                        window.clone(),
+                                        &scene.map_mesh,
+                                        &scene.map_textures,
+                                        &scene.models,
+                                        scene.skybox.as_ref(),
+                                    ))
+                                    .expect("create live renderer for battle"),
+                                );
+                                battle_last_size = renderer.as_ref().unwrap().size();
+                                battle = Some(bstate);
+                                phase = 1;
+                            } else if ticks > 600 {
+                                panic!("encounter-demo: failed to reach monster trigger within 600 ticks, eye={eye:?}, target={:?}", trig.origin);
+                            }
+                        }
+                        3 => {
+                            let view_proj = proj * Mat4::look_at_rh(eye, eye + Vec3::X, Vec3::Z);
+                            let d_xforms = door_transforms(&scene.doors);
+                            let img = render_headless_models_with_sky_and_doors(
+                                &scene.map_mesh,
+                                &scene.map_textures,
+                                &scene.models,
+                                scene.skybox.as_ref().map(|s| (s, eye)),
+                                &d_xforms,
+                                view_proj,
+                                WIDTH,
+                                HEIGHT,
+                            );
+                            let path = format!("{out_dir}/22-encounter-resumed.png");
+                            image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                                .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                            assert_eq!(scene.models.len(), pre_battle_model_count, "combatant models should be removed after battle resolves");
+                            println!("encounter-demo: wrote {path} (models restored to {}); PASS", scene.models.len());
+                            elwt.exit();
+                            return;
+                        }
+                        _ => {}
+                    }
+
+                    let look = (trig.origin - eye).normalize_or_zero();
+                    let look = if look.length_squared() > 0.0 { look } else { Vec3::X };
+                    let view_proj = proj * Mat4::look_at_rh(eye, eye + look, Vec3::Z);
+                    let d_xforms = door_transforms(&scene.doors);
+                    let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                    if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                        match e {
+                            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                                let size = window.inner_size();
+                                renderer.as_mut().unwrap().resize(size.width, size.height);
+                            }
+                            other => eprintln!("render error: {other}"),
+                        }
+                    }
+                }
+
+                window.request_redraw();
+            }
+        })
+        .expect("event loop");
+}
 
 // ---------------------------------------------------------------------
 // Milestone 17: Live Cinemachronox Cutscene Director (`--cine` / `--cine-demo`)
