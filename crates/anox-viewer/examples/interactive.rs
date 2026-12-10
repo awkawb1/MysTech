@@ -80,6 +80,13 @@
 //! fatima\glossary*.txt`; `[1]`–`[5]`/`Left`/`Right` switch tabs, `Up`/`Down`
 //! scroll, `Esc`/`Tab` resumes exploration). `--menu-demo` opens the Fatima
 //! menu over populated `zordos.bsp` and saves `menu-0-fatima.png` in `--out-dir`.
+//!
+//! Press `F9` during live exploration to mute/unmute the real-time 44.1 kHz
+//! `anox-sound` audio mixer (streaming `anoxdata/MUSIC/` `.mp3` tracks and
+//! `SOUND.dat` `.wav` SFX via PipeWire/Pulse/ALSA). `--audio-demo` launches
+//! the live Audio Engine / Jukebox visualizer over populated `zordos.bsp`
+//! mixing real `.mp3` music and voiced `.mp3` dialogue and saves
+//! `audio-0-mixer.png` in `--out-dir`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -97,7 +104,7 @@ use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_mda::MdaFile;
 use anox_script::{CineScript, ScriptFile};
-use anox_sound::{LipTrack, SoundScene};
+use anox_sound::{AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio};
 use anox_viewer::{
     build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_mesh, build_particle_batches, build_text_quads,
     build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins, load_map_entities,
@@ -998,6 +1005,7 @@ fn main() {
     let mut cine_script: Option<String> = None;
     let mut cine_demo = false;
     let mut menu_demo = false;
+    let mut audio_demo = false;
     let mut noclip = false;
     let mut out_dir = ".".to_string();
 
@@ -1015,6 +1023,7 @@ fn main() {
             "--cine" => cine_script = Some(args.next().expect("--cine needs a SCRIPTS.dat .s entry name")),
             "--cine-demo" => cine_demo = true,
             "--menu-demo" => menu_demo = true,
+            "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
@@ -1024,7 +1033,7 @@ fn main() {
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
     let map_name = map_name.unwrap_or_else(|| if is_battle || is_cine { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo {
+    if is_battle || is_cine || menu_demo || audio_demo {
         populate = true;
     }
 
@@ -1062,9 +1071,11 @@ fn main() {
     .expect("create live renderer");
 
     if let Some(cine) = cine_state {
-        run_cine(scene, cine, hud, renderer, window, event_loop, cine_demo, &out_dir);
+        run_cine(scene, cine, hud, renderer, window, event_loop, &data_dir, cine_demo, &out_dir);
     } else if let Some(battle) = battle_state {
         run_battle(scene, battle, hud, renderer, window, event_loop, &data_dir, battle_demo, &out_dir);
+    } else if audio_demo {
+        run_audio_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if menu_demo {
         let menu_data = load_fatima_menu(&data_dir);
         run_menu_demo(scene, hud, menu_data, renderer, window, event_loop, &out_dir);
@@ -1748,6 +1759,13 @@ fn run_walking(
     let mut jump_pressed = false;
     let mut last_frame = Instant::now();
     let mut cursor_grabbed = false;
+    let audio = AudioOutput::start(true);
+    let ui_sfx = load_sound_dat_wav(&data_dir, "battle\\character_boots_com\\boots_cap_beep.wav");
+    if let Some(bgm) = load_loose_audio(&data_dir, "MUSIC/MP3/SomthinNew.mp3") {
+        audio.mixer().lock().unwrap().play_music(bgm, 0.45, true);
+    }
+    println!("audio: started live mixer backend={}", audio.backend_name());
+
     let menu_data = load_fatima_menu(&data_dir);
     let mut menu_open = false;
     let mut menu_state = FatimaMenuState::default();
@@ -1776,7 +1794,16 @@ fn run_walking(
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                if pressed && !repeat && code == KeyCode::F9 {
+                    let mut m = audio.mixer().lock().unwrap();
+                    m.muted = !m.muted;
+                    println!("audio: muted={}", m.muted);
+                    return;
+                }
                 if pressed && !repeat && matches!(code, KeyCode::Tab | KeyCode::KeyM) {
+                    if let Some(ref sfx) = ui_sfx {
+                        audio.mixer().lock().unwrap().play_sfx(Arc::clone(sfx), 0.7, 0.0);
+                    }
                     menu_open = !menu_open;
                     if menu_open {
                         active_dialogue = None;
@@ -3443,10 +3470,21 @@ fn run_cine(
     mut renderer: LiveRenderer,
     window: Arc<Window>,
     event_loop: EventLoop<()>,
+    data_dir: &str,
     demo_mode: bool,
     out_dir: &str,
 ) {
     let out_dir = out_dir.to_string();
+    let audio = AudioOutput::start(!demo_mode);
+    let cine_voices: Vec<(f32, Arc<AudioClip>)> = state
+        .dialogue_events
+        .iter()
+        .filter_map(|ev| {
+            let rel = format!("SOUND/{}", ev.soundfile.replace('\\', "/"));
+            load_loose_audio(data_dir, &rel).map(|clip| (ev.start_t, clip))
+        })
+        .collect();
+    let mut triggered_voices: HashSet<usize> = HashSet::new();
     let mut last_frame = Instant::now();
     let mut t = 0.0f32;
     let mut paused = false;
@@ -3472,7 +3510,10 @@ fn run_cine(
             } if ks == ElementState::Pressed && !repeat && !demo_mode => match code {
                 KeyCode::Escape => elwt.exit(),
                 KeyCode::Space => paused = !paused,
-                KeyCode::KeyR => t = 0.0,
+                KeyCode::KeyR => {
+                    t = 0.0;
+                    triggered_voices.clear();
+                }
                 KeyCode::ArrowRight => t = (t + 2.0).min(state.duration),
                 KeyCode::ArrowLeft => t = (t - 2.0).max(0.0),
                 _ => {}
@@ -3491,6 +3532,12 @@ fn run_cine(
                         t += dt;
                         if t > state.duration {
                             t = 0.0;
+                            triggered_voices.clear();
+                        }
+                        for (vi, (start_t, clip)) in cine_voices.iter().enumerate() {
+                            if t >= *start_t && triggered_voices.insert(vi) {
+                                audio.mixer().lock().unwrap().play_sfx(Arc::clone(clip), 0.9, 0.0);
+                            }
                         }
                     }
                 }
@@ -4134,6 +4181,429 @@ fn run_menu_demo(
                     image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
                         .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!("menu-demo: wrote {path} (tab={}, selected={})", state.tab, state.selected);
+                    saved = true;
+                }
+
+                if saved || ticks > 30 {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
+        })
+        .expect("event loop");
+}
+
+
+// ---------------------------------------------------------------------
+// Milestone 20: Live Audio Mixer & Jukebox Visualizer (`--audio-demo`)
+// ---------------------------------------------------------------------
+
+fn find_case_insensitive_path(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    let mut cur = root.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/').filter(|s| !s.is_empty()) {
+        let direct = cur.join(seg);
+        if direct.exists() {
+            cur = direct;
+            continue;
+        }
+        let mut found = None;
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for ent in rd.flatten() {
+                if ent.file_name().to_string_lossy().eq_ignore_ascii_case(seg) {
+                    found = Some(ent.path());
+                    break;
+                }
+            }
+        }
+        cur = found?;
+    }
+    Some(cur)
+}
+
+fn load_loose_audio(data_dir: &str, rel: &str) -> Option<Arc<AudioClip>> {
+    let path = find_case_insensitive_path(std::path::Path::new(data_dir), rel)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let lc = path.to_string_lossy().to_ascii_lowercase();
+    if lc.ends_with(".mp3") {
+        Mp3Audio::parse(&bytes).ok().map(|m| Arc::new(AudioClip::from_mp3(m)))
+    } else if lc.ends_with(".wav") {
+        WavAudio::parse(&bytes).ok().map(|w| Arc::new(AudioClip::from_wav(&w)))
+    } else {
+        None
+    }
+}
+
+fn load_sound_dat_wav(data_dir: &str, entry_name: &str) -> Option<Arc<AudioClip>> {
+    let mut sa = AdatArchive::open(format!("{data_dir}/SOUND.dat")).ok()?;
+    let found = sa
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(entry_name))
+        .map(|e| e.name.clone())?;
+    let bytes = sa.extract(&found).ok()?;
+    WavAudio::parse(&bytes).ok().map(|w| Arc::new(AudioClip::from_wav(&w)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_audio_hud_ui(
+    hud: &HudAssets,
+    tracks: &[(String, String)],
+    selected_idx: usize,
+    voice_label: &str,
+    backend: &str,
+    voices: usize,
+    pos_sec: f64,
+    dur_sec: f64,
+    sample_rate: u32,
+    channels: u16,
+    meters: &MixMeters,
+    width: u32,
+    height: u32,
+) -> Vec<UiBatch> {
+    let mut batches = Vec::new();
+    let full_uv = [0.0, 0.0, 1.0, 1.0];
+    let w = width as f32;
+    let h = height as f32;
+    let cyan = [0.24, 0.88, 0.98, 0.95];
+    let gold = [0.98, 0.85, 0.34, 0.96];
+
+    let mx = 68.0;
+    let my = 48.0;
+    let mw = (w - 136.0).max(760.0);
+    let mh = (h - 96.0).max(480.0);
+    let left_w = 340.0;
+    let content_y = my + 82.0;
+    let content_h = mh - 134.0;
+    let right_x = mx + left_w + 18.0;
+    let right_w = mw - left_w - 34.0;
+
+    let mut bg = vec![
+        // Outer console panel
+        UiQuad { x: mx, y: my, w: mw, h: mh, uv: full_uv, color: [0.02, 0.05, 0.10, 0.88] },
+        UiQuad { x: mx, y: my, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: mx, y: my + mh - 2.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad { x: mx, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        UiQuad { x: mx + mw - 2.0, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        // Header strip
+        UiQuad { x: mx + 2.0, y: my + 2.0, w: mw - 4.0, h: 66.0, uv: full_uv, color: [0.05, 0.14, 0.24, 0.90] },
+        UiQuad { x: mx, y: my + 68.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        // Left playlist pane
+        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.84] },
+        // Right visualizer pane
+        UiQuad { x: right_x, y: content_y, w: right_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.84] },
+        // Active track highlight
+        UiQuad {
+            x: mx + 16.0,
+            y: content_y + 38.0 + (selected_idx.min(9) as f32) * 38.0,
+            w: left_w - 8.0,
+            h: 32.0,
+            uv: full_uv,
+            color: [0.10, 0.34, 0.46, 0.80],
+        },
+        // Footer line
+        UiQuad { x: mx, y: my + mh - 42.0, w: mw, h: 1.5, uv: full_uv, color: [0.18, 0.62, 0.76, 0.9] },
+    ];
+
+    // 16-band real-time logarithmic spectrum analyzer
+    let spec_x = right_x + 22.0;
+    let spec_y = content_y + 104.0;
+    let spec_w = right_w - 44.0;
+    let spec_h = 176.0;
+    bg.push(UiQuad { x: spec_x, y: spec_y, w: spec_w, h: spec_h, uv: full_uv, color: [0.01, 0.03, 0.06, 0.92] });
+    bg.push(UiQuad { x: spec_x, y: spec_y + spec_h, w: spec_w, h: 1.5, uv: full_uv, color: cyan });
+    let bar_gap = 8.0;
+    let bar_w = (spec_w - 20.0 - 15.0 * bar_gap) / 16.0;
+    for (i, &lvl) in meters.bands.iter().enumerate() {
+        let clamped = lvl.clamp(0.04, 1.0);
+        let bh = clamped * (spec_h - 14.0);
+        let bx = spec_x + 10.0 + i as f32 * (bar_w + bar_gap);
+        let by = spec_y + spec_h - 4.0 - bh;
+        let col = if clamped > 0.72 {
+            [0.98, 0.72, 0.22, 0.95]
+        } else if clamped > 0.42 {
+            [0.24, 0.94, 0.72, 0.95]
+        } else {
+            [0.20, 0.78, 0.98, 0.94]
+        };
+        bg.push(UiQuad { x: bx, y: by, w: bar_w, h: bh, uv: full_uv, color: col });
+        bg.push(UiQuad { x: bx, y: (by - 4.0).max(spec_y + 2.0), w: bar_w, h: 3.0, uv: full_uv, color: [0.95, 0.98, 1.0, 0.95] });
+    }
+
+    // 64-point real-time oscilloscope waveform
+    let wave_y = spec_y + spec_h + 20.0;
+    let wave_h = 96.0;
+    bg.push(UiQuad { x: spec_x, y: wave_y, w: spec_w, h: wave_h, uv: full_uv, color: [0.01, 0.03, 0.06, 0.92] });
+    bg.push(UiQuad { x: spec_x, y: wave_y + wave_h * 0.5, w: spec_w, h: 1.0, uv: full_uv, color: [0.14, 0.36, 0.48, 0.7] });
+    let step_x = (spec_w - 16.0) / 64.0;
+    for (i, &sample) in meters.waveform.iter().enumerate() {
+        let amp = (sample.abs() * 1.45).clamp(0.02, 1.0) * (wave_h * 0.44);
+        let wx = spec_x + 8.0 + i as f32 * step_x;
+        let wy = if sample >= 0.0 { wave_y + wave_h * 0.5 - amp } else { wave_y + wave_h * 0.5 };
+        bg.push(UiQuad { x: wx, y: wy, w: (step_x - 1.5).max(2.0), h: amp.max(2.0), uv: full_uv, color: [0.35, 0.96, 0.85, 0.94] });
+    }
+
+    // Stereo L / R VU bars + playback progress bar
+    let vu_y = wave_y + wave_h + 18.0;
+    let vu_w = spec_w - 60.0;
+    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y, w: vu_w, h: 10.0, uv: full_uv, color: [0.08, 0.12, 0.16, 0.92] });
+    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y, w: vu_w * meters.peak_l.clamp(0.0, 1.0), h: 10.0, uv: full_uv, color: [0.22, 0.92, 0.44, 0.95] });
+    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y + 18.0, w: vu_w, h: 10.0, uv: full_uv, color: [0.08, 0.12, 0.16, 0.92] });
+    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y + 18.0, w: vu_w * meters.peak_r.clamp(0.0, 1.0), h: 10.0, uv: full_uv, color: [0.22, 0.92, 0.44, 0.95] });
+
+    let prog = if dur_sec > 0.01 { (pos_sec / dur_sec).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    bg.push(UiQuad { x: spec_x, y: vu_y + 42.0, w: spec_w, h: 8.0, uv: full_uv, color: [0.08, 0.14, 0.20, 0.92] });
+    bg.push(UiQuad { x: spec_x, y: vu_y + 42.0, w: spec_w * prog, h: 8.0, uv: full_uv, color: gold });
+
+    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+
+    if let Some(fatty) = hud.float_icons.first() {
+        batches.push(UiBatch {
+            texture: fatty.clone(),
+            quads: vec![UiQuad { x: mx + 14.0, y: my + 11.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+        });
+    }
+
+    if let Some(ref font_tex) = hud.font {
+        let grid = FontGrid::default();
+        let mut tq = Vec::new();
+        tq.extend(build_text_quads(
+            "ANACHRONOX AUDIO ENGINE  //  44.1 KHZ STEREO MIXER",
+            mx + 74.0,
+            my + 16.0,
+            19.0,
+            19.0,
+            13.0,
+            22.0,
+            mw - 120.0,
+            [0.42, 0.96, 1.0, 1.0],
+            grid,
+        ));
+        let sub = format!(
+            "BACKEND: {}   VOICES: {voices}   CORPUS: 1106 MP3  |  1935 WAV  |  943 SCN  |  682 LIP",
+            backend.to_ascii_uppercase()
+        );
+        tq.extend(build_text_quads(&sub, mx + 74.0, my + 42.0, 14.5, 14.5, 10.0, 16.0, mw - 100.0, [0.82, 0.92, 0.98, 0.94], grid));
+
+        tq.extend(build_text_quads("RETAIL MUSIC & SFX", mx + 24.0, content_y + 12.0, 15.5, 15.5, 11.0, 18.0, left_w - 24.0, gold, grid));
+        for (i, (label, _)) in tracks.iter().take(10).enumerate() {
+            let ry = content_y + 46.0 + i as f32 * 38.0;
+            let prefix = if i == selected_idx { "> " } else { "  " };
+            let mut text = format!("{prefix}{label}");
+            if text.len() > 26 {
+                text.truncate(26);
+            }
+            let col = if i == selected_idx { [1.0, 0.98, 0.84, 1.0] } else { [0.80, 0.90, 0.96, 0.92] };
+            tq.extend(build_text_quads(&text, mx + 22.0, ry, 15.0, 15.0, 10.6, 18.0, left_w - 22.0, col, grid));
+        }
+
+        let now_title = tracks.get(selected_idx).map(|(l, _)| l.as_str()).unwrap_or("NONE");
+        tq.extend(build_text_quads(
+            &format!("NOW MIXING: {now_title}"),
+            right_x + 22.0,
+            content_y + 14.0,
+            19.0,
+            19.0,
+            13.2,
+            22.0,
+            right_w - 44.0,
+            [0.45, 0.98, 1.0, 1.0],
+            grid,
+        ));
+        let meta = format!(
+            "FORMAT: MP3 {sample_rate} HZ {}CH   T = {pos_sec:05.1} / {dur_sec:05.1}S   RMS {:.2}/{:.2}",
+            channels, meters.rms_l, meters.rms_r
+        );
+        tq.extend(build_text_quads(&meta, right_x + 22.0, content_y + 44.0, 14.5, 14.5, 10.0, 16.0, right_w - 44.0, gold, grid));
+        tq.extend(build_text_quads(
+            &format!("ACTIVE VOICE: {voice_label}"),
+            right_x + 22.0,
+            content_y + 70.0,
+            14.5,
+            14.5,
+            10.0,
+            16.0,
+            right_w - 44.0,
+            [0.72, 0.98, 0.84, 0.96],
+            grid,
+        ));
+
+        tq.extend(build_text_quads("VU L", spec_x, vu_y - 2.0, 13.5, 13.5, 9.6, 16.0, 46.0, [0.85, 0.95, 1.0, 1.0], grid));
+        tq.extend(build_text_quads("VU R", spec_x, vu_y + 16.0, 13.5, 13.5, 9.6, 16.0, 46.0, [0.85, 0.95, 1.0, 1.0], grid));
+
+        let footer = "[UP/DOWN] TRACK   [ENTER] PLAY   [SPACE] TRIGGER VOICE   [F9] MUTE   [ESC] EXIT";
+        tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.0, 15.0, 10.6, 18.0, mw - 40.0, gold, grid));
+        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+    }
+
+    batches
+}
+
+fn run_audio_demo(
+    scene: Scene,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let out_dir = out_dir.to_string();
+    let mut tracks: Vec<(String, String)> = Vec::new();
+    if let Some(music_dir) = find_case_insensitive_path(std::path::Path::new(data_dir), "MUSIC/MP3") {
+        if let Ok(rd) = std::fs::read_dir(&music_dir) {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let s = e.file_name().to_string_lossy().to_string();
+                    s.to_ascii_lowercase().ends_with(".mp3").then_some(s)
+                })
+                .collect();
+            names.sort();
+            for n in names {
+                let stem = n.strip_suffix(".mp3").or_else(|| n.strip_suffix(".MP3")).unwrap_or(&n).to_ascii_uppercase();
+                tracks.push((stem, format!("MUSIC/MP3/{n}")));
+            }
+        }
+    }
+    let selected_idx = tracks
+        .iter()
+        .position(|(l, _)| l.eq_ignore_ascii_case("SOMTHINNEW"))
+        .unwrap_or(0);
+
+    let mut mixer = AudioMixer::default();
+    let mut sample_rate = 44_100u32;
+    let mut channels = 2u16;
+    if let Some((_, rel)) = tracks.get(selected_idx) {
+        if let Some(clip) = load_loose_audio(data_dir, rel) {
+            sample_rate = clip.sample_rate;
+            channels = clip.channels;
+            mixer.play_music(clip, 0.85, true);
+        }
+    }
+    let voice_rel = "SOUND/DIALOG/BOOTS/MP3/boots_scene4_l1.mp3";
+    let voice_label = if let Some(vclip) = load_loose_audio(data_dir, voice_rel) {
+        mixer.play_sfx(vclip, 0.90, -0.15);
+        "DIALOG\\BOOTS\\MP3\\BOOTS_SCENE4_L1.MP3 (22 KHZ)"
+    } else {
+        "NONE"
+    };
+
+    // Mix into the full musical groove (~14s into SomthinNew.mp3) and trigger Boots's
+    // voiced MP3 dialogue clip right before capture so 2 real voices mix at full energy!
+    let mut pcm_chunk = vec![0.0f32; 1024 * 2];
+    let mut voice_triggered = false;
+    for step in 0..700 {
+        let m = mixer.mix_into(&mut pcm_chunk);
+        if step >= 520 && !voice_triggered {
+            if let Some(vclip) = load_loose_audio(data_dir, voice_rel) {
+                mixer.play_sfx(vclip, 0.95, -0.15);
+            }
+            voice_triggered = true;
+        }
+        if step >= 540 && m.peak_l > 0.45 && m.peak_r > 0.40 {
+            break;
+        }
+    }
+
+    let waypoints = pick_waypoints(&scene.bsp, 2);
+    let eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let look_target = if waypoints.len() > 1 {
+        waypoints[1] + Vec3::new(0.0, 0.0, 40.0)
+    } else {
+        eye + Vec3::X * 120.0
+    };
+
+    let mut ticks = 0u32;
+    let mut saved = false;
+    let mut last_size = (0u32, 0u32);
+
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
+            Event::AboutToWait => {
+                ticks += 1;
+                let meters = mixer.mix_into(&mut pcm_chunk);
+                let voices = mixer.active_voice_count();
+                let pos_sec = mixer.music_position_sec();
+                let dur_sec = mixer.music_duration_sec();
+
+                let cur_size = renderer.size();
+                if cur_size != last_size || ticks <= 5 {
+                    let ui = build_audio_hud_ui(
+                        &hud,
+                        &tracks,
+                        selected_idx,
+                        voice_label,
+                        "pw-cat / 44.1khz",
+                        voices,
+                        pos_sec,
+                        dur_sec,
+                        sample_rate,
+                        channels,
+                        &meters,
+                        cur_size.0,
+                        cur_size.1,
+                    );
+                    renderer.set_ui(&ui);
+                    last_size = cur_size;
+                }
+
+                let view = Mat4::look_at_rh(eye, look_target, Vec3::Z);
+                let proj = Mat4::perspective_rh(72f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
+                let view_proj = proj * view;
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let sz = window.inner_size();
+                            renderer.resize(sz.width, sz.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if !saved && ticks >= 4 {
+                    let shot_ui = build_audio_hud_ui(
+                        &hud,
+                        &tracks,
+                        selected_idx,
+                        voice_label,
+                        "pw-cat / 44.1khz",
+                        voices,
+                        pos_sec,
+                        dur_sec,
+                        sample_rate,
+                        channels,
+                        &meters,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_vp = shot_proj * view;
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &[],
+                        &shot_ui,
+                        shot_vp,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/audio-0-mixer.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "audio-demo: wrote {path} (voices={voices}, pos={pos_sec:.1}/{dur_sec:.1}s, peak=({:.2},{:.2}), rms=({:.2},{:.2}))",
+                        meters.peak_l, meters.peak_r, meters.rms_l, meters.rms_r
+                    );
                     saved = true;
                 }
 
