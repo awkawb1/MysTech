@@ -98,6 +98,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-apd"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
 name = "anox-ape"
 version = "0.1.0"
 dependencies = [
@@ -106,6 +113,13 @@ dependencies = [
 
 [[package]]
 name = "anox-atd"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
+name = "anox-battle"
 version = "0.1.0"
 dependencies = [
  "anox-adat",
@@ -133,6 +147,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-gdb"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
+name = "anox-gfx"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
 name = "anox-md2"
 version = "0.1.0"
 dependencies = [
@@ -147,16 +175,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-script"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
+name = "anox-sound"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+]
+
+[[package]]
 name = "anox-viewer"
 version = "0.1.0"
 dependencies = [
  "anox-adat",
+ "anox-apd",
+ "anox-ape",
  "anox-atd",
+ "anox-battle",
  "anox-bsp",
  "anox-ctc",
  "anox-entity",
+ "anox-gdb",
+ "anox-gfx",
  "anox-md2",
  "anox-mda",
+ "anox-script",
+ "anox-sound",
  "bytemuck",
  "env_logger",
  "glam",

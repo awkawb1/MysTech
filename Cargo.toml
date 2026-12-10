@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/anox-adat", "crates/anox-bsp", "crates/anox-entity", "crates/anox-md2", "crates/anox-mda", "crates/anox-atd", "crates/anox-ape", "crates/anox-ctc", "crates/anox-viewer"]
+members = ["crates/anox-adat", "crates/anox-bsp", "crates/anox-entity", "crates/anox-gdb", "crates/anox-script", "crates/anox-apd", "crates/anox-sound", "crates/anox-battle", "crates/anox-gfx", "crates/anox-md2", "crates/anox-mda", "crates/anox-atd", "crates/anox-ape", "crates/anox-ctc", "crates/anox-viewer"]

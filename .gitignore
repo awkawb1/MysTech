@@ -2,6 +2,16 @@
 crates/anox-adat/tests/fixtures/*.dat
 crates/anox-bsp/tests/fixtures/*.bsp
 crates/anox-entity/tests/fixtures/*.dat
+crates/anox-gdb/tests/fixtures/*.gdb
+crates/anox-script/tests/fixtures/*.s
+crates/anox-apd/tests/fixtures/*.apd
+crates/anox-sound/tests/fixtures/*.lip
+crates/anox-sound/tests/fixtures/*.scn
+crates/anox-sound/tests/fixtures/*.wav
+crates/anox-battle/tests/fixtures/*.bed
+crates/anox-battle/tests/fixtures/*.txt
+crates/anox-gfx/tests/fixtures/*.pcx
+crates/anox-gfx/tests/fixtures/*.sp2
 crates/anox-md2/tests/fixtures/*.md2
 crates/anox-mda/tests/fixtures/*.mda
 crates/anox-atd/tests/fixtures/*.atd
