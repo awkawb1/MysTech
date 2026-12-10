@@ -110,7 +110,36 @@ fn main() {
         "expected Snow Snake wisdom=10.0 despite stray apostrophe typo"
     );
 
-    if failures > 0 || unknown_kinds > 0 || name_collisions > 0 {
+    // `battle_drop` money/item reward tables on every real #monster.
+    let mut drop_monsters = 0usize;
+    let mut drop_entries = 0usize;
+    let mut drop_money_entries = 0usize;
+    let mut drop_parse_empty = 0usize;
+    for m in db.monsters() {
+        if let Some(entries) = m.battle_drop() {
+            drop_monsters += 1;
+            if entries.is_empty() {
+                eprintln!("WARN: `{}` battle_drop parsed to 0 entries from {:?}", m.name, m.get_str("battle_drop"));
+                drop_parse_empty += 1;
+            }
+            drop_entries += entries.len();
+            drop_money_entries += entries.iter().filter(|e| matches!(e, anox_gdb::DropEntry::Money { .. })).count();
+        }
+    }
+    println!(
+        "battle_drop: {drop_monsters} monsters with a drop table, {drop_entries} total entries ({drop_money_entries} money entries), {drop_parse_empty} empty parses"
+    );
+    assert_eq!(
+        db.get("Gorian Drug Runner").and_then(|o| o.battle_drop()),
+        Some(vec![
+            anox_gdb::DropEntry::Money { min: 200, max: 400 },
+            anox_gdb::DropEntry::Item { name: "HealGrease Plus".to_string(), chance_pct: None, quantity: 1 },
+            anox_gdb::DropEntry::Item { name: "Blood Filter Fascia".to_string(), chance_pct: Some(20), quantity: 1 },
+        ]),
+        "expected Gorian Drug Runner's battle_drop to decode money + guaranteed + chance item entries"
+    );
+
+    if failures > 0 || unknown_kinds > 0 || name_collisions > 0 || drop_parse_empty > 0 {
         process::exit(1);
     }
 }

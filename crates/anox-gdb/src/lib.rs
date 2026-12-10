@@ -46,7 +46,9 @@
 //!     (`type = "sub_quest"`, linked via `quest_parent`)
 //!   - `#monster` (102) — enemies and bosses (`maxhp`, `damage`,
 //!     `range_damage`, `battle_drop`, `aiscript`, `classname`, `xp_shares`,
-//!     `level_adjust`, `boss`, etc.)
+//!     `level_adjust`, `boss`, etc.); `battle_drop` (money/item reward
+//!     tables, present on 84/102) is further decoded by
+//!     [`GdbObject::battle_drop`]/[`parse_battle_drop`]
 //!   - `#level` (81) — battle encounter and weapon-balance level configs
 //!     (`masterlevel`, `xp_levels`, `xp_battles`, `monster_1..`)
 //!   - `#mystech` (56) — MysTech devices and Elementor hosts (`Function1a..`,
@@ -288,6 +290,83 @@ impl GdbObject {
     pub fn sell_value(&self) -> Option<i64> {
         self.get_int("sell_value")
     }
+
+    /// Parses a `#monster` object's `"battle_drop"` reward table (see
+    /// [`parse_battle_drop`]). Returns `None` if this object has no
+    /// `battle_drop` field.
+    pub fn battle_drop(&self) -> Option<Vec<DropEntry>> {
+        self.get_str("battle_drop").map(parse_battle_drop)
+    }
+}
+
+/// One entry in a `#monster` object's `"battle_drop"` reward table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DropEntry {
+    /// `money=1000` (flat) or `money=200~400` (uniform random range).
+    Money { min: u32, max: u32 },
+    /// A named item drop: `ItemName` (guaranteed), `70%ItemName` (percent
+    /// chance), or `ItemName=3` (guaranteed with an explicit quantity, the
+    /// one observed case being the debug/test monster `TestJosh`'s
+    /// `healgrease=1`). `chance_pct` is `None` for a guaranteed drop.
+    Item { name: String, chance_pct: Option<u8>, quantity: u32 },
+}
+
+/// Parses a `#monster`'s raw `"battle_drop"` string (84/84 retail `#monster`
+/// objects that define one parse successfully) into a flat list of
+/// [`DropEntry`] rewards. Retail format, confirmed across all 84 strings:
+/// semicolon-separated entries, each either `money=<N>` / `money=<N>~<M>`,
+/// `<N>%<ItemName>` (percent chance), or a bare `<ItemName>` (guaranteed,
+/// optionally suffixed `=<N>` for an explicit quantity).
+///
+/// Two of the 84 strings (`Grumpy Bunny`, `Snow Snake`) wrap part of their
+/// entries in a single `[...]` bracket group (e.g.
+/// `[35%HealGrease Plus;75%HealGrease Complete]`). What distinguishes a
+/// bracketed sub-list from an ordinary flat one is **not** determined from
+/// this data alone (no decompiled executable to cross-reference) - the
+/// percentages inside don't sum to 100%, so "pick exactly one" isn't a safe
+/// assumption either. This parser strips the brackets and treats the
+/// contents as ordinary independent entries, same as the rest of the list;
+/// if a real behavioral difference is ever confirmed, this is the one
+/// documented gap to revisit.
+pub fn parse_battle_drop(raw: &str) -> Vec<DropEntry> {
+    // The bracket wraps only *part* of the string (e.g. `Snow Snake`'s
+    // `[30%HealGrease Plus;70%HealGrease Complete];money=225~250`), not
+    // necessarily the whole thing, so strip `[`/`]` wherever they occur
+    // rather than only at the start/end.
+    let inner: String = raw.trim().chars().filter(|&c| c != '[' && c != ']').collect();
+    inner
+        .split(';')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some(rest) = part.strip_prefix("money=").or_else(|| part.strip_prefix("Money=")) {
+                return if let Some((lo, hi)) = rest.split_once('~') {
+                    Some(DropEntry::Money { min: lo.trim().parse().ok()?, max: hi.trim().parse().ok()? })
+                } else {
+                    let v: u32 = rest.trim().parse().ok()?;
+                    Some(DropEntry::Money { min: v, max: v })
+                };
+            }
+            if let Some(pct_idx) = part.find('%') {
+                let pct: u8 = part[..pct_idx].trim().parse().ok()?;
+                let (name, quantity) = split_drop_name_quantity(part[pct_idx + 1..].trim());
+                return Some(DropEntry::Item { name, chance_pct: Some(pct), quantity });
+            }
+            let (name, quantity) = split_drop_name_quantity(part);
+            Some(DropEntry::Item { name, chance_pct: None, quantity })
+        })
+        .collect()
+}
+
+fn split_drop_name_quantity(s: &str) -> (String, u32) {
+    if let Some((name, qty)) = s.rsplit_once('=') {
+        if let Ok(q) = qty.trim().parse::<u32>() {
+            return (name.trim().to_string(), q);
+        }
+    }
+    (s.to_string(), 1)
 }
 
 /// All object definitions parsed from a single `.gdb` file.

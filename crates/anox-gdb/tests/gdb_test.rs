@@ -166,6 +166,17 @@ fn optional_retail_fixtures_parse_cleanly() {
         assert_eq!(snake.kind, GdbKind::Monster);
         assert_eq!(snake.get_float("wisdom"), Some(10.0));
         assert_eq!(snake.get_float("hp_multiplier"), Some(0.71));
+        // `battle_drop` for this monster is the one real retail string with a
+        // `[...]` bracket group (see `parse_battle_drop`'s docs on why the
+        // bracket is stripped rather than given special chance semantics).
+        assert_eq!(
+            snake.battle_drop(),
+            Some(vec![
+                anox_gdb::DropEntry::Item { name: "HealGrease Plus".to_string(), chance_pct: Some(30), quantity: 1 },
+                anox_gdb::DropEntry::Item { name: "HealGrease Complete".to_string(), chance_pct: Some(70), quantity: 1 },
+                anox_gdb::DropEntry::Money { min: 225, max: 250 },
+            ])
+        );
     }
     if let Some(globals) = db.get("Global_Default_Values") {
         assert_eq!(globals.get_int("timed_effect_period"), Some(5000));
