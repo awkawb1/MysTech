@@ -650,7 +650,9 @@ entries once they're no longer relevant.
   `17-` live Cinemachronox cutscene director playing `SCRIPTS.dat :: bricksd_intro.s`
   with flying spline-driven actors and real-time `SOUND.dat` `.lip` → `.ctc` 3D lip-sync,
   `18-` `.mda` `headtri`/`$BONE`/`$MRPH` facial morphs and `.atd` composited eyes on
-  `newface\boots\boots.mda` across neutral and rotated-head frames in Zordo's Gun Shop)
+  `newface\boots\boots.mda` across neutral and rotated-head frames in Zordo's Gun Shop,
+  `19-` live 5-tab Fatima Life Cursor pause menu over populated `zordos.bsp` browsing
+  `OBJECTS.dat` Party/Quests/MysTech/Items and `GAMEFLOW.dat` Fatima Glossary)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
