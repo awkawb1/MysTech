@@ -1,0 +1,8 @@
+[package]
+name = "anox-battle"
+version = "0.1.0"
+edition = "2021"
+description = "Parsers for Anachronox's BATTLE.dat formats: .bed tactical battle encounters and ai/*.txt combat AI rule scripts"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
