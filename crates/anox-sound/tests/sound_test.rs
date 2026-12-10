@@ -1,0 +1,109 @@
+use std::path::PathBuf;
+
+use anox_sound::{LipTrack, SoundError, SoundScene, Viseme, WavAudio};
+
+fn fixture(name: &str) -> Option<Vec<u8>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    std::fs::read(path).ok()
+}
+
+#[test]
+fn parses_dense_and_sparse_lip_tracks_and_maps_ctc_morphs() {
+    let dense = b"Frame#,Mouth\r\n0,A\r\n1,G\r\n2,<none>\r\n3,closed\r\n";
+    let track = LipTrack::parse(dense).expect("parse dense .lip");
+    assert!(!track.has_eyes_column);
+    assert_eq!(track.keyframes.len(), 4);
+    assert_eq!(track.viseme_at_frame(0), Viseme::A);
+    assert_eq!(track.viseme_at_frame(1), Viseme::G);
+    assert_eq!(track.viseme_at_frame(2), Viseme::None);
+    assert_eq!(track.viseme_at_frame(3), Viseme::Closed);
+    assert_eq!(Viseme::A.ctc_morph_name(), Some("1_Mouth_A"));
+    assert_eq!(Viseme::I.ctc_morph_name(), Some("1_Mouth_I"));
+    assert_eq!(Viseme::Closed.ctc_morph_name(), Some("1_MouthClosed"));
+    assert_eq!(Viseme::None.ctc_morph_name(), None);
+
+    // Sparse 3-column eyes+mouth track (matches dialog\boots\magpie\sockg.lip).
+    let sparse = b"Frame#,eyes,Mouth\r\n0,<none>,closed\r\n135,<none>,a\r\n139,<none>,f\r\n";
+    let st = LipTrack::parse(sparse).expect("parse sparse .lip");
+    assert!(st.has_eyes_column);
+    assert_eq!(st.viseme_at_frame(50), Viseme::Closed);
+    assert_eq!(st.viseme_at_frame(135), Viseme::A);
+    assert_eq!(st.viseme_at_frame(138), Viseme::A);
+    assert_eq!(st.viseme_at_frame(139), Viseme::F);
+    assert_eq!(st.viseme_at_time(136.0 / 30.0), Viseme::A);
+}
+
+#[test]
+fn parses_scn_dialogue_descriptors() {
+    let raw = b"soundfile=dialog/boots/mp3/sockb.mp3\r\nactor1=dialog/boots/magpie/sockb\r\nactor2=dialog/boots/magpie/sockg\r\n";
+    let scn = SoundScene::parse(raw).expect("parse .scn");
+    assert_eq!(scn.soundfile, "dialog/boots/mp3/sockb.mp3");
+    assert_eq!(
+        scn.actor_lip_archive_paths(),
+        vec![
+            (1, "dialog\\boots\\magpie\\sockb.lip".to_string()),
+            (2, "dialog\\boots\\magpie\\sockg.lip".to_string()),
+        ]
+    );
+    assert!(matches!(SoundScene::parse(b"actor1=foo\n"), Err(SoundError::MissingField("soundfile"))));
+}
+
+#[test]
+fn parses_synthetic_pcm_wav_16bit_and_8bit() {
+    let make_wav = |bits: u16, pcm: &[u8]| {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36u32 + pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&22050u32.to_le_bytes());
+        let byte_rate = 22050u32 * (bits as u32 / 8);
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(bits / 8).to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        out.extend_from_slice(pcm);
+        out
+    };
+
+    let w16 = WavAudio::parse(&make_wav(16, &[0x00, 0x40, 0x00, 0xC0])).expect("parse 16-bit WAV");
+    assert_eq!(w16.frame_count(), 2);
+    assert_eq!(w16.samples_i16(), vec![16384, -16384]);
+    assert!((w16.samples_f32()[0] - 0.5).abs() < 1e-4);
+
+    let w8 = WavAudio::parse(&make_wav(8, &[128, 255, 0])).expect("parse 8-bit WAV");
+    assert_eq!(w8.frame_count(), 3);
+    assert_eq!(w8.samples_i16()[0], 0);
+    assert!(w8.samples_i16()[1] > 30000);
+    assert!(w8.samples_i16()[2] < -30000);
+}
+
+#[test]
+fn optional_retail_fixtures_parse_cleanly() {
+    if let Some(bytes) = fixture("abbot_scene61_l1.lip") {
+        let track = LipTrack::parse(&bytes).expect("parse abbot_scene61_l1.lip");
+        assert!(!track.keyframes.is_empty());
+        assert_eq!(track.viseme_at_frame(0), Viseme::A);
+    }
+    if let Some(bytes) = fixture("sockg.lip") {
+        let track = LipTrack::parse(&bytes).expect("parse sockg.lip");
+        assert!(track.has_eyes_column);
+        assert_eq!(track.keyframes.len(), 63);
+        assert_eq!(track.viseme_at_frame(136), Viseme::A);
+    }
+    if let Some(bytes) = fixture("sock.scn") {
+        let scn = SoundScene::parse(&bytes).expect("parse sock.scn");
+        assert_eq!(scn.actors.len(), 2);
+    }
+    if let Some(bytes) = fixture("monster_agoon_pain.wav") {
+        let wav = WavAudio::parse(&bytes).expect("parse monster_agoon_pain.wav");
+        assert_eq!(wav.sample_rate, 22050);
+        assert!(wav.duration_sec() > 0.1);
+    }
+}

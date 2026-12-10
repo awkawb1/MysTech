@@ -1,0 +1,8 @@
+[package]
+name = "anox-sound"
+version = "0.1.0"
+edition = "2021"
+description = "Parsers for Anachronox's SOUND.dat formats: Magpie .lip lip-sync tracks, .scn dialogue descriptors, and RIFF/WAVE PCM .wav audio"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
