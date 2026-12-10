@@ -1,0 +1,8 @@
+[package]
+name = "anox-script"
+version = "0.1.0"
+edition = "2021"
+description = "Parser and spline evaluator for Anachronox's Cinemachronox .s scene/cinematic scripts (SCRIPTS.dat)"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
