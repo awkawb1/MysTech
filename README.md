@@ -64,6 +64,10 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 | Save/load (`examples/interactive.rs` `[F5]`/`[F7]`/`--load`, verified via `--save-demo`): player stands in `zordos.bsp` and quicksaves | Player has since switched to a different real map (`onegatestn.bsp`, exactly like a live `trigger_changelevel` crossing would) |
 | ![Save-game restored](screenshots/21-save-after-load.png) | |
 | Quickload reads the save back, detects the map no longer matches, reloads `zordos.bsp`, and restores the exact saved eye position - pixel-identical to the first frame above (distance from original: `0.0000` units) | |
+| ![Approaching a monster encounter trigger](screenshots/22-encounter-exploring.png) | ![Live tactical battle mid-fight](screenshots/22-encounter-battle.png) |
+| Auto-triggered battle encounters (`examples/interactive.rs`, verified via `--encounter-demo`): walking real physics toward a real `monster_agoon` BSP entity in `bricksd.bsp` | Crossing the proximity trigger starts a real `BattleState` fight in place - Boots casts Blue MysTech on Ppaki, who goes down ("PPAKI KO") |
+| ![Resumed exploration after the fight](screenshots/22-encounter-resumed.png) | |
+| The fight resolves back to walking mode: combatant models are stripped from the scene, the `LiveRenderer` is rebuilt, and the player keeps exploring `bricksd.bsp` | |
 
 ## Building
 

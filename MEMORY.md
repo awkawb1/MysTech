@@ -417,6 +417,33 @@ entries once they're no longer relevant.
   `--save-demo` live-window run actually completing a real map switch and
   back on this machine (previously it panicked with `ExitFailure(1)` from
   the Wayland protocol error on the very first switch).
+- **Milestone 22: no retail data links a specific `monster_*` walking-map
+  entity to a specific numbered `BATTLE.dat` `.bed` encounter file** -
+  checked thoroughly before assuming otherwise: real `monster_noxgad`/
+  `monster_agoon`/etc. BSP entities in e.g. `bricksd.bsp` carry only
+  `origin`/`angle`/`classname` (no `target`/`targetname`/`message` field
+  pointing at an encounter), and `.bed` files (`BattleEncounter`) have no
+  back-reference to a walking map or a specific trigger entity either -
+  only the top-level directory name groups a `.bed` under its map (e.g.
+  `bricksd\bricksd0\bricksd0.bed` .. `bricksd\bricksd3\bricksd3.bed` for
+  `bricksd.bsp`). That specific entity-to-encounter mapping lived in the
+  original game's executable, not in any asset format reverse-engineered
+  in this repo. `battle_encounters_for_map` + `run_walking`'s proximity
+  check therefore assign one of a map's `.bed` files per trigger by
+  `trigger_index % available_beds.len()` - a documented reimplementation
+  choice, not a reverse-engineered fact. `MONSTER_TRIGGER_RADIUS` (160
+  units) and `BATTLE_END_DELAY` (2.5s banner-then-resume) are the same
+  kind of choice - no retail data gives either value.
+- **`run_battle`'s per-tick simulation+rendering was extracted into shared
+  `battle_advance`/`battle_render`/`battle_handle_key` functions for
+  Milestone 22** so `run_walking`'s new auto-triggered battle mode reuses
+  the exact validated combat logic instead of a second parallel
+  implementation. The one wrinkle: `--battle-demo`'s scripted auto-cast
+  needs to act on a just-readied hero *between* ATB turn resolution and
+  rendering (so the resulting hit lands in the same frame it's cast) -
+  this is why the extraction split into two functions (`battle_advance`
+  then `battle_render`) rather than one, with the demo's auto-cast call
+  sandwiched between them, instead of a single opaque `battle_tick`.
 
 ## Environment quirks
 
@@ -696,7 +723,11 @@ entries once they're no longer relevant.
   `OBJECTS.dat` Party/Quests/MysTech/Items and `GAMEFLOW.dat` Fatima Glossary,
   `20-` live 44.1 kHz stereo `anox-sound` audio mixer & spectrum jukebox console
   (`--audio-demo`) simultaneously mixing `SomthinNew.mp3` BGM and `boots_scene4_l1.mp3`
-  voiced dialogue over populated `zordos.bsp`)
+  voiced dialogue over populated `zordos.bsp`, `21-` save/load game state
+  (`--save-demo`) round-tripping player position across a real map switch,
+  `22-` auto-triggered battle encounters (`--encounter-demo`) walking into a
+  real `monster_agoon` entity in `bricksd.bsp`, fighting, and resuming
+  exploration)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
