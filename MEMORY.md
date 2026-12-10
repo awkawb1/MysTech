@@ -487,6 +487,47 @@ entries once they're no longer relevant.
   `find_battle_camera` already picks for live battle rendering (proven to
   frame the scene well since Milestone 16) - instead of inventing a new one
   for a menu-overlay screenshot that doesn't actually need a fresh camera.
+- **Milestone 24: `#mystech`'s `"Function1a"`/`"HexNode*"` fields are
+  Anachronox's real in-game "Hex Core" MysTech-crafting mini-game** - all 56
+  `#mystech` `OBJECTS.dat` objects were dumped and inspected by hand before
+  writing any classification code. 40 of them are genuine attack devices
+  forming a clean 8×5 grid: 8 elemental families (Fire/Poison/Insanity/
+  Erratic/Slow/Freeze/Bane/PsySlave, named by `"Function1a"`'s leading
+  `*Beetle` token - `RedBeetle`, `GreenBeetle`, `YellowBeetle`,
+  `PurpleBeetle`, `BlueBeetle`, `CyanBeetle`, `WhiteBeetle`,
+  `ObsidianBeetle`) × 5 power tiers, where `"buy_value"` takes exactly one
+  of 5 values (`500`/`1000`/`2000`/`4000`/`8000`) that line up with each
+  device's own `"desc"` tier word (`"fair"`/`"good"`/`"great"`/
+  `"excellent"`/`"most excellent"` - e.g. `Firestorm Harmonic`'s desc ends
+  "most excellent" at `buy_value=8000`). The other 16 `#mystech` objects
+  (13 `"Elementor Host"`/`"Two-Function Host"`/etc. Hex Core device-slot
+  configs with `classname="get_host"`, plus 3 `"*Balance"`/`"*Levels"`
+  global tuning config objects referencing map-progression names like
+  `"routubes1_second"`/`"onegate"`) are a *different*, deeper crafting
+  system (assembling a device by filling hex-shaped slots with colored
+  "beetle" items) that was deliberately **not** simulated - scoped out as
+  beyond what's needed for "MysTech does something real in battle," and
+  flagged here as a legitimate deeper rabbit hole if anyone wants to chase
+  the full Hex Core mechanic later. `mystech_tier`'s `buy_value`-based
+  classification alone would misfire on these 16 (`"Elementor Host"`'s
+  `buy_value=500` collides with tier-1 attack devices) - always check
+  `mystech_element` is also `Some` before trusting a `buy_value` match,
+  documented directly on `mystech_tier`.
+- **No retail field gives a mystech device's energy cost or in-battle
+  damage number directly** - `EquippedMystech::energy_cost`/`damage` are
+  reimplementation formulas (`10 * tier`, `buy_value / 10`) chosen only to
+  (a) scale monotonically with the real tier/`buy_value` progression and
+  (b) land in roughly the same numeric range as the pre-existing hardcoded
+  Blue MysTech values (cost 20, `range_dmg`-based damage) they replace -
+  not reverse-engineered facts.
+- **The old hardcoded "always cast Blue MysTech" behavior was kept as an
+  explicit fallback, not deleted** - `execute_hero_action`'s `[2] MYSTECH`
+  branches on `state.equipped_mystech.is_some()`, and standalone
+  `--battle`/`--battle-demo`/`--encounter-demo`/`--loot-demo` never set
+  that field (no player inventory in those scripted contexts), so they
+  keep hitting the exact original code path. Confirmed byte-identical by
+  re-running `--battle-demo` after this milestone's changes and diffing
+  its printed combat-log line against the pre-change run - unchanged.
 
 ## Environment quirks
 
@@ -771,7 +812,10 @@ entries once they're no longer relevant.
   `22-` auto-triggered battle encounters (`--encounter-demo`) walking into a
   real `monster_agoon` entity in `bricksd.bsp`, fighting, and resuming
   exploration, `23-` persistent party inventory (`--loot-demo`) showing real
-  `OBJECTS.dat battle_drop` loot in the Fatima Items tab after a win)
+  `OBJECTS.dat battle_drop` loot in the Fatima Items tab after a win, `24-`
+  MysTech as a real gameplay mechanic (`--mystech-demo`) equipping a real
+  owned device and casting it in live battle for its real element/tier-
+  derived damage)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
