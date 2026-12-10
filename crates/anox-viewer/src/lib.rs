@@ -39,10 +39,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anox_adat::AdatArchive;
+use anox_apd::{NormalMode, ParticleInstance};
 use anox_atd::AtdFile;
 use anox_bsp::{parse_entities, BspFile};
 use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
+use anox_gfx::{FontGrid, PcxImage};
 use anox_md2::Md2Model;
 use anox_mda::{MdaFile, Statement};
 use bytemuck::{Pod, Zeroable};
@@ -2364,7 +2366,7 @@ async fn render_headless_textured_async(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    render_headless_models_async(mesh, textures, &[], None, &[], view_proj, width, height).await
+    render_headless_models_async(mesh, textures, &[], None, &[], &[], &[], view_proj, width, height).await
 }
 
 /// Same as [`render_headless_models`], but returns an error message instead of
@@ -2377,7 +2379,7 @@ pub fn try_render_headless_models(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, &[], view_proj, width, height))
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, &[], &[], &[], view_proj, width, height))
 }
 
 /// Renders the lightmapped BSP map together with any number of [`SceneModel`]
@@ -2406,7 +2408,7 @@ pub fn try_render_headless_models_with_sky(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, &[], view_proj, width, height))
+    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, &[], &[], &[], view_proj, width, height))
 }
 
 /// Renders the lightmapped BSP map, optional 6-face cubemap [`Skybox`]
@@ -2445,6 +2447,8 @@ pub fn try_render_headless_models_with_sky_and_doors(
         models,
         skybox,
         door_transforms,
+        &[],
+        &[],
         view_proj,
         width,
         height,
@@ -2477,6 +2481,398 @@ pub fn render_headless_models_with_sky_and_doors(
         height,
     )
     .expect("headless multi-model skybox+doors scene wgpu render failed")
+}
+
+/// One billboarded particle quad vertex (`position`, `uv`, linear RGBA `color`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ParticleVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl ParticleVertex {
+    fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+            ],
+        }
+    }
+}
+
+/// One GPU-ready batch of particle billboards sharing a sprite texture and
+/// blend mode (additive `GL_SRC_ALPHA, GL_ONE` vs. alpha `GL_SRC_ALPHA,
+/// GL_ONE_MINUS_SRC_ALPHA`).
+#[derive(Debug, Clone)]
+pub struct ParticleBatch {
+    pub vertices: Vec<ParticleVertex>,
+    pub texture: LoadedTexture,
+    pub additive: bool,
+}
+
+/// Generates a 64×64 radial soft-glow RGBA8 sprite used when an `.apd`
+/// generator omits `gentexture` (matching Anachronox's default soft glow).
+pub fn default_particle_texture() -> LoadedTexture {
+    const SIZE: u32 = 64;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let half = (SIZE as f32 - 1.0) * 0.5;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = (x as f32 - half) / half;
+            let dy = (y as f32 - half) / half;
+            let r = (dx * dx + dy * dy).sqrt().min(1.0);
+            let glow = (1.0 - r).powf(2.2);
+            let v = (glow * 255.0).round().clamp(0.0, 255.0) as u8;
+            let off = ((y * SIZE + x) * 4) as usize;
+            rgba[off] = 255;
+            rgba[off + 1] = 255;
+            rgba[off + 2] = 255;
+            rgba[off + 3] = v;
+        }
+    }
+    LoadedTexture { width: SIZE, height: SIZE, rgba }
+}
+
+/// Resolves an `.apd` sprite texture name (e.g. `"burst_03.png"`) inside
+/// `PARTICLES.dat` (case-insensitive exact match, falling back to shortest
+/// matching basename, then [`default_particle_texture`]).
+pub fn load_particle_texture(particles_archive: Option<&mut AdatArchive>, texture_name: Option<&str>) -> LoadedTexture {
+    let (Some(archive), Some(raw_name)) = (particles_archive, texture_name) else {
+        return default_particle_texture();
+    };
+    let wanted = raw_name.replace('/', "\\").to_ascii_lowercase();
+    let wanted_base = wanted.rsplit('\\').next().unwrap_or(&wanted);
+
+    let entry_name = archive
+        .entries()
+        .iter()
+        .find(|e| e.name.to_ascii_lowercase() == wanted)
+        .or_else(|| {
+            archive
+                .entries()
+                .iter()
+                .filter(|e| {
+                    let lc = e.name.to_ascii_lowercase();
+                    lc.rsplit('\\').next().unwrap_or(&lc) == wanted_base
+                })
+                .min_by_key(|e| e.name.len())
+        })
+        .map(|e| e.name.clone());
+
+    let Some(entry_name) = entry_name else {
+        return default_particle_texture();
+    };
+    let Ok(bytes) = archive.extract(&entry_name) else {
+        return default_particle_texture();
+    };
+    let fmt = if entry_name.to_ascii_lowercase().ends_with(".tga") {
+        image::ImageFormat::Tga
+    } else if entry_name.to_ascii_lowercase().ends_with(".bmp") {
+        image::ImageFormat::Bmp
+    } else {
+        image::ImageFormat::Png
+    };
+    decode_texture(&bytes, fmt).unwrap_or_else(|_| default_particle_texture())
+}
+
+/// Converts simulated [`ParticleInstance`]s into textured billboard
+/// [`ParticleBatch`]es oriented to the camera basis `(cam_eye, cam_right,
+/// cam_up)` (with alpha-blended particles sorted back-to-front).
+pub fn build_particle_batches(
+    particles: &[ParticleInstance],
+    mut particles_archive: Option<&mut AdatArchive>,
+    cam_eye: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+) -> Vec<ParticleBatch> {
+    if particles.is_empty() {
+        return Vec::new();
+    }
+
+    // Group indices by `(additive, texture_name_key)` so alpha-blended batches
+    // draw first (sorted back-to-front) followed by additive glow batches.
+    let mut grouped: HashMap<(bool, Option<String>), Vec<usize>> = HashMap::new();
+    for (i, p) in particles.iter().enumerate() {
+        grouped.entry((p.additive, p.texture.clone())).or_default().push(i);
+    }
+
+    let mut keys: Vec<(bool, Option<String>)> = grouped.keys().cloned().collect();
+    keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut tex_cache: HashMap<Option<String>, LoadedTexture> = HashMap::new();
+    let mut batches = Vec::with_capacity(keys.len());
+
+    for key in keys {
+        let mut indices = grouped.remove(&key).unwrap_or_default();
+        if !key.0 {
+            // Sort alpha-blended particles back-to-front relative to camera eye.
+            indices.sort_by(|&a, &b| {
+                let da = (Vec3::from(particles[a].position) - cam_eye).length_squared();
+                let db = (Vec3::from(particles[b].position) - cam_eye).length_squared();
+                db.total_cmp(&da)
+            });
+        }
+
+        let texture = tex_cache
+            .entry(key.1.clone())
+            .or_insert_with(|| load_particle_texture(particles_archive.as_deref_mut(), key.1.as_deref()))
+            .clone();
+
+        let mut vertices = Vec::with_capacity(indices.len() * 6);
+        for idx in indices {
+            let p = &particles[idx];
+            let pos = Vec3::from(p.position);
+            let (base_r, base_u) = match p.normal_mode {
+                NormalMode::Up => (Vec3::X, Vec3::Y),
+                NormalMode::Dir => {
+                    let vel = Vec3::from(p.velocity);
+                    if vel.length_squared() > 1e-4 {
+                        let axis = vel.normalize();
+                        let to_cam = (cam_eye - pos).normalize_or_zero();
+                        let side = axis.cross(to_cam).normalize_or_zero();
+                        if side.length_squared() > 1e-4 { (side, axis) } else { (cam_right, cam_up) }
+                    } else {
+                        (cam_right, cam_up)
+                    }
+                }
+                NormalMode::Screen | NormalMode::Other(_) => (cam_right, cam_up),
+            };
+
+            let (s, c) = p.rotation_rad.sin_cos();
+            let right = (base_r * c + base_u * s) * p.radius;
+            let up = (-base_r * s + base_u * c) * p.radius;
+
+            let [s1, t1, s2, t2] = p.uv_rect;
+            let c0 = (pos - right - up).to_array();
+            let c1 = (pos + right - up).to_array();
+            let c2 = (pos + right + up).to_array();
+            let c3 = (pos - right + up).to_array();
+
+            // Convert sRGB color channels to linear so blending into our
+            // `Rgba8UnormSrgb` render target reproduces vibrant Anachronox hues.
+            let lin = [
+                p.color[0].powf(2.2),
+                p.color[1].powf(2.2),
+                p.color[2].powf(2.2),
+                p.color[3],
+            ];
+            let v0 = ParticleVertex { position: c0, uv: [s1, t2], color: lin };
+            let v1 = ParticleVertex { position: c1, uv: [s2, t2], color: lin };
+            let v2 = ParticleVertex { position: c2, uv: [s2, t1], color: lin };
+            let v3 = ParticleVertex { position: c3, uv: [s1, t1], color: lin };
+            vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+        }
+
+        batches.push(ParticleBatch { vertices, texture, additive: key.0 });
+    }
+
+    batches
+}
+
+/// Same as [`render_headless_models_with_sky_doors_and_particles`], returning
+/// an error instead of panicking if no usable wgpu adapter/device is found.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky_doors_and_particles(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        &[],
+        view_proj,
+        width,
+        height,
+    ))
+}
+
+/// Decodes a ZSoft `.pcx` image (via `anox-gfx`) into a [`LoadedTexture`],
+/// optionally making one 8-bit palette index transparent (e.g. `Some(255)` for
+/// Quake II / Anachronox bitmap font sheets and HUD icons).
+pub fn decode_pcx_texture(bytes: &[u8], transparent_key: Option<u8>) -> Result<LoadedTexture, String> {
+    let img = PcxImage::parse(bytes).map_err(|e| format!("PCX decode failed: {e}"))?;
+    let rgba = match transparent_key {
+        Some(idx) => img.to_rgba8_color_key(idx),
+        None => img.to_rgba8(),
+    };
+    Ok(LoadedTexture { width: img.width, height: img.height, rgba })
+}
+
+/// One screen-space 2D UI quad in pixel coordinates from top-left `(0, 0)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiQuad {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// `[u0, v0, u1, v1]` normalized texture coordinates.
+    pub uv: [f32; 4],
+    /// sRGB-space `[r, g, b, a]` tint (converted to linear when uploaded).
+    pub color: [f32; 4],
+}
+
+/// A batch of screen-space 2D UI quads sharing one [`LoadedTexture`], drawn in
+/// order on top of the 3D scene without depth testing.
+#[derive(Debug, Clone)]
+pub struct UiBatch {
+    pub texture: LoadedTexture,
+    pub quads: Vec<UiQuad>,
+}
+
+/// Lays out bitmap-font text (wrapping on `\n` or when exceeding `max_width`)
+/// into [`UiQuad`]s using a Quake II / Anachronox [`FontGrid`] (such as
+/// `GRAPHICS.dat :: fonts\anox12new.pcx`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_text_quads(
+    text: &str,
+    x: f32,
+    y: f32,
+    char_w: f32,
+    char_h: f32,
+    step_x: f32,
+    line_height: f32,
+    max_width: f32,
+    color: [f32; 4],
+    grid: FontGrid,
+) -> Vec<UiQuad> {
+    let mut quads = Vec::new();
+    let mut cx = x;
+    let mut cy = y;
+    let inset = 0.5 / 256.0;
+
+    for raw_line in text.split('\n') {
+        for word in raw_line.split_inclusive(' ') {
+            let word_w = word.chars().count() as f32 * step_x;
+            if max_width > 0.0 && cx > x && (cx - x) + word_w > max_width {
+                cx = x;
+                cy += line_height;
+            }
+            for ch in word.chars() {
+                if ch == ' ' {
+                    cx += step_x * 0.65;
+                    continue;
+                }
+                let uv = grid.glyph_uv(ch, inset);
+                quads.push(UiQuad { x: cx, y: cy, w: char_w, h: char_h, uv, color });
+                let advance = match ch {
+                    'i' | 'l' | 'I' | '\'' | '.' | ',' | '!' | ':' | ';' => step_x * 0.58,
+                    'f' | 'j' | 'r' | 't' => step_x * 0.78,
+                    'm' | 'w' | 'M' | 'W' => step_x * 1.15,
+                    _ => step_x,
+                };
+                cx += advance;
+            }
+        }
+        cx = x;
+        cy += line_height;
+    }
+    quads
+}
+
+/// Same as [`render_headless_models_with_sky_doors_particles_and_ui`],
+/// returning an error instead of panicking if no usable wgpu adapter is found.
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky_doors_particles_and_ui(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+    ))
+}
+
+/// Renders the full 3D scene (map, skybox, entity models, animated doors,
+/// particles) followed by screen-space 2D HUD/dialogue [`UiBatch`] overlays.
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky_doors_particles_and_ui(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> RenderedImage {
+    try_render_headless_models_with_sky_doors_particles_and_ui(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+    )
+    .expect("headless full scene+UI wgpu render failed")
+}
+
+/// Renders the lightmapped BSP map, optional [`Skybox`], [`SceneModel`]
+/// instances, dynamic door submodels, and billboarded [`ParticleBatch`]es
+/// (both alpha-blended and additive glow passes) into a single off-screen
+/// RGBA8 frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky_doors_and_particles(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> RenderedImage {
+    try_render_headless_models_with_sky_doors_and_particles(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        view_proj,
+        width,
+        height,
+    )
+    .expect("headless multi-model skybox+doors+particles scene wgpu render failed")
 }
 
 /// Same as [`render_headless_scene`], but returns an error message
@@ -2526,6 +2922,160 @@ pub fn render_headless_scene(
         .expect("headless scene wgpu render failed")
 }
 
+const PARTICLE_SHADER_SRC: &str = r#"
+struct ParticleUniforms {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: ParticleUniforms;
+@group(1) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(1) @binding(1) var sprite_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.clip = u.view_proj * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let t = textureSample(sprite_tex, sprite_sampler, in.uv);
+    return vec4<f32>(t.rgb * in.color.rgb, t.a * in.color.a);
+}
+"#;
+
+struct ParticlePipelines {
+    uniform_bgl: wgpu::BindGroupLayout,
+    additive: wgpu::RenderPipeline,
+    alpha: wgpu::RenderPipeline,
+    ui: wgpu::RenderPipeline,
+}
+
+fn build_particle_pipelines(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    texture_bgl: &wgpu::BindGroupLayout,
+) -> ParticlePipelines {
+    let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("particle uniform bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("particle shader"),
+        source: wgpu::ShaderSource::Wgsl(PARTICLE_SHADER_SRC.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("particle pipeline layout"),
+        bind_group_layouts: &[&uniform_bgl, texture_bgl],
+        push_constant_ranges: &[],
+    });
+
+    let make = |label: &str, blend: wgpu::BlendState, depth_compare: wgpu::CompareFunction| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[ParticleVertex::layout()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+        })
+    };
+
+    let additive_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    };
+    ParticlePipelines {
+        uniform_bgl,
+        additive: make("particle additive pipeline", additive_blend, wgpu::CompareFunction::Less),
+        alpha: make("particle alpha pipeline", wgpu::BlendState::ALPHA_BLENDING, wgpu::CompareFunction::Less),
+        ui: make("ui overlay pipeline", wgpu::BlendState::ALPHA_BLENDING, wgpu::CompareFunction::Always),
+    }
+}
+
+fn ui_quads_to_ndc_vertices(quads: &[UiQuad], width: u32, height: u32) -> Vec<ParticleVertex> {
+    let w = width as f32;
+    let h = height as f32;
+    let mut verts = Vec::with_capacity(quads.len() * 6);
+    for q in quads {
+        let x0 = (q.x / w) * 2.0 - 1.0;
+        let x1 = ((q.x + q.w) / w) * 2.0 - 1.0;
+        let y0 = 1.0 - (q.y / h) * 2.0;
+        let y1 = 1.0 - ((q.y + q.h) / h) * 2.0;
+        let [u0, v0, u1, v1] = q.uv;
+        let col = [
+            q.color[0].powf(2.2),
+            q.color[1].powf(2.2),
+            q.color[2].powf(2.2),
+            q.color[3],
+        ];
+        let tl = ParticleVertex { position: [x0, y0, 0.0], uv: [u0, v0], color: col };
+        let tr = ParticleVertex { position: [x1, y0, 0.0], uv: [u1, v0], color: col };
+        let br = ParticleVertex { position: [x1, y1, 0.0], uv: [u1, v1], color: col };
+        let bl = ParticleVertex { position: [x0, y1, 0.0], uv: [u0, v1], color: col };
+        verts.extend_from_slice(&[tl, bl, br, tl, br, tr]);
+    }
+    verts
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render_headless_models_async(
     map_mesh: &TexturedMesh,
@@ -2533,6 +3083,8 @@ async fn render_headless_models_async(
     models: &[SceneModel],
     skybox: Option<(&Skybox, Vec3)>,
     door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
     view_proj: Mat4,
     width: u32,
     height: u32,
@@ -2636,6 +3188,51 @@ async fn render_headless_models_async(
         gpu_models.push((vb, ib, ub, obj_bg, tex_bg, m.mesh.indices.len() as u32));
     }
 
+    // Optional Pass 4 & 5 resources: billboarded particles and 2D screen-space UI overlays.
+    let need_overlay = particles.iter().any(|b| !b.vertices.is_empty())
+        || ui_batches.iter().any(|b| !b.quads.is_empty());
+    let gpu_overlay = if need_overlay {
+        let pp = build_particle_pipelines(&device, color_format, &tp.texture_bgl);
+        let vp_arr = view_proj.to_cols_array_2d();
+        let ub = upload_buffer(&device, &queue, "particle uniforms", &[vp_arr], wgpu::BufferUsages::UNIFORM);
+        let u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle uniform bg"),
+            layout: &pp.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }],
+        });
+        let id_arr = Mat4::IDENTITY.to_cols_array_2d();
+        let ui_ub = upload_buffer(&device, &queue, "ui uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let ui_u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui uniform bg"),
+            layout: &pp.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ui_ub.as_entire_binding() }],
+        });
+
+        let mut p_batches = Vec::with_capacity(particles.len());
+        for b in particles {
+            if b.vertices.is_empty() {
+                continue;
+            }
+            let vb = upload_buffer(&device, &queue, "particle vertices", &b.vertices, wgpu::BufferUsages::VERTEX);
+            let tex_bg = upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
+            p_batches.push((vb, tex_bg, b.vertices.len() as u32, b.additive));
+        }
+
+        let mut u_batches = Vec::with_capacity(ui_batches.len());
+        for b in ui_batches {
+            if b.quads.is_empty() {
+                continue;
+            }
+            let verts = ui_quads_to_ndc_vertices(&b.quads, width, height);
+            let vb = upload_buffer(&device, &queue, "ui vertices", &verts, wgpu::BufferUsages::VERTEX);
+            let tex_bg = upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
+            u_batches.push((vb, tex_bg, verts.len() as u32));
+        }
+        Some((pp, ub, u_bg, ui_ub, ui_u_bg, p_batches, u_batches))
+    } else {
+        None
+    };
+
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2728,6 +3325,28 @@ async fn render_headless_models_async(
                 }
             }
         }
+
+        // Pass 4: billboarded particle emitters (alpha-blended & additive glow,
+        // depth-tested against world + models without writing depth).
+        // Pass 5: 2D screen-space HUD / dialogue overlays (no depth test).
+        if let Some((pp, _ub, u_bg, _ui_ub, ui_u_bg, p_batches, u_batches)) = &gpu_overlay {
+            for (vb, tex_bg, vert_count, additive) in p_batches {
+                pass.set_pipeline(if *additive { &pp.additive } else { &pp.alpha });
+                pass.set_bind_group(0, u_bg, &[]);
+                pass.set_bind_group(1, tex_bg, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.draw(0..*vert_count, 0..1);
+            }
+            if !u_batches.is_empty() {
+                pass.set_pipeline(&pp.ui);
+                pass.set_bind_group(0, ui_u_bg, &[]);
+                for (vb, tex_bg, vert_count) in u_batches {
+                    pass.set_bind_group(1, tex_bg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..*vert_count, 0..1);
+                }
+            }
+        }
     }
 
     read_back_rgba(&device, &queue, encoder, &color_texture, width, height).await
@@ -2764,6 +3383,7 @@ struct LiveDoor {
 }
 
 struct LiveModel {
+    source_index: usize,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
@@ -2833,6 +3453,13 @@ pub struct LiveRenderer {
     skybox_gpu: Option<LiveSkybox>,
     doors_gpu: Vec<LiveDoor>,
     models_gpu: Vec<LiveModel>,
+    overlay_pipelines: ParticlePipelines,
+    particle_uniform_buffer: wgpu::Buffer,
+    particle_uniform_bg: wgpu::BindGroup,
+    particles_gpu: Vec<(wgpu::Buffer, wgpu::BindGroup, u32, bool)>,
+    _ui_uniform_buffer: wgpu::Buffer,
+    ui_uniform_bg: wgpu::BindGroup,
+    ui_gpu: Vec<(wgpu::Buffer, wgpu::BindGroup, u32)>,
 }
 
 impl LiveRenderer {
@@ -2938,16 +3565,23 @@ impl LiveRenderer {
         });
 
         let mut models_gpu = Vec::with_capacity(models.len());
-        for m in models {
+        for (source_index, m) in models.iter().enumerate() {
             if m.mesh.indices.is_empty() {
                 continue;
             }
-            let vertex_buffer = upload_buffer(&device, &queue, "model vertices", &m.mesh.vertices, wgpu::BufferUsages::VERTEX);
+            let vertex_buffer = upload_buffer(
+                &device,
+                &queue,
+                "model vertices",
+                &m.mesh.vertices,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            );
             let index_buffer = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
             let (uniform_buffer, obj_bind_group) =
                 make_object_bind_group_with_lm(&device, &queue, &tp, identity, m.tint, m.light_bias, &white_lm_view);
             let texture_bind_group = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
             models_gpu.push(LiveModel {
+                source_index,
                 vertex_buffer,
                 index_buffer,
                 index_count: m.mesh.indices.len() as u32,
@@ -2959,6 +3593,21 @@ impl LiveRenderer {
                 light_bias: m.light_bias,
             });
         }
+
+        let overlay_pipelines = build_particle_pipelines(&device, color_format, &tp.texture_bgl);
+        let id_arr = Mat4::IDENTITY.to_cols_array_2d();
+        let particle_uniform_buffer = upload_buffer(&device, &queue, "live particle uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let particle_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("live particle uniform bg"),
+            layout: &overlay_pipelines.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: particle_uniform_buffer.as_entire_binding() }],
+        });
+        let ui_uniform_buffer = upload_buffer(&device, &queue, "live ui uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let ui_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("live ui uniform bg"),
+            layout: &overlay_pipelines.uniform_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ui_uniform_buffer.as_entire_binding() }],
+        });
 
         Ok(Self {
             surface,
@@ -2985,6 +3634,13 @@ impl LiveRenderer {
             skybox_gpu,
             doors_gpu,
             models_gpu,
+            overlay_pipelines,
+            particle_uniform_buffer,
+            particle_uniform_bg,
+            particles_gpu: Vec::new(),
+            _ui_uniform_buffer: ui_uniform_buffer,
+            ui_uniform_bg,
+            ui_gpu: Vec::new(),
         })
     }
 
@@ -3003,6 +3659,73 @@ impl LiveRenderer {
 
     pub fn aspect(&self) -> f32 {
         self.config.width as f32 / (self.config.height.max(1) as f32)
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Uploads a new set of screen-space 2D HUD / dialogue [`UiBatch`]es to be
+    /// drawn on top of every subsequent live frame until replaced. Call only
+    /// when HUD/dialogue state or window size changes.
+    pub fn set_ui(&mut self, batches: &[UiBatch]) {
+        self.ui_gpu.clear();
+        for b in batches {
+            if b.quads.is_empty() {
+                continue;
+            }
+            let verts = ui_quads_to_ndc_vertices(&b.quads, self.config.width, self.config.height);
+            let vb = upload_buffer(&self.device, &self.queue, "live ui vertices", &verts, wgpu::BufferUsages::VERTEX);
+            let tex_bg = upload_texture(&self.device, &self.queue, &b.texture, &self.tp.texture_bgl, &self.tp.lm_sampler);
+            self.ui_gpu.push((vb, tex_bg, verts.len() as u32));
+        }
+    }
+
+    /// Uploads world-space billboard [`ParticleBatch`]es (from [`build_particle_batches`])
+    /// to be drawn in Pass 4 (depth-tested additive/alpha blending, after
+    /// translucent map geometry and before the 2D HUD). Pass `&[]` to clear.
+    pub fn set_particles(&mut self, batches: &[ParticleBatch]) {
+        self.particles_gpu.clear();
+        for b in batches {
+            if b.vertices.is_empty() {
+                continue;
+            }
+            let vb = upload_buffer(&self.device, &self.queue, "live particle vertices", &b.vertices, wgpu::BufferUsages::VERTEX);
+            let tex_bg = upload_texture(&self.device, &self.queue, &b.texture, &self.tp.texture_bgl, &self.tp.lm_sampler);
+            self.particles_gpu.push((vb, tex_bg, b.vertices.len() as u32, b.additive));
+        }
+    }
+
+    /// Updates the world transform of the entity model originally passed at
+    /// `source_index` in `models` without rebuilding GPU buffers.
+    pub fn set_model_transform(&mut self, source_index: usize, transform: Mat4) {
+        for m in &mut self.models_gpu {
+            if m.source_index == source_index {
+                m.transform = transform;
+            }
+        }
+    }
+
+    /// Updates the multiplicative RGBA tint of the entity model originally
+    /// passed at `source_index` in `models` (e.g. hit flash / defeat fade).
+    pub fn set_model_tint(&mut self, source_index: usize, tint: [f32; 4]) {
+        for m in &mut self.models_gpu {
+            if m.source_index == source_index {
+                m.tint = tint;
+            }
+        }
+    }
+
+    /// Overwrites the GPU vertex buffer of the entity model originally passed
+    /// at `source_index` in `models` (for live `.ctc` skeletal animation /
+    /// `.lip` lip-sync morph playback without recreating pipelines or bind
+    /// groups). The slice length must match the original vertex buffer size.
+    pub fn update_model_vertices(&self, source_index: usize, vertices: &[TexturedVertex]) {
+        for m in &self.models_gpu {
+            if m.source_index == source_index {
+                self.queue.write_buffer(&m.vertex_buffer, 0, bytemuck::cast_slice(vertices));
+            }
+        }
     }
 
     /// Renders one frame and presents it to the live window.
@@ -3046,6 +3769,9 @@ impl LiveRenderer {
         }
         for m in &self.models_gpu {
             write_object_uniforms(&self.queue, &m.uniform_buffer, view_proj * m.transform, m.tint, m.light_bias);
+        }
+        if !self.particles_gpu.is_empty() {
+            self.queue.write_buffer(&self.particle_uniform_buffer, 0, bytemuck::cast_slice(&[view_proj.to_cols_array_2d()]));
         }
 
         let mut drawn = 0usize;
@@ -3158,6 +3884,26 @@ impl LiveRenderer {
                         pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
                         drawn += 1;
                     }
+                }
+            }
+
+            if !self.particles_gpu.is_empty() {
+                pass.set_bind_group(0, &self.particle_uniform_bg, &[]);
+                for (vb, tex_bg, vert_count, is_additive) in &self.particles_gpu {
+                    pass.set_pipeline(if *is_additive { &self.overlay_pipelines.additive } else { &self.overlay_pipelines.alpha });
+                    pass.set_bind_group(1, tex_bg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..*vert_count, 0..1);
+                }
+            }
+
+            if !self.ui_gpu.is_empty() {
+                pass.set_pipeline(&self.overlay_pipelines.ui);
+                pass.set_bind_group(0, &self.ui_uniform_bg, &[]);
+                for (vb, tex_bg, vert_count) in &self.ui_gpu {
+                    pass.set_bind_group(1, tex_bg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.draw(0..*vert_count, 0..1);
                 }
             }
         }

@@ -7,9 +7,11 @@ description = "wgpu-based renderer for Anachronox BSP map geometry"
 [dependencies]
 anox-bsp = { path = "../anox-bsp" }
 anox-adat = { path = "../anox-adat" }
+anox-apd = { path = "../anox-apd" }
 anox-atd = { path = "../anox-atd" }
 anox-ctc = { path = "../anox-ctc" }
 anox-entity = { path = "../anox-entity" }
+anox-gfx = { path = "../anox-gfx" }
 anox-md2 = { path = "../anox-md2" }
 anox-mda = { path = "../anox-mda" }
 wgpu = "0.19"
@@ -20,4 +22,9 @@ image = { version = "0.24", default-features = false, features = ["png", "tga", 
 winit = "0.29"
 
 [dev-dependencies]
+anox-ape = { path = "../anox-ape" }
+anox-battle = { path = "../anox-battle" }
+anox-gdb = { path = "../anox-gdb" }
+anox-script = { path = "../anox-script" }
+anox-sound = { path = "../anox-sound" }
 env_logger = "0.11"

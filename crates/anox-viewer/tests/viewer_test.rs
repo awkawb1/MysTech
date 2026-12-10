@@ -1,15 +1,19 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use anox_apd::ApdFile;
 use anox_bsp::BspFile;
 use anox_ctc::CtcModel;
+use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_viewer::{
-    bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_textured_mesh, camera_view_proj,
-    decode_texture, entity_transform, try_render_headless, try_render_headless_models,
-    try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors, try_render_headless_scene,
+    bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_particle_batches, build_text_quads,
+    build_textured_mesh, camera_view_proj, decode_texture, entity_transform, try_render_headless,
+    try_render_headless_models, try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors,
+    try_render_headless_models_with_sky_doors_and_particles,
+    try_render_headless_models_with_sky_doors_particles_and_ui, try_render_headless_scene,
     try_render_headless_textured, update_doors, DoorKind, DoorMesh, DoorPhase, DoorState, DrawGroup, LoadedTexture,
-    SceneModel, Skybox, TexturedMesh, TexturedVertex,
+    SceneModel, Skybox, TexturedMesh, TexturedVertex, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -551,4 +555,123 @@ fn door_transform_moves_rendered_door_pixels() {
         differing_pixel_count(&closed_img.rgba, &open_img.rgba) > 100,
         "translating door transform should visibly move the rendered door"
     );
+}
+
+#[test]
+fn apd_particles_render_visible_glow_pixels() {
+    let apd_src = "\
+APD1
+  generator : Glow
+    alpha   : 0 : 0x00000000 : 255
+    color   : 0 : 0x00000000 : 0xFF00FF
+    radius  : 0 : 0x00000000 : 28.0
+    burst   : 0 : 0x00000000 : 12
+    initvel : 0 : 0x00000000 : 5.0 : 15.0
+";
+    let apd = ApdFile::parse(apd_src.as_bytes()).expect("parse synthetic APD1");
+    let instances = apd.sample_particles([0.0, 0.0, 0.0], 0.25, 42);
+    assert_eq!(instances.len(), 12);
+
+    let eye = Vec3::new(100.0, 0.0, 0.0);
+    let forward = (Vec3::ZERO - eye).normalize();
+    let right = forward.cross(Vec3::Z).normalize();
+    let up = right.cross(forward).normalize();
+    let batches = build_particle_batches(&instances, None, eye, right, up);
+    assert_eq!(batches.len(), 1);
+    assert!(batches[0].additive);
+    assert_eq!(batches[0].vertices.len(), 12 * 6);
+
+    let empty_mesh = TexturedMesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        groups: Vec::new(),
+        face_ranges: Vec::new(),
+        doors: Vec::new(),
+        lightmap: LoadedTexture::white_1x1(),
+    };
+    let textures = HashMap::new();
+    let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Z);
+    let proj = Mat4::perspective_rh(60f32.to_radians(), 16.0 / 9.0, 1.0, 1000.0);
+    let vp = proj * view;
+
+    let img = match try_render_headless_models_with_sky_doors_and_particles(
+        &empty_mesh,
+        &textures,
+        &[],
+        None,
+        &[],
+        &batches,
+        vp,
+        160,
+        90,
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+    let frac = img.non_background_fraction(img.background_sample());
+    assert!(frac > 0.05, "expected visible additive particle glow, got fraction={frac:.4}");
+}
+
+#[test]
+fn ui_overlay_batches_draw_screen_space_hud_and_text_quads() {
+    let empty_mesh = TexturedMesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        groups: Vec::new(),
+        face_ranges: Vec::new(),
+        doors: Vec::new(),
+        lightmap: LoadedTexture::white_1x1(),
+    };
+    let textures = HashMap::new();
+    let vp = Mat4::IDENTITY;
+
+    let text_quads = build_text_quads(
+        "BOOTS",
+        16.0,
+        16.0,
+        16.0,
+        16.0,
+        12.0,
+        20.0,
+        200.0,
+        [1.0, 1.0, 1.0, 1.0],
+        FontGrid::default(),
+    );
+    assert_eq!(text_quads.len(), 5);
+
+    let ui = vec![UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: vec![UiQuad {
+            x: 10.0,
+            y: 10.0,
+            w: 140.0,
+            h: 40.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [0.2, 0.9, 1.0, 0.9],
+        }],
+    }];
+
+    let img = match try_render_headless_models_with_sky_doors_particles_and_ui(
+        &empty_mesh,
+        &textures,
+        &[],
+        None,
+        &[],
+        &[],
+        &ui,
+        vp,
+        160,
+        90,
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            eprintln!("skipping: no usable wgpu adapter/device ({e})");
+            return;
+        }
+    };
+    let frac = img.non_background_fraction(img.background_sample());
+    assert!(frac > 0.25, "expected visible screen-space UI panel, got fraction={frac:.4}");
 }
