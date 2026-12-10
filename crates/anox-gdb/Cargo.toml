@@ -1,0 +1,8 @@
+[package]
+name = "anox-gdb"
+version = "0.1.0"
+edition = "2021"
+description = "Parser for Anachronox's .gdb RPG object database files (OBJECTS.dat)"
+
+[dev-dependencies]
+anox-adat = { path = "../anox-adat" }
