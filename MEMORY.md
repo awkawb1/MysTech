@@ -444,6 +444,49 @@ entries once they're no longer relevant.
   this is why the extraction split into two functions (`battle_advance`
   then `battle_render`) rather than one, with the demo's auto-cast call
   sandwiched between them, instead of a single opaque `battle_tick`.
+- **Milestone 23: surveyed all 98 retail maps for walkable item pickups
+  before assuming they exist** - a BSP-entity classname scan across every
+  `MAPS.dat` map for anything starting with `item`/`weapon_`/`ammo` or
+  containing `pickup` found almost nothing (one single
+  `weapon_vistin_threebeam` entity total, evidently a cutscene prop, not a
+  gameplay pickup). This confirms Anachronox's actual design: unlike an
+  action game, items/credits are never picked up directly off the floor in
+  the explore map - they come from dialogue/quests/shops/combat rewards.
+  Ruling this out *before* designing "persistent inventory" redirected the
+  milestone toward the real mechanism retail data actually supports:
+  `#monster battle_drop` reward tables (money + items, rolled on battle
+  victory), not fabricated world pickups.
+- **`anox-gdb::parse_battle_drop`'s first implementation mishandled the
+  `[...]` bracket group** seen in 2/84 retail `battle_drop` strings (e.g.
+  `Snow Snake`'s `[30%HealGrease Plus;70%HealGrease Complete];money=225~250`):
+  it assumed the bracket always wraps the *entire* string
+  (`trim_start_matches('[').trim_end_matches(']')`), which is true for
+  `Grumpy Bunny` but not `Snow Snake`, where the bracket only wraps the
+  first two entries and the string continues past the `]` with
+  `;money=225~250`. Because `trim_end_matches` only strips from the very
+  end, the stray `]` survived embedded inside the next field, producing a
+  parsed item named `"HealGrease Complete]"` - caught immediately by a unit
+  test asserting the exact expected `DropEntry` list against the real
+  `snow_snake.gdb` fixture (not by `examples/validate.rs`'s corpus run
+  alone, which only checked for 0 empty parses and would have let a
+  malformed-but-nonempty result through silently). Fixed by filtering `[`/
+  `]` out of the raw string wherever they occur before splitting on `;`,
+  rather than only at the string's start/end. What a bracket group's
+  *semantics* actually are (pick-one? independent rolls same as unbracketed
+  entries?) is still not determined from this data alone - the documented,
+  deliberately conservative choice is to treat bracketed and unbracketed
+  entries identically; see `parse_battle_drop`'s doc comment.
+- **`anox-viewer`'s first `--loot-demo` screenshot came out solid black
+  behind the Fatima menu overlay** - the camera used `pick_waypoints(&scene.bsp,
+  1)` looking in a blind fixed `+X` direction (same anti-pattern flagged
+  elsewhere in this file: a vantage without any open-space/line-of-sight
+  check can easily face a wall, a void, or unlit geometry). Retrying with
+  `run_menu_demo`'s two-waypoint "look toward a second real point" technique
+  still came out black. Fixed by reusing `bstate.cam_base_eye`/
+  `bstate.cam_target` - the exact same validated arena vantage
+  `find_battle_camera` already picks for live battle rendering (proven to
+  frame the scene well since Milestone 16) - instead of inventing a new one
+  for a menu-overlay screenshot that doesn't actually need a fresh camera.
 
 ## Environment quirks
 
@@ -727,7 +770,8 @@ entries once they're no longer relevant.
   (`--save-demo`) round-tripping player position across a real map switch,
   `22-` auto-triggered battle encounters (`--encounter-demo`) walking into a
   real `monster_agoon` entity in `bricksd.bsp`, fighting, and resuming
-  exploration)
+  exploration, `23-` persistent party inventory (`--loot-demo`) showing real
+  `OBJECTS.dat battle_drop` loot in the Fatima Items tab after a win)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
