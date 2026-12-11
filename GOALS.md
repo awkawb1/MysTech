@@ -11,7 +11,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 ## Completed Milestones
 
 ### Archive & Core Format Readers
-- [x] **`anox-adat`** — `ADAT` container format reverse-engineered and validated against all 10 retail archives (18,645 entries; zlib + stored-raw passthrough).
+- [x] **`anox-adat`** — `ADAT` container format reverse-engineered and validated against all 10 retail archives (18,645 entries; zlib + stored-raw passthrough; directory `checksum` field decoded as 32-bit filename hash `name_hash`, 18,645/18,645 matched).
 - [x] **`anox-bsp` (geometry & entities)** — `IBSP` v38 confirmed byte-identical to vanilla Quake II across all 98 retail maps (`MAPS.dat`); BSP tree point solidity (`leaf_at`), worldspawn vs. submodel separation (`world_face_range`), and `ENTITIES` parsing.
 - [x] **`anox-bsp` (lightmaps & surface flags)** — `LIGHTING` lump (16-luxel RGB8) and `SURF_*` flags (`SURF_SKY`/`SURF_WARP`/`SURF_NODRAW`) decoded and validated across all 98/98 retail maps.
 - [x] **`anox-md2`** — Non-vanilla packed version/flags + vertex precision formats (`flags == 0`: `u8×3`, `flags == 1`: 11-10-11 bitpacked `u32`, `flags == 2`: `u16×3`) + arithmetic per-vertex record sizing decoded and validated against all 1,953 retail `.md2` models (`MODELS.dat`).

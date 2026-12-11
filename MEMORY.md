@@ -14,6 +14,21 @@ entries once they're no longer relevant.
   stored uncompressed - read `decompressed_size` bytes directly, no
   zlib. Confirmed by reading the raw bytes at a failing entry's offset
   and finding a genuine PNG magic header. Fixed in `anox-adat::extract`.
+- **ADAT directory `checksum` field (offset `140..144`) — SOLVED**: not a
+  payload integrity checksum at all, but a 32-bit case-insensitive,
+  path-separator-ignoring **filename hash** (`anox_adat::name_hash`):
+  uppercase ASCII (`a`–`z` -> `A`–`Z`), skip `\` (and `/`), and
+  wrapping-add `(byte as u32) << shift` with `shift = (shift + 4) & 31`
+  (plain 32-bit left shift, NOT bit rotation). Confirmed **18,645/18,645**
+  (0 mismatches) across all 10 retail `.dat` archives. The earlier note
+  claiming every archive's values were distinct missed 14 natural
+  within-archive collisions across the full corpus (`GAMEFLOW.dat`: 5,
+  `GRAPHICS.dat`: 6, `SOUND.dat`: 1, `TEXTURES.dat`: 2) — e.g.
+  `bugaboo\balien0.pcx` vs `bugaboo\ralien0.pcx` both hash to
+  `0xa5890056` because `('R' - 'B') << 28 == 0x10 << 28 == 0 mod 2^32`.
+  Disassembling retail v1.02's `anoxaux.dll` also confirmed that the
+  runtime AFS loader ignores offset `140` on mount and re-hashes names
+  internally with `auxPerlHash`.
 - **anox-md2: version field packs vertex precision flags (`u8×3` / `11-10-11` / `u16×3`)**:
   the `version` field packs a base version (low 16 bits) + flags (high 16
   bits), and the per-vertex record size is not vanilla's fixed 4 bytes.
@@ -629,12 +644,6 @@ entries once they're no longer relevant.
   dialogue data referenced a separate head model somewhere: it doesn't -
   `.ape`'s `picture` field is a flat 2D UI portrait texture (`.pcx`), not
   a 3D head mesh reference, so this didn't advance that question.
-- **ADAT directory `checksum` field**: algorithm unidentified despite
-  exhausting every obvious hypothesis across the full 18,645-entry
-  corpus - CRC-32 (IEEE) of decompressed bytes, CRC-32 of on-disk
-  (compressed) bytes, CRC-32 of the entry name, Adler-32 of decompressed
-  bytes, the zlib stream's own trailing Adler-32 (both byte orders).
-  Zero matches for all of them, on every entry. Exposed but unused.
 - **anox-ctc (`SMDL`/`.ctc`) remaining minor unknowns**: all rendering-critical
   sections (`vertex_block_a/b`, `section_c` 4-byte-padded triangles,
   `tri_block` UVs, `block_164` skeleton hierarchy + `inv_bind_matrix`,

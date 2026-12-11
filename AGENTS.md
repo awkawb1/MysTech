@@ -77,7 +77,7 @@ Format crates below `anox-adat` take raw `&[u8]`/`&str` directly — they don't 
 
 ### anox-adat — the container everything else lives inside
 
-`ADAT` is Anachronox's own proprietary archive format (not id's `.pak`), reverse-engineered from scratch. `AdatArchive::open(path)` parses the directory table up front; `.entries()` lists `AdatEntry { name, offset, decompressed_size, compressed_size, checksum }`; `.extract(name)` returns decompressed bytes (zlib, or raw passthrough when `compressed_size == 0` — used for already-compressed payloads like `.png` textures). The per-entry `checksum` field's algorithm was never identified despite exhausting every obvious hypothesis (CRC-32 of compressed/decompressed bytes, Adler-32, zlib trailer, name hash) — it's exposed but unused.
+`ADAT` is Anachronox's own proprietary archive format (not id's `.pak`), reverse-engineered from scratch. `AdatArchive::open(path)` parses the directory table up front; `.entries()` lists `AdatEntry { name, offset, decompressed_size, compressed_size, checksum }`; `.extract(name)` returns decompressed bytes (zlib, or raw passthrough when `compressed_size == 0` — used for already-compressed payloads like `.png` textures). The per-entry `checksum` field is a 32-bit case-insensitive, path-separator-ignoring filename hash (`name_hash`: uppercase ASCII, skip `\`/`/`, wrapping-add `byte << ((4 * k) % 32)` with plain shift, not rotate), confirmed against all 18,645/18,645 retail entries across all 10 archives.
 
 ### anox-bsp — maps
 
