@@ -714,6 +714,15 @@ entries once they're no longer relevant.
   real pair by hand before implementing, though not exercised end-to-end
   in the Milestone 11 screenshots (the scripted verification path's
   waypoints didn't happen to cross `zordos.bsp`'s own trigger volume).
+- **Auto-triggered intro cutscenes (Milestone 25) replay on every map
+  entry, not just the first**: `run_walking` has no persistent "already
+  seen this cutscene" flag (matching Milestone 22's `monster_defeated`,
+  which is likewise cleared on every `trigger_changelevel` crossing
+  rather than tracked across the whole game) - a reimplementation choice
+  for simplicity, not reverse-engineered retail behavior, since there's
+  no save-state concept for "story cutscenes already watched" anywhere
+  else in this codebase either (see the still-open Long-Term gap on
+  deeper party/quest state tracking in `GOALS.md`).
 
 ## Workflow conventions
 
@@ -814,7 +823,10 @@ entries once they're no longer relevant.
   `OBJECTS.dat battle_drop` loot in the Fatima Items tab after a win, `24-`
   MysTech as a real gameplay mechanic (`--mystech-demo`) equipping a real
   owned device and casting it in live battle for its real element/tier-
-  derived damage)
+  derived damage, `25-` auto-triggered Cinemachronox intro cutscenes
+  (`--intro-demo`) playing `SCRIPTS.dat :: bricksd_intro.s` automatically on
+  entering `bricksd.bsp` with zero explicit `--cine` script name, then
+  resuming exploration with the real party HUD back once it ends)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
