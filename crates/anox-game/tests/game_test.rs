@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anox_ape::{
@@ -6,17 +7,19 @@ use anox_ape::{
 };
 use anox_bsp::BspFile;
 use anox_game::{
-    advance_ape_dialogue, apply_battle_rewards, apply_party_ape_action, changelevel_volumes,
-    classify_ape_effects, drop_to_floor, load_game, load_map_npcs, parse_doors, party_member_spec,
-    pick_waypoints, process_ape_effects, resolve_battlestart_bed, save_game, shop_buy_selected,
-    shop_rows, shop_sell_selected, solid_submodels, split_ape_command, start_ape_dialogue,
-    step_physics, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
-    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, ApeEffectRuntime,
-    ApeEngineAction, BattleCombatant, LootRng, PartyInventory, QuestLog, SaveGame, ShopCatalogItem,
-    ShopMode, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
+    advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
+    changelevel_volumes, classify_ape_effects, drop_to_floor, fire_train, load_game, load_map_npcs,
+    parse_doors, party_member_spec, pick_waypoints, process_ape_effects, resolve_battlestart_bed,
+    save_game, shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels,
+    split_ape_command, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
+    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
+    ApeEffectRuntime, ApeEngineAction, BattleCombatant, LootRng, PartyInventory, QuestLog,
+    SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
+    WALK_SPEED,
 };
-use anox_sound::AudioOutput;
 use anox_gdb::DropEntry;
+use anox_sound::AudioOutput;
 use glam::Vec3;
 
 fn zordos_fixture() -> PathBuf {
@@ -257,7 +260,10 @@ fn retail_zordos_dialogue_follows_window_and_choice_flows() {
 fn ape_command_splitting_honors_quoted_arguments() {
     let (verb, args) = split_ape_command("shop_add_object \"Vistin ThreeBeam\" 100");
     assert_eq!(verb, "shop_add_object");
-    assert_eq!(args, vec!["Vistin ThreeBeam".to_string(), "100".to_string()]);
+    assert_eq!(
+        args,
+        vec!["Vistin ThreeBeam".to_string(), "100".to_string()]
+    );
 
     let (verb, args) = split_ape_command("set_party_leader boots");
     assert_eq!(verb, "set_party_leader");
@@ -290,25 +296,53 @@ fn ape_effects_classify_into_engine_actions() {
         ApeEffect::Quest(QuestCommand::AddQuest("Have Sock For Eddie".to_string())),
         ApeEffect::CloseWindow,
     ]);
-    assert!(actions.contains(&ApeEngineAction::ShopCreate { name: "Zordo's Gun Palace".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::ShopAddObject { name: "HealGrease".to_string(), quantity: 100 }));
-    assert!(actions.contains(&ApeEngineAction::OpenShop { return_flow: Some(60_110), sell_only: false }));
-    assert!(actions.contains(&ApeEngineAction::OpenShop { return_flow: None, sell_only: true }));
-    assert!(actions.contains(&ApeEngineAction::PlaySound { path: "player/pal_hurt.wav".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::ChainScripts {
-        scripts: vec!["bricksb_elev_4a".to_string(), "bricksb_elev_3b_down".to_string()],
+    assert!(actions.contains(&ApeEngineAction::ShopCreate {
+        name: "Zordo's Gun Palace".to_string()
     }));
-    assert!(actions.contains(&ApeEngineAction::AddNpcToParty { name: "pal".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::Ignored { verb: "some_future_verb".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::ShopAddObject {
+        name: "HealGrease".to_string(),
+        quantity: 100
+    }));
+    assert!(actions.contains(&ApeEngineAction::OpenShop {
+        return_flow: Some(60_110),
+        sell_only: false
+    }));
+    assert!(actions.contains(&ApeEngineAction::OpenShop {
+        return_flow: None,
+        sell_only: true
+    }));
+    assert!(actions.contains(&ApeEngineAction::PlaySound {
+        path: "player/pal_hurt.wav".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::ChainScripts {
+        scripts: vec![
+            "bricksb_elev_4a".to_string(),
+            "bricksb_elev_3b_down".to_string()
+        ],
+    }));
+    assert!(actions.contains(&ApeEngineAction::AddNpcToParty {
+        name: "pal".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::Ignored {
+        verb: "some_future_verb".to_string()
+    }));
     assert!(actions.contains(&ApeEngineAction::ChangeMap {
         map: "whitecaves-a".to_string(),
         spawn_target: Some("fromwhitendon".to_string()),
     }));
     assert!(actions.contains(&ApeEngineAction::StartBattle { number: 0 }));
-    assert!(actions.contains(&ApeEngineAction::Ignored { verb: "invoke".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::FireTarget { name: "backdoor".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::PlayCine { script: "ballotine_factoryintro".to_string() }));
-    assert!(actions.contains(&ApeEngineAction::LoopAmbient { script: "ambi_bricksb".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::Ignored {
+        verb: "invoke".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::FireTarget {
+        name: "backdoor".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::PlayCine {
+        script: "ballotine_factoryintro".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::LoopAmbient {
+        script: "ambi_bricksb".to_string()
+    }));
 }
 
 #[test]
@@ -341,26 +375,41 @@ fn retail_zordos_shop_switch_builds_shop_and_trades() {
     let mut state = ApeState::new();
     let result = ape.execute_switch(60_105, &mut state);
     let mut runtime = ApeEffectRuntime::default();
-    let mut inventory = PartyInventory { credits: 500, ..Default::default() };
+    let mut inventory = PartyInventory {
+        credits: 500,
+        ..Default::default()
+    };
     let audio = AudioOutput::start(false);
+    let mut trains: Vec<anox_game::TrainState> = Vec::new();
     process_ape_effects(
         &result.effects,
         &mut runtime,
         &bsp,
         &mut doors,
+        &mut trains,
         &mut inventory,
         &catalog,
         &audio,
         ".",
         None,
+        &mut state,
     );
 
-    let shop = runtime.shops.active_shop().expect("switch 60105 activates Zordo's Gun Palace");
+    let shop = runtime
+        .shops
+        .active_shop()
+        .expect("switch 60105 activates Zordo's Gun Palace");
     assert_eq!(shop.name, "Zordo's Gun Palace");
-    assert!(shop.stock.iter().any(|e| e.name.eq_ignore_ascii_case("HealGrease") && e.quantity == 100));
+    assert!(shop
+        .stock
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case("HealGrease") && e.quantity == 100));
     assert_eq!(shop.picture.as_deref(), Some("zordo.png"));
     assert_eq!(shop.slogan, "Fine fares at fair prices");
-    let session = runtime.shop_session.as_ref().expect("shop_start opens the session");
+    let session = runtime
+        .shop_session
+        .as_ref()
+        .expect("shop_start opens the session");
     assert_eq!(session.return_flow, Some(60_110));
     assert_eq!(session.mode, ShopMode::Buy);
 
@@ -372,7 +421,10 @@ fn retail_zordos_shop_switch_builds_shop_and_trades() {
     let session = runtime.shop_session.as_mut().unwrap();
     session.selected = heal_idx;
     let message = shop_buy_selected(session, &mut runtime.shops, &catalog, &mut inventory);
-    assert!(message.contains("Bought HealGrease for 12 credits"), "{message}");
+    assert!(
+        message.contains("Bought HealGrease for 12 credits"),
+        "{message}"
+    );
     assert_eq!(inventory.credits, 488);
     assert_eq!(inventory.items.get("HealGrease"), Some(&1));
 
@@ -380,8 +432,14 @@ fn retail_zordos_shop_switch_builds_shop_and_trades() {
     session.mode = ShopMode::Sell;
     session.selected = 0;
     let message = shop_sell_selected(session, &catalog, &mut inventory);
-    assert!(message.contains("Sold HealGrease for 6 credits"), "{message}");
-    assert_eq!(inventory.credits, 494, "half-buy sell fallback (no retail sell_value)");
+    assert!(
+        message.contains("Sold HealGrease for 6 credits"),
+        "{message}"
+    );
+    assert_eq!(
+        inventory.credits, 494,
+        "half-buy sell fallback (no retail sell_value)"
+    );
     assert!(!inventory.items.contains_key("HealGrease"));
 }
 
@@ -417,26 +475,41 @@ fn ape_party_verbs_mutate_active_party() {
     let mut inv = PartyInventory::default();
     assert!(apply_party_ape_action(
         &mut inv,
-        &ApeEngineAction::AddNpcToParty { name: "pal".to_string() },
+        &ApeEngineAction::AddNpcToParty {
+            name: "pal".to_string()
+        },
     ));
     assert_eq!(inv.active_party, ["PAL", "BOOTS", "STILETTO"]);
 
     assert!(apply_party_ape_action(
         &mut inv,
-        &ApeEngineAction::SetPartyLeader { name: "stiletto".to_string() },
+        &ApeEngineAction::SetPartyLeader {
+            name: "stiletto".to_string()
+        },
     ));
     assert_eq!(inv.active_party, ["STILETTO", "PAL", "BOOTS"]);
 
     assert!(apply_party_ape_action(
         &mut inv,
-        &ApeEngineAction::RemoveNpcFromParty { name: "Pal".to_string() },
+        &ApeEngineAction::RemoveNpcFromParty {
+            name: "Pal".to_string()
+        },
     ));
-    assert!(!inv.active_party.iter().any(|p| p.eq_ignore_ascii_case("pal")));
-    assert_eq!(inv.active_party.len(), 3, "fixed 3-slot party backfills (documented)");
+    assert!(!inv
+        .active_party
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("pal")));
+    assert_eq!(
+        inv.active_party.len(),
+        3,
+        "fixed 3-slot party backfills (documented)"
+    );
 
     assert!(!apply_party_ape_action(
         &mut inv,
-        &ApeEngineAction::AddNpcToParty { name: "zordo".to_string() },
+        &ApeEngineAction::AddNpcToParty {
+            name: "zordo".to_string()
+        },
     ));
 }
 
@@ -480,4 +553,348 @@ fn walking_physics_and_doors_on_zordos_fixture() {
         grounded,
         "player dropped onto floor should remain grounded on step"
     );
+}
+
+#[test]
+fn milestone29_classifies_camera_party_and_musicseg_verbs() {
+    use anox_ape::ApeEffect;
+
+    let actions = classify_ape_effects(&[
+        ApeEffect::Extern("cam_from -3249 -1031 -620".to_string()),
+        ApeEffect::Extern("cam_to_edictnumber hMid".to_string()),
+        ApeEffect::Extern("cam_zip".to_string()),
+        ApeEffect::Extern("cam_restore".to_string()),
+        ApeEffect::Extern("cam_set cam_movespeed 200".to_string()),
+        ApeEffect::Extern("cam_lift 16".to_string()),
+        ApeEffect::Extern("create_party 2 stiletto @Party2_Char1$ @Party2_Char2$".to_string()),
+        ApeEffect::Extern("set_party_members 0 boots @Party1_Char1$ @Party1_Char2$".to_string()),
+        ApeEffect::Extern("activate_party 2".to_string()),
+        ApeEffect::Extern("activate_party CurrentPercomParty".to_string()),
+        ApeEffect::Extern("operate_on_party 0".to_string()),
+        ApeEffect::Extern("move_party_to_point 1 2584 196 -47".to_string()),
+        ApeEffect::Extern("check_party_size @partysize".to_string()),
+        ApeEffect::Extern("get_party_order @one$ @two$ @three$".to_string()),
+        ApeEffect::Extern("playmusicseg \"SEG Bricks Jazzy 1.0.sgt\" 999".to_string()),
+        ApeEffect::Console("loadape sendernet".to_string()),
+        ApeEffect::SetFocus("ob_1".to_string()),
+    ]);
+    assert!(actions.contains(&ApeEngineAction::CamFrom {
+        point: Some(Vec3::new(-3249.0, -1031.0, -620.0)),
+        entity: None
+    }));
+    assert!(actions.contains(&ApeEngineAction::CamTo {
+        point: None,
+        entity: Some("hMid".to_string())
+    }));
+    assert!(actions.contains(&ApeEngineAction::CamZip));
+    assert!(actions.contains(&ApeEngineAction::CamRestore));
+    assert!(actions.contains(&ApeEngineAction::CamSet {
+        var: "cam_movespeed".to_string(),
+        value: "200".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::CamSet {
+        var: "cam_lift".to_string(),
+        value: "16".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::CreateParty {
+        id: 2,
+        members: vec![
+            "stiletto".to_string(),
+            "@Party2_Char1$".to_string(),
+            "@Party2_Char2$".to_string()
+        ]
+    }));
+    assert!(actions.contains(&ApeEngineAction::SetPartyMembers {
+        id: 0,
+        members: vec![
+            "boots".to_string(),
+            "@Party1_Char1$".to_string(),
+            "@Party1_Char2$".to_string()
+        ]
+    }));
+    assert!(actions.contains(&ApeEngineAction::ActivateParty {
+        id: Some(2),
+        var: None
+    }));
+    assert!(actions.contains(&ApeEngineAction::ActivateParty {
+        id: None,
+        var: Some("CurrentPercomParty".to_string())
+    }));
+    assert!(actions.contains(&ApeEngineAction::OperateOnParty { id: 0 }));
+    assert!(actions.contains(&ApeEngineAction::MovePartyToPoint {
+        id: 1,
+        point: Vec3::new(2584.0, 196.0, -47.0)
+    }));
+    assert!(actions.contains(&ApeEngineAction::CheckPartySize {
+        var: "@partysize".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::GetPartyOrder {
+        vars: vec!["@one$".to_string(), "@two$".to_string(), "@three$".to_string()]
+    }));
+    assert!(actions.contains(&ApeEngineAction::PlayMusicSeg {
+        segment: "SEG Bricks Jazzy 1.0.sgt".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::LoadApe {
+        name: "sendernet".to_string()
+    }));
+    assert!(actions.contains(&ApeEngineAction::SetFocus {
+        name: "ob_1".to_string()
+    }));
+}
+
+#[test]
+fn milestone29_process_executes_party_camera_and_queries() {
+    use anox_ape::ApeEffect;
+
+    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
+    let mut doors = parse_doors(&bsp);
+    let mut trains: Vec<TrainState> = Vec::new();
+    let mut inventory = PartyInventory::default();
+    let mut runtime = ApeEffectRuntime::default();
+    let mut state = ApeState::new();
+    state.set_string("Party1_Char1", "pal");
+    state.set_string("Party2_Char1", "rho");
+    state.set_string("Party2_Char2", "paco");
+    let audio = AudioOutput::start(false);
+    let catalog = HashMap::new();
+
+    process_ape_effects(
+        &[
+            ApeEffect::Extern("create_party 1 pal".to_string()),
+            ApeEffect::Extern("create_party 2 stiletto @Party2_Char1$ @Party2_Char2$".to_string()),
+            ApeEffect::Extern("set_party_members 0 boots @Party1_Char1$".to_string()),
+            ApeEffect::Extern("check_party_size @partysize".to_string()),
+            ApeEffect::Extern("get_party_order @one$ @two$ @three$".to_string()),
+            ApeEffect::Extern("activate_party 1".to_string()),
+            ApeEffect::Extern("move_party_to_point 1 100 200 300".to_string()),
+            ApeEffect::Extern("cam_from 1 2 3".to_string()),
+            ApeEffect::Extern("cam_to 4 5 6".to_string()),
+            ApeEffect::Extern("cam_set cam_movespeed 200".to_string()),
+            ApeEffect::Extern("playmusicseg \"SEG X.sgt\" 999".to_string()),
+        ],
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
+    );
+
+    assert_eq!(
+        inventory.parties.get(&1).cloned(),
+        Some(vec!["PAL".to_string()])
+    );
+    assert_eq!(
+        inventory.parties.get(&2).cloned(),
+        Some(vec![
+            "STILETTO".to_string(),
+            "RHO".to_string(),
+            "PACO".to_string()
+        ])
+    );
+    assert_eq!(
+        inventory.parties.get(&0).cloned(),
+        Some(vec!["BOOTS".to_string(), "PAL".to_string()])
+    );
+    // activate_party 1 fielded the PAL solo party (padded trio).
+    assert_eq!(inventory.active_party_id, 1);
+    assert_eq!(inventory.operating_party_id, 1);
+    assert_eq!(inventory.active_party[0], "PAL");
+    assert_eq!(inventory.active_party.len(), 3);
+    // Query writebacks landed in ApeState.
+    assert_eq!(state.get_float("partysize"), 3.0);
+    assert_eq!(state.get_string("one"), "boots");
+    assert_eq!(inventory.party_positions.get(&1), Some(&Vec3::new(100.0, 200.0, 300.0)));
+    // Dialogue camera state.
+    assert_eq!(runtime.dialogue_camera.from_point, Some(Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!(runtime.dialogue_camera.to_point, Some(Vec3::new(4.0, 5.0, 6.0)));
+    assert_eq!(
+        runtime.dialogue_camera.vars.get("cam_movespeed").map(|s| s.as_str()),
+        Some("200")
+    );
+    let (eye, look) = runtime
+        .dialogue_camera
+        .frame(Vec3::ZERO, Vec3::X, None, 0.016);
+    assert_eq!(eye, Vec3::new(1.0, 2.0, 3.0));
+    assert!(look.dot(Vec3::new(3.0, 3.0, 3.0).normalize()) > 0.99);
+    // Miles segments are explicitly counted, not silently dropped.
+    assert_eq!(runtime.ignored_counts.get("playmusicseg"), Some(&1));
+}
+
+#[test]
+fn milestone29_train_logic_pingpong_and_pending_corner() {
+    let rest = Vec3::new(-1264.0, 192.0, 0.0);
+    let mut trains = vec![TrainState {
+        model_idx: 26,
+        head_node: 7,
+        targetname: Some("dockelevator".to_string()),
+        sequence: None,
+        base_offset: Vec3::ZERO,
+        closed_mins: rest,
+        closed_maxs: rest + Vec3::new(304.0, 256.0, 76.0),
+        rest_mins: rest,
+        speed: 500.0,
+        stops: vec![
+            TrainStop {
+                name: None,
+                delta: Vec3::ZERO,
+            },
+            TrainStop {
+                name: Some("corner3".to_string()),
+                delta: Vec3::new(0.0, 0.0, 1024.0),
+            },
+        ],
+        current_stop: 0,
+        dest_stop: 0,
+        direction: 1,
+        current_offset: Vec3::ZERO,
+        moving: false,
+    }];
+
+    // Static fire: home -> corner3, arrive after enough simulated time.
+    assert!(fire_train(&mut trains, "dockelevator", None));
+    assert_eq!(trains[0].dest_stop, 1);
+    assert!(trains[0].moving);
+    for _ in 0..100 {
+        update_trains(&mut trains, 0.05);
+    }
+    assert!(!trains[0].moving);
+    assert_eq!(trains[0].current_stop, 1);
+    assert_eq!(trains[0].current_offset, Vec3::new(0.0, 0.0, 1024.0));
+
+    // Second fire ping-pongs back home.
+    assert!(fire_train(&mut trains, "dockelevator", None));
+    assert_eq!(trains[0].dest_stop, 0);
+
+    // APE PathTarget pending corner (corner4, not in the static chain)
+    // becomes a new stop and the train travels there instead.
+    assert!(fire_train(
+        &mut trains,
+        "dockelevator",
+        Some(("corner4".to_string(), Vec3::new(-1264.0, 192.0, 1792.0)))
+    ));
+    assert_eq!(trains[0].stops.len(), 3);
+    assert_eq!(trains[0].dest_stop, 2);
+    for _ in 0..200 {
+        update_trains(&mut trains, 0.05);
+    }
+    assert_eq!(trains[0].current_stop, 2);
+    assert_eq!(trains[0].current_offset, Vec3::new(0.0, 0.0, 1792.0));
+    assert_eq!(
+        trains[0].collision_offset(),
+        trains[0].base_offset + Vec3::new(0.0, 0.0, 1792.0)
+    );
+
+    // Unknown train name does not fire.
+    assert!(!fire_train(&mut trains, "nosuch", None));
+}
+
+fn synthetic_window(id: u32, body: &str, goto: Option<&str>) -> ApeWindow {
+    ApeWindow {
+        id,
+        titles: Vec::new(),
+        bodies: vec![anox_ape::TextFragment {
+            text: body.to_string(),
+            condition: None,
+            params: Vec::new(),
+        }],
+        xyprints: Vec::new(),
+        cam: None,
+        talk: None,
+        start_console: None,
+        finish_console: None,
+        start_switch: None,
+        think_switch: None,
+        finish_switch: None,
+        win_style: None,
+        font_name: None,
+        sound_name: None,
+        flags: 0,
+        rgbas: None,
+        geometry: None,
+        set_vars: Vec::new(),
+        subwindows: Vec::new(),
+        images: Vec::new(),
+        choices: Vec::new(),
+        goto: goto.map(str::to_string),
+    }
+}
+
+#[test]
+fn milestone29_multi_file_routing_enters_loaded_window() {
+    let map_ape = ApeFile {
+        magic: 317,
+        field1: -1,
+        strings: Vec::new(),
+        windows: vec![synthetic_window(100, "map window", Some("50000:1"))],
+        switches: Vec::new(),
+        has_dialogue_section: true,
+    };
+    let loaded_ape = ApeFile {
+        magic: 317,
+        field1: -1,
+        strings: Vec::new(),
+        windows: vec![synthetic_window(500_000_001, "Pooper!", None)],
+        switches: Vec::new(),
+        has_dialogue_section: true,
+    };
+    let files = vec![
+        (String::new(), &map_ape),
+        ("pooper".to_string(), &loaded_ape),
+    ];
+    let mut state = ApeState::new();
+
+    // Map window's goto flows cross-file into the loaded window.
+    let (session, _) = start_ape_dialogue_multi(&files, 0, Some(100), &[], &mut state);
+    let session = session.expect("enter map window 100");
+    assert_eq!(session.source, "");
+    assert_eq!(session.active.window_id, 100);
+
+    let (session, _) = advance_ape_dialogue_multi(&files, session, false, &mut state);
+    let session = session.expect("cross-file goto should enter the loaded window");
+    assert_eq!(session.source, "pooper");
+    assert_eq!(session.active.window_id, 500_000_001);
+    assert!(session.active.text.contains("Pooper!"), "text={:?}", session.active.text);
+
+    // Direct entry into the loaded window also resolves.
+    let (session, _) = start_ape_dialogue_multi(&files, 0, Some(500_000_001), &[], &mut state);
+    let session = session.expect("direct loaded-window entry");
+    assert_eq!(session.source, "pooper");
+}
+
+#[test]
+fn milestone29_save_round_trips_multi_party_state() {
+    let mut inv = PartyInventory::default();
+    inv.parties.insert(1, vec!["PAL".to_string()]);
+    inv.parties.insert(
+        0,
+        vec!["BOOTS".to_string(), "PAL".to_string()],
+    );
+    inv.active_party_id = 1;
+    inv.operating_party_id = 1;
+    inv.active_party = ["PAL".to_string(), "BOOTS".to_string(), "STILETTO".to_string()];
+    inv.party_positions
+        .insert(1, Vec3::new(100.0, 200.0, 300.0));
+
+    let save = SaveGame {
+        map_name: "bricksb.bsp".to_string(),
+        eye: Vec3::new(1.0, 2.0, 3.0),
+        yaw: 0.5,
+        pitch: 0.25,
+        vertical_vel: 0.0,
+        populate: true,
+        inventory: inv.clone(),
+        quest_log: QuestLog::default(),
+        ape_state: ApeState::new(),
+    };
+    let path = std::env::temp_dir().join("anox_m29_save_test.txt");
+    save_game(path.to_str().unwrap(), &save).expect("write save");
+    let loaded = load_game(path.to_str().unwrap()).expect("load save");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded.inventory, inv);
 }

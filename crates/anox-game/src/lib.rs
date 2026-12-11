@@ -106,13 +106,16 @@ use anox_mda::MdaFile;
 use anox_render::{
     build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes,
     build_particle_batches, build_text_quads, build_textured_mesh, decode_pcx_texture,
-    decode_texture, entity_transform, load_ctc_skins, load_map_entities, load_md2_skins,
-    load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
-    render_headless_models_with_sky_and_doors,
+    decode_texture, entity_transform, find_vantage, load_ctc_skins, load_map_entities,
+    load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp,
+    model_parts_bounds, render_headless_models_with_sky_and_doors,
     render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer, LoadedTexture,
     ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
 };
-pub use anox_render::{fire_door_target, parse_doors, update_doors, DoorKind, DoorPhase, DoorState};
+pub use anox_render::{
+    fire_door_target, fire_train, parse_doors, parse_trains, update_doors, update_trains, DoorKind,
+    DoorPhase, DoorState, TrainState, TrainStop,
+};
 use anox_script::{CineScript, ScriptFile};
 use anox_sound::{
     AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio,
@@ -293,8 +296,11 @@ pub fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
 
 /// One static brush submodel (`models[1..]`) that blocks player movement:
 /// everything except invisible volumes (`trigger_*`, `func_fog`,
-/// `func_particle`) and doors (`func_door`/`func_door_rotating`, which are
-/// collided dynamically via [`DoorState::current_collision_offset`]).
+/// `func_particle`) and doors (`func_door`/`func_door_rotating`, collided
+/// dynamically via [`DoorState::current_collision_offset`]). Trains
+/// (`func_train`, Milestone 29) stay in this list - their `offset` is
+/// re-synced from the live [`TrainState`] every walking frame (see
+/// `sync_train_solids`), so they collide at their animated position.
 /// `head_node` is that submodel's own small BSP sub-tree (brush entities are
 /// NOT part of the world tree - each has its own tiny tree rooted at
 /// `Model::head_node`, confirmed by `models[1..]`'s much smaller leaf counts
@@ -458,6 +464,74 @@ pub fn trace_combined(
 
 pub fn door_transforms(doors: &[DoorState]) -> Vec<(usize, Mat4)> {
     doors.iter().map(|d| (d.model_idx, d.transform())).collect()
+}
+
+pub fn train_transforms(trains: &[TrainState]) -> Vec<(usize, Mat4)> {
+    trains
+        .iter()
+        .map(|t| (t.model_idx, t.transform()))
+        .collect()
+}
+
+/// Combined `(model_idx, Mat4)` animated-submodel transforms (doors +
+/// trains) for the `render_with_doors` channel, keyed by BSP model index.
+pub fn combined_submodel_transforms(
+    doors: &[DoorState],
+    trains: &[TrainState],
+) -> Vec<(usize, Mat4)> {
+    let mut out = door_transforms(doors);
+    out.extend(train_transforms(trains));
+    out
+}
+
+/// Re-syncs train `SolidSubmodel` offsets from the trains' live animated
+/// positions (matched by `head_node`, unique per submodel), so `trace_combined`
+/// collides against elevators/platforms where they currently are.
+pub fn sync_train_solids(solids: &mut [SolidSubmodel], trains: &[TrainState]) {
+    for solid in solids.iter_mut() {
+        if let Some(train) = trains.iter().find(|t| t.head_node == solid.head_node) {
+            solid.offset = train.collision_offset();
+        }
+    }
+}
+
+/// Fires the train (if any) that `Target`-style name `name` addresses: a
+/// `trigger_elevator`'s `"targetname"` resolves through its `"target"` to
+/// the train; a train's own `"targetname"` fires it directly. Consumes
+/// `runtime.pending_path_target` (the APE `PathTarget` corner) when a
+/// train fires; restores it when no train claims it. Returns whether a
+/// train fired.
+pub fn fire_train_target(
+    runtime: &mut ApeEffectRuntime,
+    bsp: &BspFile,
+    trains: &mut [TrainState],
+    name: &str,
+) -> bool {
+    let elevator_target = parse_entities(&bsp.entities)
+        .iter()
+        .find(|e| {
+            e.get("classname").map(String::as_str) == Some("trigger_elevator")
+                && e.get("targetname")
+                    .is_some_and(|t| t.eq_ignore_ascii_case(name.trim()))
+        })
+        .and_then(|e| e.get("target").cloned());
+    let train_name = elevator_target.as_deref().unwrap_or(name);
+    let pending = runtime.pending_path_target.take().map(|corner| {
+        let origin = entity_origin_by_name(bsp, &corner).unwrap_or(Vec3::ZERO);
+        (corner, origin)
+    });
+    if fire_train(trains, train_name, pending.clone()) {
+        println!(
+            "ape-effect: target {name} -> train {train_name} fired (pending_path={:?})",
+            pending.as_ref().map(|p| &p.0)
+        );
+        true
+    } else {
+        if let Some((corner, _)) = pending {
+            runtime.pending_path_target = Some(corner);
+        }
+        false
+    }
 }
 
 pub fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
@@ -714,6 +788,11 @@ pub struct NpcTrigger {
     pub facing_yaw_deg: f32,
     pub lines: Vec<(String, String)>,
     pub dialogue_entry: Option<u32>,
+    /// The entity's raw `"sequence"` flow id, unfiltered - it may only
+    /// resolve in a `LoadApe`d file (e.g. a terminal whose sequence points
+    /// into `sendernet.ape`), which `load_map_npcs` cannot know yet
+    /// (Milestone 29 multi-file dialogue routing).
+    pub sequence_flow: Option<u32>,
     pub dialogue_windows: Vec<u32>,
 }
 
@@ -722,6 +801,14 @@ pub struct ApeDialogueSession {
     pub npc_index: usize,
     pub active: anox_ape::ActiveWindow,
     pub selected_choice: usize,
+    /// Label of the APE file owning `active` (`""` = the map's own file,
+    /// otherwise the `LoadApe`d basename) - arcade mini-game files reuse
+    /// window `500000001`, so the owning file must travel with the
+    /// session (Milestone 29 multi-file routing).
+    pub source: String,
+    /// The active window's raw `'M'` cam fragment, applied to the
+    /// dialogue camera on entry (Milestone 29).
+    pub cam: Option<anox_ape::CamFragment>,
 }
 
 pub struct HudAssets {
@@ -1273,12 +1360,12 @@ pub fn load_map_npcs(map_name: &str, bsp: &BspFile, ape: Option<&ApeFile>) -> Ve
             .collect();
         let dialogue_windows: Vec<u32> =
             matching_windows.iter().map(|line| line.window_id).collect();
-        let dialogue_entry = ent
+        let sequence_flow = ent
             .get("sequence")
-            .and_then(|sequence| anox_ape::parse_flow_id(sequence))
-            .filter(|id| {
-                ape.is_some_and(|ape| ape.window(*id).is_some() || ape.switch(*id).is_some())
-            });
+            .and_then(|sequence| anox_ape::parse_flow_id(sequence));
+        let dialogue_entry = sequence_flow.filter(|id| {
+            ape.is_some_and(|ape| ape.window(*id).is_some() || ape.switch(*id).is_some())
+        });
         let lines = if !matching.is_empty() {
             matching
                 .iter()
@@ -1303,6 +1390,7 @@ pub fn load_map_npcs(map_name: &str, bsp: &BspFile, ape: Option<&ApeFile>) -> Ve
             facing_yaw_deg,
             lines,
             dialogue_entry,
+            sequence_flow,
             dialogue_windows,
         });
     }
@@ -1333,6 +1421,12 @@ pub struct Scene {
     pub pvs: Option<anox_bsp::Pvs>,
     pub solids: Vec<SolidSubmodel>,
     pub doors: Vec<DoorState>,
+    /// Animated `func_train` brush submodels (Milestone 29), parsed by
+    /// `anox_render::parse_trains` and advanced every walking frame.
+    pub trains: Vec<TrainState>,
+    /// `trigger_elevator` point entities that fire trains on player
+    /// proximity (Milestone 29).
+    pub elevator_triggers: Vec<ElevatorTrigger>,
     pub changelevels: Vec<ChangeLevel>,
     pub npcs: Vec<NpcTrigger>,
     pub gameflow_ape: Option<ApeFile>,
@@ -1355,6 +1449,37 @@ pub struct Scene {
 pub struct MonsterTrigger {
     pub origin: Vec3,
     pub classname: String,
+}
+
+/// A `trigger_elevator` point entity (Milestone 29): walking within
+/// [`ELEVATOR_TRIGGER_RADIUS`] of its `"origin"` fires the train named by
+/// its `"target"` (e.g. `bricksb.bsp`'s `docktrigger` -> `dockelevator`).
+/// Retail entities carry no radius key (the radius lived in the original
+/// executable), so the radius is a documented reimplementation choice,
+/// like `MONSTER_TRIGGER_RADIUS`.
+#[derive(Debug, Clone)]
+pub struct ElevatorTrigger {
+    pub targetname: String,
+    pub target: String,
+    pub origin: Vec3,
+}
+
+pub const ELEVATOR_TRIGGER_RADIUS: f32 = 96.0;
+
+pub fn load_elevator_triggers(bsp: &BspFile) -> Vec<ElevatorTrigger> {
+    parse_entities(&bsp.entities)
+        .iter()
+        .filter_map(|e| {
+            if e.get("classname").map(String::as_str) != Some("trigger_elevator") {
+                return None;
+            }
+            Some(ElevatorTrigger {
+                targetname: e.get("targetname")?.clone(),
+                target: e.get("target")?.clone(),
+                origin: e.get("origin").and_then(|s| parse_vec3_field(s))?,
+            })
+        })
+        .collect()
 }
 
 pub fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
@@ -1485,6 +1610,8 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let pvs = bsp.pvs();
     let solids = solid_submodels(&bsp);
     let doors = parse_doors(&bsp);
+    let trains = parse_trains(&bsp);
+    let elevator_triggers = load_elevator_triggers(&bsp);
     let changelevels = changelevel_volumes(&bsp);
     let monster_triggers = load_monster_triggers(&bsp);
     let map_base = map_name.trim_end_matches(".bsp").trim_end_matches(".BSP");
@@ -1506,7 +1633,7 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         .map(|ape| ape.switches.len())
         .unwrap_or_default();
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}, quest commands={}, quest switches={}, map-entry quest commands={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, trains={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}, quest commands={}, quest switches={}, map-entry quest commands={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -1515,6 +1642,7 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         pvs.as_ref().map(|p| p.num_clusters()).unwrap_or(0),
         solids.len(),
         doors.len(),
+        trains.len(),
         npcs.len(),
         changelevels.len(),
         monster_triggers.len(),
@@ -1537,6 +1665,8 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         pvs,
         solids,
         doors,
+        trains,
+        elevator_triggers,
         changelevels,
         npcs,
         gameflow_ape: map_ape,
@@ -1558,16 +1688,44 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
 /// playerparty.gdb` members (`PARTY_ROSTER`) currently fielded in battle,
 /// swappable live via the Fatima **Party** tab's `[ENTER]` instead of being
 /// hardcoded to Boots/Stiletto/Grumpos.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PartyInventory {
     pub credits: u32,
     pub items: std::collections::BTreeMap<String, u32>,
     pub equipped_mystech: Option<String>,
     pub active_party: [String; 3],
+    /// Milestone 29 multi-party scripting (`create_party` /
+    /// `set_party_members` / `activate_party` / `operate_on_party` APE
+    /// externs - retail story sections split the cast into several named
+    /// parties, e.g. `create_party 1 pal` + `create_party 2 stiletto ...`
+    /// in `pcreate.ape`/`global09.ape` switch `259965`, then
+    /// `set_party_members 0 boots ...`). Keyed by the scripts' numeric
+    /// party id; party 0 always mirrors `active_party` while it is the
+    /// active party.
+    pub parties: std::collections::BTreeMap<u32, Vec<String>>,
+    /// Which party in `parties` is currently fielded - mirrors
+    /// `active_party` (kept as the 3-slot tactical-battle roster).
+    pub active_party_id: u32,
+    /// Party named by the last `operate_on_party`/`activate_party` verb.
+    pub operating_party_id: u32,
+    /// Last `move_party_to_point` world position per party id. Stored
+    /// only: walking mode has no follower models to reposition at these
+    /// points (the player eye is the leader), battle spawns party members
+    /// at `.bed` start nodes regardless.
+    pub party_positions: std::collections::BTreeMap<u32, Vec3>,
 }
 
 impl Default for PartyInventory {
     fn default() -> Self {
+        let mut parties = std::collections::BTreeMap::new();
+        parties.insert(
+            0,
+            vec![
+                "BOOTS".to_string(),
+                "STILETTO".to_string(),
+                "GRUMPOS".to_string(),
+            ],
+        );
         PartyInventory {
             credits: 0,
             items: Default::default(),
@@ -1577,6 +1735,10 @@ impl Default for PartyInventory {
                 "STILETTO".to_string(),
                 "GRUMPOS".to_string(),
             ],
+            parties,
+            active_party_id: 0,
+            operating_party_id: 0,
+            party_positions: Default::default(),
         }
     }
 }
@@ -1597,7 +1759,103 @@ pub fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool 
     }
     let old = inventory.active_party.clone();
     inventory.active_party = [name, old[0].clone(), old[1].clone()];
+    let active_id = inventory.active_party_id;
+    inventory
+        .parties
+        .insert(active_id, inventory.active_party.to_vec());
     true
+}
+
+/// Resolves one APE party-member token to a `PARTY_ROSTER` name. Tokens are
+/// either literal short ids (`boots`, `pal`, ...) or `@gamevar$` string
+/// references (`@Party1_Char1$`) whose current `ApeState` string value is
+/// the member id - retail `create_party 2 stiletto @Party2_Char1$
+/// @Party2_Char2$` relies on the latter.
+pub fn resolve_party_member_token(token: &str, state: &anox_ape::ApeState) -> Option<String> {
+    let token = token.trim().trim_matches('"');
+    if token.is_empty() {
+        return None;
+    }
+    let value = if token.starts_with('@') {
+        let resolved = state.get_string(token);
+        if resolved.is_empty() {
+            return None;
+        }
+        resolved.to_string()
+    } else {
+        token.to_string()
+    };
+    canonical_party_name(&value)
+}
+
+/// Rebuilds the 3-slot `active_party` trio from party `id`'s roster,
+/// padding with the previously active members (then the default
+/// Boots/Stiletto/Grumpos) when the named party fields fewer than 3 - the
+/// tactical battle/HUD always field exactly 3 (documented choice, same
+/// spirit as `remove_npc_from_party`'s backfill).
+pub fn sync_active_party_from_party(inventory: &mut PartyInventory, id: u32) {
+    let Some(members) = inventory.parties.get(&id).cloned() else {
+        return;
+    };
+    let mut trio: Vec<String> = Vec::new();
+    for name in members.iter().chain(inventory.active_party.iter()) {
+        if !trio.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            trio.push(name.clone());
+        }
+        if trio.len() == 3 {
+            break;
+        }
+    }
+    for name in ["BOOTS", "STILETTO", "GRUMPOS"] {
+        if trio.len() == 3 {
+            break;
+        }
+        if !trio.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            trio.push(name.to_string());
+        }
+    }
+    inventory.active_party = [trio[0].clone(), trio[1].clone(), trio[2].clone()];
+}
+
+/// `create_party <id> <member...>` / `set_party_members <id> <member...>`:
+/// defines (or redefines) party `id`'s roster from the resolved member
+/// tokens. When `id` is the active party, the 3-slot trio re-syncs.
+pub fn set_party_roster(
+    inventory: &mut PartyInventory,
+    state: &anox_ape::ApeState,
+    id: u32,
+    member_tokens: &[String],
+) -> bool {
+    let members: Vec<String> = member_tokens
+        .iter()
+        .filter_map(|t| resolve_party_member_token(t, state))
+        .collect();
+    if members.is_empty() {
+        return false;
+    }
+    inventory.parties.insert(id, members);
+    if id == inventory.active_party_id {
+        sync_active_party_from_party(inventory, id);
+    }
+    true
+}
+
+/// `activate_party <id|@var>` / `operate_on_party <id>`: makes party `id`
+/// the operating (fielded) party. Retail uses both verbs for story party
+/// switches (`activate_party 2` then `activate_party 0` in
+/// `fortress2.ape`'s split-party section; `operate_on_party 0` right after
+/// `set_party_members 0 ...` in `krapton.ape`); no retail data in this
+/// repo distinguishes their exact semantics, so both activate - a
+/// documented reimplementation choice.
+pub fn activate_party_by_id(inventory: &mut PartyInventory, id: u32) -> bool {
+    inventory.operating_party_id = id;
+    inventory.active_party_id = id;
+    if inventory.parties.contains_key(&id) {
+        sync_active_party_from_party(inventory, id);
+        true
+    } else {
+        false
+    }
 }
 
 /// Quest state synchronized from `ApeState` after an interactive APE dialogue
@@ -1700,10 +1958,15 @@ pub fn start_ape_dialogue(
             .first()
             .and_then(|&id| enter_ape_dialogue_window(ape, id, state, &mut effects))
     };
-    let session = active.map(|active| ApeDialogueSession {
-        npc_index,
-        active,
-        selected_choice: 0,
+    let session = active.map(|active| {
+        let cam = ape.window(active.window_id).and_then(|w| w.cam.clone());
+        ApeDialogueSession {
+            npc_index,
+            active,
+            selected_choice: 0,
+            source: String::new(),
+            cam,
+        }
     });
     (session, effects)
 }
@@ -1723,10 +1986,15 @@ pub fn advance_ape_dialogue(
     let next = result
         .next_window
         .and_then(|id| enter_ape_dialogue_window(ape, id, state, &mut effects));
-    let next_session = next.map(|active| ApeDialogueSession {
-        npc_index: session.npc_index,
-        selected_choice: 0,
-        active,
+    let next_session = next.map(|active| {
+        let cam = ape.window(active.window_id).and_then(|w| w.cam.clone());
+        ApeDialogueSession {
+            npc_index: session.npc_index,
+            selected_choice: 0,
+            active,
+            source: String::new(),
+            cam,
+        }
     });
     (next_session, effects)
 }
@@ -1744,10 +2012,15 @@ pub fn tick_ape_dialogue(
     if let Some(next) = result.next_window {
         let active = enter_ape_dialogue_window(ape, next, state, &mut effects);
         return (
-            active.map(|active| ApeDialogueSession {
-                npc_index: session.npc_index,
-                selected_choice: 0,
-                active,
+            active.map(|active| {
+                let cam = ape.window(active.window_id).and_then(|w| w.cam.clone());
+                ApeDialogueSession {
+                    npc_index: session.npc_index,
+                    selected_choice: 0,
+                    active,
+                    source: String::new(),
+                    cam,
+                }
             }),
             effects,
         );
@@ -1763,6 +2036,255 @@ pub fn tick_ape_dialogue(
         }),
         effects,
     )
+}
+
+/// One APE file in a multi-file dialogue routing set (Milestone 29):
+/// `(source label, file)` where `""` is the map's own file and any other
+/// label is a `LoadApe`d basename. Order matters only for tie-breaking -
+/// see `ape_owner_index`.
+pub type ApeFileSet<'a> = Vec<(String, &'a ApeFile)>;
+
+/// Index of the file owning `id` (a window or a switch), searching in
+/// order: the `prefer` source, then files in reverse load order (most
+/// recently `LoadApe`d first - arcade files all reuse window `500000001`,
+/// so the just-loaded file wins), then the rest. `None` if no file has it.
+fn ape_owner_index(files: &ApeFileSet, prefer: &str, id: u32, window: bool) -> Option<usize> {
+    let has = |i: usize| {
+        if window {
+            files[i].1.window(id).is_some()
+        } else {
+            files[i].1.switch(id).is_some()
+        }
+    };
+    if let Some(i) = files.iter().position(|(label, _)| label == prefer) {
+        if has(i) {
+            return Some(i);
+        }
+    }
+    (0..files.len())
+        .rev()
+        .find(|&i| files[i].0 != prefer && has(i))
+}
+
+fn enter_window_multi(
+    files: &ApeFileSet,
+    mut window_id: u32,
+    mut prefer: String,
+    state: &mut anox_ape::ApeState,
+    effects: &mut Vec<anox_ape::ApeEffect>,
+) -> Option<(String, anox_ape::ActiveWindow)> {
+    for _ in 0..64 {
+        let idx = ape_owner_index(files, &prefer, window_id, true)?;
+        let (label, active) = {
+            let ape = files[idx].1;
+            let active = ape.enter_window(window_id, state)?;
+            effects.extend(active.effects.iter().cloned());
+            (files[idx].0.clone(), active)
+        };
+        if let Some(next) = active.next_window {
+            prefer = label.clone();
+            window_id = next;
+            continue;
+        }
+        if let Some(goto) = active.goto_target {
+            prefer = label.clone();
+            window_id = goto;
+            continue;
+        }
+        if active.closed {
+            return None;
+        }
+        return Some((label, active));
+    }
+    None
+}
+
+fn follow_flow_multi(
+    files: &ApeFileSet,
+    id: u32,
+    prefer: &str,
+    state: &mut anox_ape::ApeState,
+    effects: &mut Vec<anox_ape::ApeEffect>,
+) -> Option<(String, anox_ape::ActiveWindow)> {
+    if let Some(idx) = ape_owner_index(files, prefer, id, true) {
+        let label = files[idx].0.clone();
+        return enter_window_multi(files, id, label.clone(), state, effects);
+    }
+    let idx = ape_owner_index(files, prefer, id, false)?;
+    let (label, result) = {
+        let res = files[idx].1.execute_switch(id, state);
+        effects.extend(res.effects.iter().cloned());
+        (files[idx].0.clone(), res)
+    };
+    let target = result.next_window.or(result.goto_target)?;
+    enter_window_multi(files, target, label, state, effects)
+}
+
+fn multi_session(
+    files: &ApeFileSet,
+    npc_index: usize,
+    source: String,
+    active: anox_ape::ActiveWindow,
+) -> ApeDialogueSession {
+    let cam = files
+        .iter()
+        .find(|(label, _)| label == &source)
+        .and_then(|(_, ape)| ape.window(active.window_id))
+        .and_then(|w| w.cam.clone());
+    ApeDialogueSession {
+        npc_index,
+        active,
+        selected_choice: 0,
+        source,
+        cam,
+    }
+}
+
+/// Multi-file form of [`start_ape_dialogue`] (Milestone 29): `entry_flow`
+/// resolves across the map file and all `LoadApe`d files (preferring a
+/// just-loaded file - the `loadape pooper` + `goto 50000:1` pattern); if
+/// it resolves nowhere, falls back to `fallback_windows`.
+pub fn start_ape_dialogue_multi(
+    files: &ApeFileSet,
+    npc_index: usize,
+    entry_flow: Option<u32>,
+    fallback_windows: &[u32],
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let mut effects = Vec::new();
+    let mut entered = None;
+    if let Some(flow_id) = entry_flow {
+        entered = follow_flow_multi(files, flow_id, "", state, &mut effects);
+    }
+    if entered.is_none() {
+        if let Some(&id) = fallback_windows.first() {
+            entered = enter_window_multi(files, id, String::new(), state, &mut effects);
+        }
+    }
+    let session = entered.map(|(source, active)| multi_session(files, npc_index, source, active));
+    (session, effects)
+}
+
+/// Multi-file form of [`advance_ape_dialogue`]: the session's owning file
+/// advances/selects, and any resulting window (including a cross-file
+/// `goto_target`) is entered in whichever file owns it.
+pub fn advance_ape_dialogue_multi(
+    files: &ApeFileSet,
+    session: ApeDialogueSession,
+    select_choice: bool,
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let idx = ape_owner_index(files, &session.source, session.active.window_id, true)
+        .or_else(|| files.iter().position(|(label, _)| label == &session.source));
+    let Some(idx) = idx else {
+        return (None, Vec::new());
+    };
+    let result = if select_choice {
+        files[idx]
+            .1
+            .select_choice(&session.active, session.selected_choice, state)
+    } else {
+        files[idx].1.advance_window(&session.active, state)
+    };
+    let mut effects = result.effects;
+    let npc_index = session.npc_index;
+    let source = session.source.clone();
+    let target = result.next_window.or(result.goto_target);
+    let next =
+        target.and_then(|id| enter_window_multi(files, id, source.clone(), state, &mut effects));
+    (
+        next.map(|(src, active)| multi_session(files, npc_index, src, active)),
+        effects,
+    )
+}
+
+/// Multi-file form of [`tick_ape_dialogue`].
+pub fn tick_ape_dialogue_multi(
+    files: &ApeFileSet,
+    session: ApeDialogueSession,
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let idx = ape_owner_index(files, &session.source, session.active.window_id, true)
+        .or_else(|| files.iter().position(|(label, _)| label == &session.source));
+    let Some(idx) = idx else {
+        return (None, Vec::new());
+    };
+    let result = files[idx].1.think_window(&session.active, state);
+    let mut effects = result.effects;
+    if result.closed {
+        return (None, effects);
+    }
+    let npc_index = session.npc_index;
+    let source = session.source.clone();
+    if let Some(target) = result.next_window.or(result.goto_target) {
+        let next = enter_window_multi(files, target, source.clone(), state, &mut effects);
+        return (
+            next.map(|(src, active)| multi_session(files, npc_index, src, active)),
+            effects,
+        );
+    }
+    let active = files[idx].1.refresh_window(session.active.window_id, state);
+    (
+        active.map(|active| {
+            let selected_choice = session
+                .selected_choice
+                .min(active.choices.len().saturating_sub(1));
+            let mut next = multi_session(files, npc_index, source, active);
+            next.selected_choice = selected_choice;
+            next
+        }),
+        effects,
+    )
+}
+
+/// Builds the multi-file routing set for the walking loop: the map's own
+/// APE file (label `""`, when present) followed by every `LoadApe`d file
+/// in load order.
+pub fn ape_file_set<'a>(
+    map_ape: Option<&'a ApeFile>,
+    runtime: &'a ApeEffectRuntime,
+) -> ApeFileSet<'a> {
+    let mut files: ApeFileSet<'a> = Vec::new();
+    if let Some(ape) = map_ape {
+        files.push((String::new(), ape));
+    }
+    for (label, ape) in &runtime.loaded_apes {
+        files.push((label.clone(), ape));
+    }
+    files
+}
+
+/// Applies a window's `'M'` cam fragment to the dialogue camera
+/// (Milestone 29): `strings[1]` is the camera-from point/entity,
+/// `strings[2]` the look-to point/entity; each is either an `"x y z"`
+/// world point, an entity name, or a flow id (`"84:2001"` - skipped,
+/// its target entity is not recorded in asset data). Unresolved entity
+/// strings fall back to the talking NPC's origin.
+pub fn apply_window_cam(
+    camera: &mut DialogueCameraState,
+    fragment: &anox_ape::CamFragment,
+    bsp: &BspFile,
+    fallback_origin: Option<Vec3>,
+    state: &anox_ape::ApeState,
+) {
+    let resolve_part = |s: &str| -> Option<Vec3> {
+        let s = s.trim();
+        if s.is_empty() || s.contains(':') {
+            return None;
+        }
+        if let Some(point) = parse_vec3_field(s) {
+            return Some(point);
+        }
+        resolve_camera_entity(bsp, s, state, fallback_origin)
+    };
+    if let Some(from) = resolve_part(&fragment.strings[1]) {
+        camera.from_point = Some(from);
+        camera.from_name = None;
+    }
+    if let Some(to) = resolve_part(&fragment.strings[2]) {
+        camera.to_point = Some(to);
+        camera.to_name = None;
+    }
 }
 
 pub fn sync_ape_quest_state(quest_log: &mut QuestLog, state: &mut anox_ape::ApeState) {
@@ -1807,6 +2329,85 @@ pub fn apply_map_transition_ape(
     commands
 }
 
+/// The map-entry switch id: the `worldspawn` entity's `"sequence"` flow
+/// (`scommons.bsp` worldspawn carries `sequence=40:0001`, `labbuilding.bsp`
+/// `60:1` - confirmed by hand across real maps, Milestone 29). This is the
+/// switch retail runs once on map load (lights/music/`PathTarget`s/
+/// `LoadApe`s/ambient scripts for the map).
+pub fn map_entry_switch_id(bsp: &BspFile) -> Option<u32> {
+    parse_entities(&bsp.entities)
+        .iter()
+        .find(|e| e.get("classname").map(String::as_str) == Some("worldspawn"))
+        .and_then(|e| e.get("sequence"))
+        .and_then(|s| anox_ape::parse_flow_id(s))
+}
+
+/// Whether an effect kind is safe/desired to execute from a map-entry
+/// switch (Milestone 29): trains (`PathTarget`/`Target`), secondary APE
+/// loading, ambient scripts, audio, camera setup, anchored particles.
+/// Deliberately excludes `map`/`battlestart` console transitions,
+/// `playscene` cutscenes, and shops - map-entry keeps Milestone 28's
+/// quest-only safety for those, they only fire from live dialogue.
+fn is_map_entry_effect(effect: &anox_ape::ApeEffect) -> bool {
+    use anox_ape::ApeEffect;
+    match effect {
+        ApeEffect::PathTarget(_)
+        | ApeEffect::Target(_)
+        | ApeEffect::LoadApe(_)
+        | ApeEffect::PlayAmbient(_)
+        | ApeEffect::LoopAmbient(_)
+        | ApeEffect::StopAmbient(_) => true,
+        ApeEffect::Extern(cmd) => {
+            let (verb, _) = split_ape_command(cmd);
+            matches!(
+                verb.as_str(),
+                "playsound"
+                    | "loopsound"
+                    | "stopsound"
+                    | "playlevelmusic"
+                    | "pauselevelmusic"
+                    | "resumelevelmusic"
+                    | "loopambient"
+                    | "playambient"
+                    | "stopambient"
+                    | "cam_from"
+                    | "cam_from_edictnumber"
+                    | "cam_to"
+                    | "cam_to_edictnumber"
+                    | "cam_zip"
+                    | "cam_restore"
+                    | "cam_set"
+                    | "cam_lift"
+                    | "np"
+                    | "npsimple"
+                    | "npkill"
+            )
+        }
+        ApeEffect::Console(cmd) => cmd.split(';').any(|segment| {
+            let (verb, _) = split_ape_command(segment.trim());
+            matches!(
+                verb.as_str(),
+                "msound_playfile" | "msound_stopfile" | "stopmusic" | "target"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// Executes the worldspawn map-entry switch against live `state` and
+/// returns its whitelisted effects ([`is_map_entry_effect`]) for the
+/// walking loop to drain through `process_ape_effects` like dialogue
+/// effects. Caller syncs inventory→state before and quest/inventory→log
+/// after (mirroring `apply_map_transition_ape`).
+pub fn collect_map_entry_effects(
+    ape: &ApeFile,
+    switch_id: u32,
+    state: &mut anox_ape::ApeState,
+) -> Vec<anox_ape::ApeEffect> {
+    let result = ape.execute_switch(switch_id, state);
+    result.effects.into_iter().filter(is_map_entry_effect).collect()
+}
+
 // ---------------------------------------------------------------------
 // Milestone 28: APE engine-effect execution
 //
@@ -1820,11 +2421,18 @@ pub fn apply_map_transition_ape(
 // `map` console transitions, `battlestart`, `playscene`/`chainscripts`
 // cutscenes, ambient Cinemachronox scripts, `playsound`/`loopsound`/
 // `playlevelmusic` audio, party verbs, door `Target`s, and anchored
-// `np`/`npsimple` particle emitters. Deferred with a counted log line:
-// `PathTarget` NPC pathing, `LoadApe` mini-game files, `SetFocus`
-// dialogue camera work, multi-party `create_party`/`set_party_members`
-// scripting, and Miles `playmusicseg` segments - none of which have a
-// runtime counterpart here yet.
+// `np`/`npsimple` particle emitters. Milestone 29 additionally executes:
+// `PathTarget` as the pending `path_corner` for the next fired
+// `func_train` (paired `Target`/`trigger_elevator` firing, animated
+// trains), `LoadApe` secondary-file loading + multi-file dialogue
+// routing, `SetFocus`/`cam_*` dialogue camera state, multi-party
+// `create_party`/`set_party_members`/`activate_party`/
+// `operate_on_party`/`move_party_to_point` scripting, and the
+// `check_party_size`/`get_party_order` query verbs. Still deferred with
+// counted log lines: Miles `playmusicseg` segments (`.sgt` cannot play
+// through the mp3/wav mixer), the mini-game files' 2D control rendering
+// (`createape2dcontrol` et al. - their windows/switches run, their
+// arcade screens do not draw), and per-member weapon `equip_item`.
 // ---------------------------------------------------------------------
 
 /// Splits an engine command string into its verb and arguments, honoring
@@ -1858,8 +2466,16 @@ pub fn split_ape_command(command: &str) -> (String, Vec<String>) {
     if has_token {
         tokens.push(cur);
     }
-    let verb = tokens.first().cloned().unwrap_or_default().to_ascii_lowercase();
-    let args = if tokens.len() > 1 { tokens[1..].to_vec() } else { Vec::new() };
+    let verb = tokens
+        .first()
+        .cloned()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let args = if tokens.len() > 1 {
+        tokens[1..].to_vec()
+    } else {
+        Vec::new()
+    };
     (verb, args)
 }
 
@@ -1896,64 +2512,220 @@ fn split_console_segments(command: &str) -> Vec<String> {
 /// executed by [`process_ape_effects`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApeEngineAction {
-    ShopCreate { name: String },
-    ShopSetActive { name: String },
-    ShopAddObject { name: String, quantity: u32 },
-    ShopPicture { file: String },
-    ShopSlogan { text: String },
+    ShopCreate {
+        name: String,
+    },
+    ShopSetActive {
+        name: String,
+    },
+    ShopAddObject {
+        name: String,
+        quantity: u32,
+    },
+    ShopPicture {
+        file: String,
+    },
+    ShopSlogan {
+        text: String,
+    },
     /// `shop_start <bank:entry>` opens the active shop and remembers the
     /// flow to resume at on close; `shop_start sell` opens sell-only mode
     /// with no resume flow.
-    OpenShop { return_flow: Option<u32>, sell_only: bool },
-    PlaySound { path: String },
-    LoopSound { path: String },
-    StopSound { path: String },
-    PlayMusic { path: String },
+    OpenShop {
+        return_flow: Option<u32>,
+        sell_only: bool,
+    },
+    PlaySound {
+        path: String,
+    },
+    LoopSound {
+        path: String,
+    },
+    StopSound {
+        path: String,
+    },
+    PlayMusic {
+        path: String,
+    },
     PauseMusic,
     ResumeMusic,
     StopMusic,
-    PlayCine { script: String },
-    ChainScripts { scripts: Vec<String> },
-    PlayAmbient { script: String },
-    LoopAmbient { script: String },
-    StopAmbient { script: String },
-    ChangeMap { map: String, spawn_target: Option<String> },
-    StartBattle { number: i64 },
-    FireTarget { name: String },
-    PathTarget { name: String },
-    AddNpcToParty { name: String },
-    RemoveNpcFromParty { name: String },
-    SetPartyLeader { name: String },
-    EquipItem { name: String },
-    SpawnParticles { target: String, apd: String },
-    KillParticles { target: String },
-    LoadApe { name: String },
-    SetFocus { name: String },
-    Echo { text: String },
+    PlayCine {
+        script: String,
+    },
+    ChainScripts {
+        scripts: Vec<String>,
+    },
+    PlayAmbient {
+        script: String,
+    },
+    LoopAmbient {
+        script: String,
+    },
+    StopAmbient {
+        script: String,
+    },
+    ChangeMap {
+        map: String,
+        spawn_target: Option<String>,
+    },
+    StartBattle {
+        number: i64,
+    },
+    FireTarget {
+        name: String,
+    },
+    PathTarget {
+        name: String,
+    },
+    AddNpcToParty {
+        name: String,
+    },
+    RemoveNpcFromParty {
+        name: String,
+    },
+    SetPartyLeader {
+        name: String,
+    },
+    EquipItem {
+        name: String,
+    },
+    SpawnParticles {
+        target: String,
+        apd: String,
+    },
+    KillParticles {
+        target: String,
+    },
+    LoadApe {
+        name: String,
+    },
+    SetFocus {
+        name: String,
+    },
+    /// `cam_from x y z` / `cam_from <entity>`: dialogue camera start point
+    /// (Milestone 29). Exactly one of `point`/`entity` is set.
+    CamFrom {
+        point: Option<Vec3>,
+        entity: Option<String>,
+    },
+    /// `cam_to x y z` / `cam_to <entity>`: dialogue camera look target.
+    CamTo {
+        point: Option<Vec3>,
+        entity: Option<String>,
+    },
+    CamZip,
+    CamRestore,
+    /// `cam_set <var> <value>` (and `cam_lift <value>`): recorded in
+    /// [`DialogueCameraState::vars`]; `cam_movespeed` paces the ease.
+    CamSet {
+        var: String,
+        value: String,
+    },
+    CreateParty {
+        id: u32,
+        members: Vec<String>,
+    },
+    SetPartyMembers {
+        id: u32,
+        members: Vec<String>,
+    },
+    /// `activate_party <id|@var>` - a numeric id, or a gamevar name whose
+    /// float value is the id (`activate_party CurrentPercomParty`).
+    ActivateParty {
+        id: Option<u32>,
+        var: Option<String>,
+    },
+    OperateOnParty {
+        id: u32,
+    },
+    MovePartyToPoint {
+        id: u32,
+        point: Vec3,
+    },
+    /// Query verbs: answered by writing back into `ApeState` (the retail
+    /// engine resolved `@var` result slots the same way). Return-value
+    /// conventions (float count; lowercase short ids in slot order) are
+    /// documented reimplementation choices - no retail source in this
+    /// repo pins them.
+    CheckPartySize {
+        var: String,
+    },
+    GetPartyOrder {
+        vars: Vec<String>,
+    },
+    /// Miles `playmusicseg`/`loadmusicseg`/`stopmusicseg`/`setmusicdir`:
+    /// `.sgt` sequenced segments the mp3/wav mixer cannot play - counted
+    /// and logged, not executed (documented scope limit).
+    PlayMusicSeg {
+        segment: String,
+    },
+    LoadMusicSeg {
+        segment: String,
+    },
+    StopMusicSeg,
+    SetMusicDir {
+        dir: String,
+    },
+    Echo {
+        text: String,
+    },
     /// A verb with no runtime execution yet (counted in
     /// [`ApeEffectRuntime::ignored_counts`]).
-    Ignored { verb: String },
+    Ignored {
+        verb: String,
+    },
 }
 
 fn arg(args: &[String], idx: usize) -> String {
     args.get(idx).cloned().unwrap_or_default()
 }
 
+/// Parses a `cam_from`/`cam_to` argument list: three floats = a world
+/// point, anything else = an entity name/handle (resolved against the BSP
+/// at execution time). Returns `(point, entity)`.
+fn cam_point_or_entity(args: &[String]) -> (Option<Vec3>, Option<String>) {
+    if args.len() >= 3 {
+        if let (Ok(x), Ok(y), Ok(z)) = (
+            args[0].parse::<f32>(),
+            args[1].parse::<f32>(),
+            args[2].parse::<f32>(),
+        ) {
+            return (Some(Vec3::new(x, y, z)), None);
+        }
+    }
+    match args.first() {
+        Some(name) if !name.is_empty() => (None, Some(name.clone())),
+        _ => (None, None),
+    }
+}
+
 fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
     let (verb, args) = split_ape_command(command);
     match verb.as_str() {
-        "shop_create" => vec![ApeEngineAction::ShopCreate { name: arg(&args, 0) }],
-        "shop_set_active" => vec![ApeEngineAction::ShopSetActive { name: arg(&args, 0) }],
+        "shop_create" => vec![ApeEngineAction::ShopCreate {
+            name: arg(&args, 0),
+        }],
+        "shop_set_active" => vec![ApeEngineAction::ShopSetActive {
+            name: arg(&args, 0),
+        }],
         "shop_add_object" => vec![ApeEngineAction::ShopAddObject {
             name: arg(&args, 0),
             quantity: arg(&args, 1).parse::<u32>().unwrap_or(1),
         }],
-        "shop_picture" => vec![ApeEngineAction::ShopPicture { file: arg(&args, 0) }],
-        "shop_slogan" => vec![ApeEngineAction::ShopSlogan { text: arg(&args, 0) }],
+        "shop_picture" => vec![ApeEngineAction::ShopPicture {
+            file: arg(&args, 0),
+        }],
+        "shop_slogan" => vec![ApeEngineAction::ShopSlogan {
+            text: arg(&args, 0),
+        }],
         "shop_start" => {
             let target = arg(&args, 0);
             if target.eq_ignore_ascii_case("sell") {
-                vec![ApeEngineAction::OpenShop { return_flow: None, sell_only: true }]
+                vec![ApeEngineAction::OpenShop {
+                    return_flow: None,
+                    sell_only: true,
+                }]
             } else {
                 vec![ApeEngineAction::OpenShop {
                     return_flow: anox_ape::parse_flow_id(&target),
@@ -1961,23 +2733,51 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
                 }]
             }
         }
-        "playsound" => vec![ApeEngineAction::PlaySound { path: arg(&args, 0) }],
-        "loopsound" => vec![ApeEngineAction::LoopSound { path: arg(&args, 0) }],
-        "stopsound" => vec![ApeEngineAction::StopSound { path: arg(&args, 0) }],
-        "playlevelmusic" => vec![ApeEngineAction::PlayMusic { path: arg(&args, 0) }],
+        "playsound" => vec![ApeEngineAction::PlaySound {
+            path: arg(&args, 0),
+        }],
+        "loopsound" => vec![ApeEngineAction::LoopSound {
+            path: arg(&args, 0),
+        }],
+        "stopsound" => vec![ApeEngineAction::StopSound {
+            path: arg(&args, 0),
+        }],
+        "playlevelmusic" => vec![ApeEngineAction::PlayMusic {
+            path: arg(&args, 0),
+        }],
         "pauselevelmusic" => vec![ApeEngineAction::PauseMusic],
         "resumelevelmusic" => vec![ApeEngineAction::ResumeMusic],
-        "playscene" => vec![ApeEngineAction::PlayCine { script: arg(&args, 0) }],
-        "loopscene" => vec![ApeEngineAction::LoopAmbient { script: arg(&args, 0) }],
-        "stopscene" => vec![ApeEngineAction::StopAmbient { script: arg(&args, 0) }],
+        "playscene" => vec![ApeEngineAction::PlayCine {
+            script: arg(&args, 0),
+        }],
+        "loopscene" => vec![ApeEngineAction::LoopAmbient {
+            script: arg(&args, 0),
+        }],
+        "stopscene" => vec![ApeEngineAction::StopAmbient {
+            script: arg(&args, 0),
+        }],
         "chainscripts" => vec![ApeEngineAction::ChainScripts { scripts: args }],
-        "playambient" => vec![ApeEngineAction::PlayAmbient { script: arg(&args, 0) }],
-        "loopambient" => vec![ApeEngineAction::LoopAmbient { script: arg(&args, 0) }],
-        "stopambient" => vec![ApeEngineAction::StopAmbient { script: arg(&args, 0) }],
-        "add_npc_to_party" => vec![ApeEngineAction::AddNpcToParty { name: arg(&args, 0) }],
-        "remove_npc_from_party" => vec![ApeEngineAction::RemoveNpcFromParty { name: arg(&args, 0) }],
-        "set_party_leader" => vec![ApeEngineAction::SetPartyLeader { name: arg(&args, 0) }],
-        "equip_item" => vec![ApeEngineAction::EquipItem { name: arg(&args, 0) }],
+        "playambient" => vec![ApeEngineAction::PlayAmbient {
+            script: arg(&args, 0),
+        }],
+        "loopambient" => vec![ApeEngineAction::LoopAmbient {
+            script: arg(&args, 0),
+        }],
+        "stopambient" => vec![ApeEngineAction::StopAmbient {
+            script: arg(&args, 0),
+        }],
+        "add_npc_to_party" => vec![ApeEngineAction::AddNpcToParty {
+            name: arg(&args, 0),
+        }],
+        "remove_npc_from_party" => vec![ApeEngineAction::RemoveNpcFromParty {
+            name: arg(&args, 0),
+        }],
+        "set_party_leader" => vec![ApeEngineAction::SetPartyLeader {
+            name: arg(&args, 0),
+        }],
+        "equip_item" => vec![ApeEngineAction::EquipItem {
+            name: arg(&args, 0),
+        }],
         "np" => vec![ApeEngineAction::SpawnParticles {
             target: arg(&args, 0),
             apd: args.last().cloned().unwrap_or_default(),
@@ -1986,7 +2786,80 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
             target: arg(&args, 0),
             apd: arg(&args, 1),
         }],
-        "npkill" => vec![ApeEngineAction::KillParticles { target: arg(&args, 0) }],
+        "npkill" => vec![ApeEngineAction::KillParticles {
+            target: arg(&args, 0),
+        }],
+        "cam_from" => {
+            let (point, entity) = cam_point_or_entity(&args);
+            vec![ApeEngineAction::CamFrom { point, entity }]
+        }
+        "cam_from_edictnumber" => vec![ApeEngineAction::CamFrom {
+            point: None,
+            entity: Some(arg(&args, 0)),
+        }],
+        "cam_to" => {
+            let (point, entity) = cam_point_or_entity(&args);
+            vec![ApeEngineAction::CamTo { point, entity }]
+        }
+        "cam_to_edictnumber" => vec![ApeEngineAction::CamTo {
+            point: None,
+            entity: Some(arg(&args, 0)),
+        }],
+        "cam_zip" => vec![ApeEngineAction::CamZip],
+        "cam_restore" => vec![ApeEngineAction::CamRestore],
+        "cam_set" => vec![ApeEngineAction::CamSet {
+            var: arg(&args, 0),
+            value: args.get(1..).map(|rest| rest.join(" ")).unwrap_or_default(),
+        }],
+        "cam_lift" => vec![ApeEngineAction::CamSet {
+            var: "cam_lift".to_string(),
+            value: arg(&args, 0),
+        }],
+        "create_party" => vec![ApeEngineAction::CreateParty {
+            id: arg(&args, 0).parse::<u32>().unwrap_or(0),
+            members: args.get(1..).map(|m| m.to_vec()).unwrap_or_default(),
+        }],
+        "set_party_members" => vec![ApeEngineAction::SetPartyMembers {
+            id: arg(&args, 0).parse::<u32>().unwrap_or(0),
+            members: args.get(1..).map(|m| m.to_vec()).unwrap_or_default(),
+        }],
+        "activate_party" => {
+            let target = arg(&args, 0);
+            match target.parse::<u32>() {
+                Ok(id) => vec![ApeEngineAction::ActivateParty {
+                    id: Some(id),
+                    var: None,
+                }],
+                Err(_) => vec![ApeEngineAction::ActivateParty {
+                    id: None,
+                    var: Some(target),
+                }],
+            }
+        }
+        "operate_on_party" => vec![ApeEngineAction::OperateOnParty {
+            id: arg(&args, 0).parse::<u32>().unwrap_or(0),
+        }],
+        "move_party_to_point" => {
+            let nums: Vec<f32> = args.iter().filter_map(|a| a.parse::<f32>().ok()).collect();
+            vec![ApeEngineAction::MovePartyToPoint {
+                id: arg(&args, 0).parse::<u32>().unwrap_or(0),
+                point: if nums.len() >= 4 {
+                    Vec3::new(nums[1], nums[2], nums[3])
+                } else {
+                    Vec3::ZERO
+                },
+            }]
+        }
+        "check_party_size" => vec![ApeEngineAction::CheckPartySize { var: arg(&args, 0) }],
+        "get_party_order" => vec![ApeEngineAction::GetPartyOrder { vars: args }],
+        "playmusicseg" => vec![ApeEngineAction::PlayMusicSeg {
+            segment: arg(&args, 0),
+        }],
+        "loadmusicseg" => vec![ApeEngineAction::LoadMusicSeg {
+            segment: arg(&args, 0),
+        }],
+        "stopmusicseg" => vec![ApeEngineAction::StopMusicSeg],
+        "setmusicdir" => vec![ApeEngineAction::SetMusicDir { dir: arg(&args, 0) }],
         _ => vec![ApeEngineAction::Ignored { verb }],
     }
 }
@@ -2007,11 +2880,23 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
                     out.push(ApeEngineAction::Ignored { verb: verb.clone() });
                 }
             }
-            "msound_playfile" => out.push(ApeEngineAction::PlaySound { path: arg(&args, 0) }),
-            "msound_stopfile" => out.push(ApeEngineAction::StopSound { path: arg(&args, 0) }),
-            "target" => out.push(ApeEngineAction::FireTarget { name: arg(&args, 0) }),
+            "msound_playfile" => out.push(ApeEngineAction::PlaySound {
+                path: arg(&args, 0),
+            }),
+            "msound_stopfile" => out.push(ApeEngineAction::StopSound {
+                path: arg(&args, 0),
+            }),
+            "target" => out.push(ApeEngineAction::FireTarget {
+                name: arg(&args, 0),
+            }),
+            "loadape" => out.push(ApeEngineAction::LoadApe {
+                name: arg(&args, 0),
+            }),
+            "cam_restore" => out.push(ApeEngineAction::CamRestore),
             "stopmusic" => out.push(ApeEngineAction::StopMusic),
-            "echo" => out.push(ApeEngineAction::Echo { text: segment.replacen("echo", "", 1).trim().to_string() }),
+            "echo" => out.push(ApeEngineAction::Echo {
+                text: segment.replacen("echo", "", 1).trim().to_string(),
+            }),
             _ => out.push(ApeEngineAction::Ignored { verb: verb.clone() }),
         }
     }
@@ -2029,29 +2914,31 @@ pub fn classify_ape_effects(effects: &[anox_ape::ApeEffect]) -> Vec<ApeEngineAct
         match effect {
             anox_ape::ApeEffect::Extern(cmd) => out.extend(classify_extern_command(cmd)),
             anox_ape::ApeEffect::Console(cmd) => out.extend(classify_console_command(cmd)),
-            anox_ape::ApeEffect::PlayScene(script) => {
-                out.push(ApeEngineAction::PlayCine { script: script.clone() })
-            }
-            anox_ape::ApeEffect::LoopScene(script) => {
-                out.push(ApeEngineAction::LoopAmbient { script: script.clone() })
-            }
-            anox_ape::ApeEffect::StopScene(script) => {
-                out.push(ApeEngineAction::StopAmbient { script: script.clone() })
-            }
-            anox_ape::ApeEffect::PlayAmbient(script) => {
-                out.push(ApeEngineAction::PlayAmbient { script: script.clone() })
-            }
-            anox_ape::ApeEffect::LoopAmbient(script) => {
-                out.push(ApeEngineAction::LoopAmbient { script: script.clone() })
-            }
-            anox_ape::ApeEffect::StopAmbient(script) => {
-                out.push(ApeEngineAction::StopAmbient { script: script.clone() })
-            }
-            anox_ape::ApeEffect::ChainScripts(scripts) => {
-                out.push(ApeEngineAction::ChainScripts {
-                    scripts: scripts.split_whitespace().map(|s| s.trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect(),
-                })
-            }
+            anox_ape::ApeEffect::PlayScene(script) => out.push(ApeEngineAction::PlayCine {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::LoopScene(script) => out.push(ApeEngineAction::LoopAmbient {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::StopScene(script) => out.push(ApeEngineAction::StopAmbient {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::PlayAmbient(script) => out.push(ApeEngineAction::PlayAmbient {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::LoopAmbient(script) => out.push(ApeEngineAction::LoopAmbient {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::StopAmbient(script) => out.push(ApeEngineAction::StopAmbient {
+                script: script.clone(),
+            }),
+            anox_ape::ApeEffect::ChainScripts(scripts) => out.push(ApeEngineAction::ChainScripts {
+                scripts: scripts
+                    .split_whitespace()
+                    .map(|s| s.trim_matches('"').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            }),
             anox_ape::ApeEffect::Target(name) => {
                 out.push(ApeEngineAction::FireTarget { name: name.clone() })
             }
@@ -2064,7 +2951,9 @@ pub fn classify_ape_effects(effects: &[anox_ape::ApeEffect]) -> Vec<ApeEngineAct
             anox_ape::ApeEffect::SetFocus(name) => {
                 out.push(ApeEngineAction::SetFocus { name: name.clone() })
             }
-            anox_ape::ApeEffect::Echo(text) => out.push(ApeEngineAction::Echo { text: text.clone() }),
+            anox_ape::ApeEffect::Echo(text) => {
+                out.push(ApeEngineAction::Echo { text: text.clone() })
+            }
             anox_ape::ApeEffect::Quest(_)
             | anox_ape::ApeEffect::Inventory(_)
             | anox_ape::ApeEffect::CloseWindow => {}
@@ -2105,7 +2994,10 @@ pub struct ShopRegistry {
 
 impl ShopRegistry {
     pub fn create(&mut self, name: &str) {
-        let def = ShopDefinition { name: name.to_string(), ..Default::default() };
+        let def = ShopDefinition {
+            name: name.to_string(),
+            ..Default::default()
+        };
         self.shops.insert(name.to_ascii_lowercase(), def);
     }
 
@@ -2117,10 +3009,17 @@ impl ShopRegistry {
         let Some(def) = self.shops.get_mut(&shop.to_ascii_lowercase()) else {
             return;
         };
-        if let Some(entry) = def.stock.iter_mut().find(|e| e.name.eq_ignore_ascii_case(item)) {
+        if let Some(entry) = def
+            .stock
+            .iter_mut()
+            .find(|e| e.name.eq_ignore_ascii_case(item))
+        {
             entry.quantity = entry.quantity.saturating_add(quantity);
         } else {
-            def.stock.push(ShopStockEntry { name: item.to_string(), quantity });
+            def.stock.push(ShopStockEntry {
+                name: item.to_string(),
+                quantity,
+            });
         }
     }
 
@@ -2219,7 +3118,11 @@ pub struct ShopSession {
 impl ShopSession {
     pub fn new(shop_name: String, sell_only: bool, return_flow: Option<u32>) -> Self {
         ShopSession {
-            mode: if sell_only { ShopMode::Sell } else { ShopMode::Buy },
+            mode: if sell_only {
+                ShopMode::Sell
+            } else {
+                ShopMode::Buy
+            },
             shop_name,
             sell_only,
             selected: 0,
@@ -2268,31 +3171,37 @@ pub fn shop_rows(
     inventory: &PartyInventory,
 ) -> Vec<ShopRow> {
     match session.mode {
-        ShopMode::Buy => registry
-            .shops
-            .get(&session.shop_name.to_ascii_lowercase())
-            .map(|def| {
-                def.stock
-                    .iter()
-                    .map(|entry| {
-                        let item = catalog.get(&entry.name.to_ascii_lowercase());
-                        ShopRow {
-                            name: item.map(|i| i.name.clone()).unwrap_or_else(|| entry.name.clone()),
-                            price: item.map(|i| i.buy_value).unwrap_or(0),
-                            stock: Some(entry.quantity),
-                            owned: inventory.items.get(&entry.name).copied().unwrap_or_else(|| {
-                                inventory
-                                    .items
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&entry.name))
-                                    .map(|(_, v)| *v)
-                                    .unwrap_or(0)
-                            }),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        ShopMode::Buy => {
+            registry
+                .shops
+                .get(&session.shop_name.to_ascii_lowercase())
+                .map(|def| {
+                    def.stock
+                        .iter()
+                        .map(|entry| {
+                            let item = catalog.get(&entry.name.to_ascii_lowercase());
+                            ShopRow {
+                                name: item
+                                    .map(|i| i.name.clone())
+                                    .unwrap_or_else(|| entry.name.clone()),
+                                price: item.map(|i| i.buy_value).unwrap_or(0),
+                                stock: Some(entry.quantity),
+                                owned: inventory.items.get(&entry.name).copied().unwrap_or_else(
+                                    || {
+                                        inventory
+                                            .items
+                                            .iter()
+                                            .find(|(k, _)| k.eq_ignore_ascii_case(&entry.name))
+                                            .map(|(_, v)| *v)
+                                            .unwrap_or(0)
+                                    },
+                                ),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
         ShopMode::Sell => inventory
             .items
             .iter()
@@ -2330,10 +3239,17 @@ pub fn shop_buy_selected(
     if inventory.credits < row.price {
         return format!("Not enough credits for {} ({}).", row.name, row.price);
     }
-    let Some(def) = registry.shops.get_mut(&session.shop_name.to_ascii_lowercase()) else {
+    let Some(def) = registry
+        .shops
+        .get_mut(&session.shop_name.to_ascii_lowercase())
+    else {
         return "Unknown shop.".to_string();
     };
-    let Some(entry) = def.stock.iter_mut().find(|e| e.name.eq_ignore_ascii_case(&row.name)) else {
+    let Some(entry) = def
+        .stock
+        .iter_mut()
+        .find(|e| e.name.eq_ignore_ascii_case(&row.name))
+    else {
         return "Unknown shop.".to_string();
     };
     entry.quantity = entry.quantity.saturating_sub(1);
@@ -2409,27 +3325,135 @@ pub fn build_shop_ui(
     let right_x = mx + left_w + 18.0;
     let right_w = mw - left_w - 34.0;
 
-    let shop_def = runtime.shops.shops.get(&session.shop_name.to_ascii_lowercase());
+    let shop_def = runtime
+        .shops
+        .shops
+        .get(&session.shop_name.to_ascii_lowercase());
     let slogan = shop_def.map(|d| d.slogan.clone()).unwrap_or_default();
     let rows = shop_rows(session, &runtime.shops, catalog, inventory);
     const VISIBLE_ROWS: usize = 10;
 
     let mut bg = vec![
-        UiQuad { x: mx, y: my, w: mw, h: mh, uv: full_uv, color: [0.02, 0.06, 0.11, 0.88] },
-        UiQuad { x: mx, y: my, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my + mh - 2.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
-        UiQuad { x: mx + mw - 2.0, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
-        UiQuad { x: mx + 2.0, y: my + 2.0, w: mw - 4.0, h: 64.0, uv: full_uv, color: [0.05, 0.15, 0.24, 0.90] },
-        UiQuad { x: mx, y: my + 66.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.82] },
-        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: mx + 12.0, y: content_y + content_h - 1.5, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: right_x, y: content_y, w: right_w, h: content_h, uv: full_uv, color: [0.03, 0.09, 0.15, 0.84] },
-        UiQuad { x: right_x, y: content_y, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: right_x, y: content_y + content_h - 1.5, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: right_x + 14.0, y: content_y + 14.0, w: right_w - 28.0, h: 34.0, uv: full_uv, color: [0.08, 0.28, 0.40, 0.88] },
-        UiQuad { x: mx, y: my + mh - 42.0, w: mw, h: 1.5, uv: full_uv, color: [0.18, 0.62, 0.76, 0.9] },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: mh,
+            uv: full_uv,
+            color: [0.02, 0.06, 0.11, 0.88],
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my + mh - 2.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx + mw - 2.0,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx + 2.0,
+            y: my + 2.0,
+            w: mw - 4.0,
+            h: 64.0,
+            uv: full_uv,
+            color: [0.05, 0.15, 0.24, 0.90],
+        },
+        UiQuad {
+            x: mx,
+            y: my + 66.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y,
+            w: left_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.08, 0.14, 0.82],
+        },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y,
+            w: left_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y + content_h - 1.5,
+            w: left_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: right_x,
+            y: content_y,
+            w: right_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.09, 0.15, 0.84],
+        },
+        UiQuad {
+            x: right_x,
+            y: content_y,
+            w: right_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: right_x,
+            y: content_y + content_h - 1.5,
+            w: right_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: right_x + 14.0,
+            y: content_y + 14.0,
+            w: right_w - 28.0,
+            h: 34.0,
+            uv: full_uv,
+            color: [0.08, 0.28, 0.40, 0.88],
+        },
+        UiQuad {
+            x: mx,
+            y: my + mh - 42.0,
+            w: mw,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.18, 0.62, 0.76, 0.9],
+        },
     ];
     for i in 0..2 {
         let tx = mx + 12.0 + i as f32 * 150.0;
@@ -2441,10 +3465,21 @@ pub fn build_shop_ui(
             w: 140.0,
             h: 32.0,
             uv: full_uv,
-            color: if active { [0.10, 0.38, 0.50, 0.94] } else { [0.04, 0.11, 0.18, 0.82] },
+            color: if active {
+                [0.10, 0.38, 0.50, 0.94]
+            } else {
+                [0.04, 0.11, 0.18, 0.82]
+            },
         });
         if active {
-            bg.push(UiQuad { x: tx, y: ty + 30.0, w: 140.0, h: 2.0, uv: full_uv, color: gold });
+            bg.push(UiQuad {
+                x: tx,
+                y: ty + 30.0,
+                w: 140.0,
+                h: 2.0,
+                uv: full_uv,
+                color: gold,
+            });
         }
     }
     if session.selected < rows.len()
@@ -2462,7 +3497,10 @@ pub fn build_shop_ui(
             color: [0.10, 0.34, 0.46, 0.78],
         });
     }
-    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+    batches.push(UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: bg,
+    });
 
     if let Some(picture) = runtime.shop_picture_texture.as_ref() {
         batches.push(UiBatch {
@@ -2486,7 +3524,11 @@ pub fn build_shop_ui(
             ShopMode::Sell => "SELLING",
         };
         tq.extend(build_text_quads(
-            &format!("{}  //  {}", session.shop_name.to_ascii_uppercase(), mode_label),
+            &format!(
+                "{}  //  {}",
+                session.shop_name.to_ascii_uppercase(),
+                mode_label
+            ),
             mx + 20.0,
             my + 16.0,
             19.0,
@@ -2510,7 +3552,8 @@ pub fn build_shop_ui(
             grid,
         ));
         for (i, label) in ["BUY", "SELL"].iter().enumerate() {
-            let active = (i == 0) == (session.mode == ShopMode::Buy) && !(session.sell_only && i == 0);
+            let active =
+                (i == 0) == (session.mode == ShopMode::Buy) && !(session.sell_only && i == 0);
             tq.extend(build_text_quads(
                 label,
                 mx + 12.0 + i as f32 * 150.0 + 16.0,
@@ -2520,14 +3563,27 @@ pub fn build_shop_ui(
                 11.4,
                 18.0,
                 120.0,
-                if active { gold } else { [0.78, 0.90, 0.96, 0.90] },
+                if active {
+                    gold
+                } else {
+                    [0.78, 0.90, 0.96, 0.90]
+                },
                 grid,
             ));
         }
-        for (row, entry) in rows.iter().skip(session.scroll).take(VISIBLE_ROWS).enumerate() {
+        for (row, entry) in rows
+            .iter()
+            .skip(session.scroll)
+            .take(VISIBLE_ROWS)
+            .enumerate()
+        {
             let abs_i = session.scroll + row;
             let ry = content_y + 18.0 + row as f32 * 38.0;
-            let prefix = if abs_i == session.selected { "> " } else { "  " };
+            let prefix = if abs_i == session.selected {
+                "> "
+            } else {
+                "  "
+            };
             let detail = match (session.mode, entry.stock) {
                 (ShopMode::Buy, Some(stock)) => format!("{}cr x{}", entry.price, stock),
                 (ShopMode::Sell, _) => format!("{}cr (x{})", entry.price, entry.owned),
@@ -2542,12 +3598,38 @@ pub fn build_shop_ui(
             } else {
                 [0.82, 0.92, 0.98, 0.92]
             };
-            tq.extend(build_text_quads(&label, mx + 22.0, ry, 15.5, 15.5, 9.2, 18.0, left_w - 170.0, col, grid));
-            tq.extend(build_text_quads(&detail, mx + left_w - 150.0, ry, 15.5, 15.5, 9.5, 18.0, 140.0, gold, grid));
+            tq.extend(build_text_quads(
+                &label,
+                mx + 22.0,
+                ry,
+                15.5,
+                15.5,
+                9.2,
+                18.0,
+                left_w - 170.0,
+                col,
+                grid,
+            ));
+            tq.extend(build_text_quads(
+                &detail,
+                mx + left_w - 150.0,
+                ry,
+                15.5,
+                15.5,
+                9.5,
+                18.0,
+                140.0,
+                gold,
+                grid,
+            ));
         }
         if rows.is_empty() {
             tq.extend(build_text_quads(
-                if session.mode == ShopMode::Buy { "Nothing for sale here." } else { "You own nothing to sell." },
+                if session.mode == ShopMode::Buy {
+                    "Nothing for sale here."
+                } else {
+                    "You own nothing to sell."
+                },
                 mx + 22.0,
                 content_y + 18.0,
                 15.5,
@@ -2578,13 +3660,42 @@ pub fn build_shop_ui(
                     "PRICE: {} CREDITS  |  STOCK: {}  |  YOU OWN: {}  |  CREDITS: {}",
                     sel.price, stock, sel.owned, inventory.credits
                 ),
-                _ => format!("VALUE: {} CREDITS  |  YOU OWN: {}  |  CREDITS: {}", sel.price, sel.owned, inventory.credits),
+                _ => format!(
+                    "VALUE: {} CREDITS  |  YOU OWN: {}  |  CREDITS: {}",
+                    sel.price, sel.owned, inventory.credits
+                ),
             };
-            tq.extend(build_text_quads(&subtitle, right_x + 24.0, content_y + 62.0, 15.0, 15.0, 10.5, 18.0, right_w - 48.0, gold, grid));
+            tq.extend(build_text_quads(
+                &subtitle,
+                right_x + 24.0,
+                content_y + 62.0,
+                15.0,
+                15.0,
+                10.5,
+                18.0,
+                right_w - 48.0,
+                gold,
+                grid,
+            ));
             let body = item.map(|i| i.desc.clone()).unwrap_or_default();
             if !body.is_empty() {
-                let body_y = if runtime.shop_picture_texture.is_some() { content_y + 200.0 } else { content_y + 98.0 };
-                tq.extend(build_text_quads(&body, right_x + 24.0, body_y, 18.5, 18.5, 12.6, 25.0, right_w - 48.0, [0.94, 0.97, 1.0, 1.0], grid));
+                let body_y = if runtime.shop_picture_texture.is_some() {
+                    content_y + 200.0
+                } else {
+                    content_y + 98.0
+                };
+                tq.extend(build_text_quads(
+                    &body,
+                    right_x + 24.0,
+                    body_y,
+                    18.5,
+                    18.5,
+                    12.6,
+                    25.0,
+                    right_w - 48.0,
+                    [0.94, 0.97, 1.0, 1.0],
+                    grid,
+                ));
             }
         }
         if !session.message.is_empty() {
@@ -2603,11 +3714,29 @@ pub fn build_shop_ui(
         }
         let footer = match (session.mode, session.sell_only) {
             (_, true) => "[UP/DOWN] SELECT    [ENTER] SELL ONE    [ESC] CLOSE SHOP",
-            (ShopMode::Buy, _) => "[UP/DOWN] SELECT    [ENTER] BUY ONE    [TAB] SELL MODE    [ESC] CLOSE SHOP",
-            (ShopMode::Sell, _) => "[UP/DOWN] SELECT    [ENTER] SELL ONE    [TAB] BUY MODE    [ESC] CLOSE SHOP",
+            (ShopMode::Buy, _) => {
+                "[UP/DOWN] SELECT    [ENTER] BUY ONE    [TAB] SELL MODE    [ESC] CLOSE SHOP"
+            }
+            (ShopMode::Sell, _) => {
+                "[UP/DOWN] SELECT    [ENTER] SELL ONE    [TAB] BUY MODE    [ESC] CLOSE SHOP"
+            }
         };
-        tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.5, 15.5, 11.0, 18.0, mw - 40.0, gold, grid));
-        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+        tq.extend(build_text_quads(
+            footer,
+            mx + 20.0,
+            my + mh - 28.0,
+            15.5,
+            15.5,
+            11.0,
+            18.0,
+            mw - 40.0,
+            gold,
+            grid,
+        ));
+        batches.push(UiBatch {
+            texture: font_tex.clone(),
+            quads: tq,
+        });
     }
 
     batches
@@ -2634,6 +3763,124 @@ pub struct AnchoredParticleEmitter {
     pub seed: u64,
 }
 
+/// Live dialogue-camera state (Milestone 29): the APE `SetFocus` opcode
+/// (0 retail call sites - reserved in the format), the retail-used
+/// `cam_from`/`cam_to`/`cam_zip`/`cam_restore`/`cam_set`/`cam_lift` externs
+/// (235 executions corpus-wide), and each `#window`'s `'M'` cam fragment
+/// all feed this one state, which the walking loop consumes per frame
+/// while a dialogue session is open: the render eye eases from the
+/// player's eye toward `from_point` (snapping on `zip`) and looks at
+/// `to_point`, else the `SetFocus` entity/`focus_point`, else the talking
+/// NPC. `cam_restore` (or dialogue close) clears everything. `vars` keeps
+/// raw `cam_set` knobs (`cam_fov`, `cam_far`, `cam_lift`, `cam_freeze`,
+/// `cam_movespeed`, ...) - `cam_movespeed` paces the ease; the rest are
+/// recorded for inspection (retail's full camera solver - occlusion
+/// avoidance, lag factors, `cam_define_var_set` profiles - is not
+/// reproduced; documented scope limit).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DialogueCameraState {
+    pub focus_name: Option<String>,
+    pub focus_point: Option<Vec3>,
+    pub from_name: Option<String>,
+    pub from_point: Option<Vec3>,
+    pub to_name: Option<String>,
+    pub to_point: Option<Vec3>,
+    /// `cam_zip` (or `cam_freeze 1`): snap to `from_point` instead of easing.
+    pub zip: bool,
+    pub vars: BTreeMap<String, String>,
+    smoothed_eye: Option<Vec3>,
+}
+
+impl DialogueCameraState {
+    pub fn is_active(&self) -> bool {
+        self.focus_point.is_some() || self.from_point.is_some() || self.to_point.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = DialogueCameraState::default();
+    }
+
+    pub fn set_var(&mut self, var: &str, value: &str) {
+        let var = var.to_ascii_lowercase();
+        if var == "cam_freeze" && value == "1" {
+            self.zip = true;
+        }
+        self.vars.insert(var, value.to_string());
+    }
+
+    fn move_speed(&self) -> f32 {
+        self.vars
+            .get("cam_movespeed")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(300.0)
+    }
+
+    fn lift(&self) -> f32 {
+        self.vars
+            .get("cam_lift")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0)
+    }
+
+    /// Computes this frame's render `(eye, look_dir)`: eases the smoothed
+    /// eye toward `from_point` (or the player eye) and aims at
+    /// `to_point`/`focus_point` when set, else returns the player's own
+    /// eye/look unchanged. `fallback_point` (the talking NPC's chest) is
+    /// aimed at when no explicit target is set but a `from_point` moved
+    /// the camera.
+    pub fn frame(
+        &mut self,
+        player_eye: Vec3,
+        player_look: Vec3,
+        fallback_point: Option<Vec3>,
+        dt: f32,
+    ) -> (Vec3, Vec3) {
+        if !self.is_active() {
+            self.smoothed_eye = None;
+            return (player_eye, player_look);
+        }
+        let desired_eye = self.from_point.unwrap_or(player_eye) + Vec3::new(0.0, 0.0, self.lift());
+        let smoothed = match self.smoothed_eye {
+            None => desired_eye,
+            Some(_current) if self.zip => desired_eye,
+            Some(current) => {
+                let to_desired = desired_eye - current;
+                let dist = to_desired.length();
+                let step = self.move_speed() * dt.max(0.0);
+                if dist <= step.max(1e-4) {
+                    desired_eye
+                } else {
+                    current + to_desired / dist * step
+                }
+            }
+        };
+        self.smoothed_eye = Some(smoothed);
+        if self.zip {
+            self.zip = false;
+        }
+        let target = self
+            .to_point
+            .or(self.focus_point)
+            .or(if self.from_point.is_some() {
+                fallback_point
+            } else {
+                None
+            });
+        match target {
+            Some(target) => {
+                let look = (target - smoothed).normalize_or_zero();
+                if look.length_squared() > 0.0 {
+                    (smoothed, look)
+                } else {
+                    (smoothed, player_look)
+                }
+            }
+            None => (smoothed, player_look),
+        }
+    }
+}
+
 /// Mutable runtime state for APE engine effects, owned by `run_walking`
 /// (and the scripted demos). Immediate actions (audio, party, doors, shop
 /// building) mutate live state directly in [`process_ape_effects`];
@@ -2654,6 +3901,23 @@ pub struct ApeEffectRuntime {
     pub particle_emitters: Vec<AnchoredParticleEmitter>,
     pub particles_archive: Option<AdatArchive>,
     pub ignored_counts: BTreeMap<String, u64>,
+    /// `LoadApe`-loaded secondary APE files (Milestone 29), in load order,
+    /// keyed by lowercase basename without `.ape` (`sendernet`, `pooper`,
+    /// `countdownclock`, ...). Dialogue routing searches these most-
+    /// recently-loaded first, then the map's own file.
+    pub loaded_apes: Vec<(String, ApeFile)>,
+    /// APE `PathTarget` awaiting consumption by the next fired train
+    /// (Milestone 29 - retail pairs it immediately with a `Target` firing
+    /// a `trigger_elevator`, e.g. `PathTarget corner4` + `Target
+    /// docktrigger` in `bricksb.ape`).
+    pub pending_path_target: Option<String>,
+    /// Live dialogue camera state (Milestone 29, see
+    /// [`DialogueCameraState`]).
+    pub dialogue_camera: DialogueCameraState,
+    /// Map-entry APE effects collected from the worldspawn `"sequence"`
+    /// switch at map load (Milestone 29), drained by the walking loop
+    /// through the same `pending_ape_effects` path as dialogue effects.
+    pub entry_effects: Vec<anox_ape::ApeEffect>,
 }
 
 impl ApeEffectRuntime {
@@ -2674,6 +3938,10 @@ impl ApeEffectRuntime {
         self.pending_ambient_stops.clear();
         self.ambients.clear();
         self.particle_emitters.clear();
+        self.loaded_apes.clear();
+        self.pending_path_target = None;
+        self.dialogue_camera.clear();
+        self.entry_effects.clear();
     }
 }
 
@@ -2692,13 +3960,10 @@ pub fn resolve_ape_sound_clip(data_dir: &str, path: &str) -> Option<Arc<AudioCli
             .find(|e| {
                 e.name.eq_ignore_ascii_case(&backslash)
                     || e.name.eq_ignore_ascii_case(&format!("{backslash}.wav"))
-                    || e.name
-                        .rsplit(['\\', '/'])
-                        .next()
-                        .is_some_and(|base| {
-                            base.eq_ignore_ascii_case(&backslash)
-                                || base.eq_ignore_ascii_case(&format!("{backslash}.wav"))
-                        })
+                    || e.name.rsplit(['\\', '/']).next().is_some_and(|base| {
+                        base.eq_ignore_ascii_case(&backslash)
+                            || base.eq_ignore_ascii_case(&format!("{backslash}.wav"))
+                    })
             })
             .map(|e| e.name.clone());
         if let Some(entry) = found {
@@ -2716,7 +3981,10 @@ pub fn resolve_ape_sound_clip(data_dir: &str, path: &str) -> Option<Arc<AudioCli
     for rel in [
         format!("MUSIC/{stripped}"),
         format!("SOUND/{stripped}"),
-        format!("MUSIC/mp3/{}", stripped.rsplit('/').next().unwrap_or(stripped)),
+        format!(
+            "MUSIC/mp3/{}",
+            stripped.rsplit('/').next().unwrap_or(stripped)
+        ),
         stripped.to_string(),
     ] {
         if let Some(clip) = load_loose_audio(data_dir, &rel) {
@@ -2734,7 +4002,11 @@ fn load_apd_effect(data_dir: &str, apd_path: &str) -> Option<ApdFile> {
     } else {
         format!("{norm}.apd")
     };
-    let base = wanted.rsplit('\\').next().unwrap_or(&wanted).to_ascii_lowercase();
+    let base = wanted
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&wanted)
+        .to_ascii_lowercase();
     let entry = pa
         .entries()
         .iter()
@@ -2771,6 +4043,39 @@ pub fn entity_origin_by_name(bsp: &BspFile, name: &str) -> Option<Vec3> {
     None
 }
 
+/// Resolves a dialogue-camera entity reference (`cam_to_edictnumber hMid`,
+/// `SetFocus <name>`) to a world focus point (entity origin + chest
+/// height). A leading-`@` token (or bare token naming a string gamevar
+/// holding an entity/handle name, the `ai_grabentity` convention) is
+/// dereferenced through `ApeState` first; unresolved names fall back to
+/// the dialogue NPC origin.
+pub fn resolve_camera_entity(
+    bsp: &BspFile,
+    name: &str,
+    state: &anox_ape::ApeState,
+    fallback_origin: Option<Vec3>,
+) -> Option<Vec3> {
+    let trimmed = name.trim().trim_matches('"');
+    let lookup = if trimmed.starts_with('@') {
+        let resolved = state.get_string(trimmed);
+        if resolved.is_empty() {
+            trimmed.trim_start_matches('@')
+        } else {
+            resolved
+        }
+    } else {
+        let var_value = state.get_string(trimmed);
+        if var_value.is_empty() {
+            trimmed
+        } else {
+            var_value
+        }
+    };
+    entity_origin_by_name(bsp, lookup)
+        .or(fallback_origin)
+        .map(|o| o + Vec3::new(0.0, 0.0, 32.0))
+}
+
 /// Canonicalizes an APE party verb's short npc id (`boots`, `pal`, `rho`,
 /// ...) to its `PARTY_ROSTER` display name, or `None` when it names no
 /// playable party member.
@@ -2792,7 +4097,10 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
         ApeEngineAction::AddNpcToParty { name } => match canonical_party_name(name) {
             Some(canonical) => {
                 let added = swap_in_party_member(inventory, &canonical);
-                println!("ape-effect: add_npc_to_party {canonical} -> active party {:?}", inventory.active_party);
+                println!(
+                    "ape-effect: add_npc_to_party {canonical} -> active party {:?}",
+                    inventory.active_party
+                );
                 added
             }
             None => {
@@ -2802,15 +4110,26 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
         },
         ApeEngineAction::RemoveNpcFromParty { name } => match canonical_party_name(name) {
             Some(canonical) => {
-                if let Some(slot) = inventory.active_party.iter().position(|p| p.eq_ignore_ascii_case(&canonical)) {
+                if let Some(slot) = inventory
+                    .active_party
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&canonical))
+                {
                     let replacement = PARTY_ROSTER
                         .iter()
                         .find(|p| {
-                            !inventory.active_party.iter().any(|a| a.eq_ignore_ascii_case(p.name))
+                            !inventory
+                                .active_party
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(p.name))
                         })
                         .map(|p| p.name.to_string())
                         .unwrap_or_else(|| canonical.clone());
                     inventory.active_party[slot] = replacement;
+                    let active_id = inventory.active_party_id;
+                    inventory
+                        .parties
+                        .insert(active_id, inventory.active_party.to_vec());
                     println!(
                         "ape-effect: remove_npc_from_party {canonical} -> active party {:?}",
                         inventory.active_party
@@ -2824,7 +4143,11 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
         },
         ApeEngineAction::SetPartyLeader { name } => match canonical_party_name(name) {
             Some(canonical) => {
-                if let Some(slot) = inventory.active_party.iter().position(|p| p.eq_ignore_ascii_case(&canonical)) {
+                if let Some(slot) = inventory
+                    .active_party
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&canonical))
+                {
                     let leader = inventory.active_party[slot].clone();
                     let mut rest: Vec<String> = inventory
                         .active_party
@@ -2836,7 +4159,14 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
                         .collect();
                     rest.insert(0, leader);
                     inventory.active_party = [rest[0].clone(), rest[1].clone(), rest[2].clone()];
-                    println!("ape-effect: set_party_leader {canonical} -> active party {:?}", inventory.active_party);
+                    let active_id = inventory.active_party_id;
+                    inventory
+                        .parties
+                        .insert(active_id, inventory.active_party.to_vec());
+                    println!(
+                        "ape-effect: set_party_leader {canonical} -> active party {:?}",
+                        inventory.active_party
+                    );
                     true
                 } else {
                     false
@@ -2850,24 +4180,29 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
 
 /// Executes every engine action classified from one batch of APE effects
 /// (one dialogue start/advance/tick step) against live runtime state.
-/// Immediate actions (shop building, audio, party, doors, particles,
-/// echoes) apply now; `OpenShop` opens `runtime.shop_session` (the caller
-/// closes any active dialogue session in response); map/battle/cine/
-/// ambient actions are queued on `runtime` for the walking loop to execute
-/// once dialogue has closed. `dialogue_npc_origin` anchors `np` emitters
-/// whose target names no BSP entity. Unknown verbs are counted in
-/// `runtime.ignored_counts` and logged once per batch.
+/// Immediate actions (shop building, audio, party, doors, trains,
+/// dialogue camera, `LoadApe` file loading, particles, echoes) apply now;
+/// `OpenShop` opens `runtime.shop_session` (the caller closes any active
+/// dialogue session in response); map/battle/cine/ambient actions are
+/// queued on `runtime` for the walking loop to execute once dialogue has
+/// closed. `dialogue_npc_origin` anchors `np` emitters and unresolved
+/// camera-focus entities. `ape_state` resolves `@gamevar$` party-member
+/// tokens and receives query-verb (`check_party_size`/`get_party_order`)
+/// results. Unknown verbs are counted in `runtime.ignored_counts` and
+/// logged once per batch.
 #[allow(clippy::too_many_arguments)]
 pub fn process_ape_effects(
     effects: &[anox_ape::ApeEffect],
     runtime: &mut ApeEffectRuntime,
     bsp: &BspFile,
     doors: &mut [DoorState],
+    trains: &mut [TrainState],
     inventory: &mut PartyInventory,
     catalog: &HashMap<String, ShopCatalogItem>,
     audio: &AudioOutput,
     data_dir: &str,
     dialogue_npc_origin: Option<Vec3>,
+    ape_state: &mut anox_ape::ApeState,
 ) {
     let actions = classify_ape_effects(effects);
     let mut ignored_now: BTreeMap<String, u64> = BTreeMap::new();
@@ -2887,21 +4222,22 @@ pub fn process_ape_effects(
                 if let Some(def) = runtime.shops.shops.get_mut(&active) {
                     def.picture = Some(file.clone());
                 }
-                runtime.shop_picture_texture = AdatArchive::open(format!("{data_dir}/GRAPHICS.dat"))
-                    .ok()
-                    .and_then(|mut ga| {
-                        let entry = ga
-                            .entries()
-                            .iter()
-                            .find(|e| {
-                                e.name
-                                    .rsplit(['\\', '/'])
-                                    .next()
-                                    .is_some_and(|b| b.eq_ignore_ascii_case(file))
-                            })
-                            .map(|e| e.name.clone())?;
-                        load_archive_tex(&mut ga, &entry, None)
-                    });
+                runtime.shop_picture_texture =
+                    AdatArchive::open(format!("{data_dir}/GRAPHICS.dat"))
+                        .ok()
+                        .and_then(|mut ga| {
+                            let entry = ga
+                                .entries()
+                                .iter()
+                                .find(|e| {
+                                    e.name
+                                        .rsplit(['\\', '/'])
+                                        .next()
+                                        .is_some_and(|b| b.eq_ignore_ascii_case(file))
+                                })
+                                .map(|e| e.name.clone())?;
+                            load_archive_tex(&mut ga, &entry, None)
+                        });
             }
             ApeEngineAction::ShopSlogan { text } => {
                 let active = runtime.shops.active_name.clone().unwrap_or_default();
@@ -2909,54 +4245,57 @@ pub fn process_ape_effects(
                     def.slogan = text.clone();
                 }
             }
-            ApeEngineAction::OpenShop { return_flow, sell_only } => {
+            ApeEngineAction::OpenShop {
+                return_flow,
+                sell_only,
+            } => {
                 let shop_name = runtime
                     .shops
                     .active_shop()
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| "SHOP".to_string());
-                runtime.shop_session = Some(ShopSession::new(shop_name.clone(), *sell_only, *return_flow));
+                runtime.shop_session = Some(ShopSession::new(
+                    shop_name.clone(),
+                    *sell_only,
+                    *return_flow,
+                ));
                 println!(
                     "ape-effect: shop_start {shop_name:?} (sell_only={sell_only}, return_flow={return_flow:?})"
                 );
             }
-            ApeEngineAction::PlaySound { path } => {
-                match resolve_ape_sound_clip(data_dir, path) {
-                    Some(clip) => {
-                        audio.mixer().lock().unwrap().play_sfx(clip, 0.8, 0.0);
-                        println!("ape-effect: playsound {path}");
-                    }
-                    None => println!("ape-effect: playsound {path} (clip not resolved, skipped)"),
+            ApeEngineAction::PlaySound { path } => match resolve_ape_sound_clip(data_dir, path) {
+                Some(clip) => {
+                    audio.mixer().lock().unwrap().play_sfx(clip, 0.8, 0.0);
+                    println!("ape-effect: playsound {path}");
                 }
-            }
-            ApeEngineAction::LoopSound { path } => {
-                match resolve_ape_sound_clip(data_dir, path) {
-                    Some(clip) => {
-                        audio
-                            .mixer()
-                            .lock()
-                            .unwrap()
-                            .play_named_sfx(clip, 0.7, 0.0, true, path.clone());
-                        println!("ape-effect: loopsound {path}");
-                    }
-                    None => println!("ape-effect: loopsound {path} (clip not resolved, skipped)"),
+                None => println!("ape-effect: playsound {path} (clip not resolved, skipped)"),
+            },
+            ApeEngineAction::LoopSound { path } => match resolve_ape_sound_clip(data_dir, path) {
+                Some(clip) => {
+                    audio.mixer().lock().unwrap().play_named_sfx(
+                        clip,
+                        0.7,
+                        0.0,
+                        true,
+                        path.clone(),
+                    );
+                    println!("ape-effect: loopsound {path}");
                 }
-            }
+                None => println!("ape-effect: loopsound {path} (clip not resolved, skipped)"),
+            },
             ApeEngineAction::StopSound { path } => {
                 let stopped = audio.mixer().lock().unwrap().stop_sfx_named(path);
                 if stopped > 0 {
                     println!("ape-effect: stopsound {path} (stopped {stopped} voice(s))");
                 }
             }
-            ApeEngineAction::PlayMusic { path } => {
-                match resolve_ape_sound_clip(data_dir, path) {
-                    Some(clip) => {
-                        audio.mixer().lock().unwrap().play_music(clip, 0.45, true);
-                        println!("ape-effect: playlevelmusic {path}");
-                    }
-                    None => println!("ape-effect: playlevelmusic {path} (clip not resolved, skipped)"),
+            ApeEngineAction::PlayMusic { path } => match resolve_ape_sound_clip(data_dir, path) {
+                Some(clip) => {
+                    audio.mixer().lock().unwrap().play_music(clip, 0.45, true);
+                    println!("ape-effect: playlevelmusic {path}");
                 }
-            }
+                None => println!("ape-effect: playlevelmusic {path} (clip not resolved, skipped)"),
+            },
             ApeEngineAction::PauseMusic => {
                 audio.mixer().lock().unwrap().pause_music();
                 println!("ape-effect: pauselevelmusic");
@@ -2981,11 +4320,15 @@ pub fn process_ape_effects(
             }
             ApeEngineAction::PlayAmbient { script } => {
                 println!("ape-effect: playambient {script} (queued)");
-                runtime.pending_ambient_starts.push_back((script.clone(), false));
+                runtime
+                    .pending_ambient_starts
+                    .push_back((script.clone(), false));
             }
             ApeEngineAction::LoopAmbient { script } => {
                 println!("ape-effect: loopambient {script} (queued)");
-                runtime.pending_ambient_starts.push_back((script.clone(), true));
+                runtime
+                    .pending_ambient_starts
+                    .push_back((script.clone(), true));
             }
             ApeEngineAction::StopAmbient { script } => {
                 println!("ape-effect: stopambient {script}");
@@ -3000,12 +4343,23 @@ pub fn process_ape_effects(
                 runtime.pending_battle = Some(*number);
             }
             ApeEngineAction::FireTarget { name } => {
-                let fired = fire_door_target(doors, name);
-                println!("ape-effect: target {name} (fired {fired} door(s))");
+                // `Target` names a `trigger_elevator` (whose `"target"` is
+                // the train), a train directly, or a door's `targetname`.
+                // Retail APE pairs `PathTarget <corner>` immediately before
+                // the `Target` that fires the train, so trains consume the
+                // pending corner here (see `fire_train_target`).
+                if !fire_train_target(runtime, bsp, trains, name) {
+                    let fired = fire_door_target(doors, name);
+                    println!("ape-effect: target {name} (fired {fired} door(s))");
+                }
             }
             ApeEngineAction::PathTarget { name } => {
-                println!("ape-effect: pathtarget {name} (NPC pathing not implemented, skipped)");
-                runtime.ignore("pathtarget");
+                // Not NPC pathing: names the `path_corner` the next fired
+                // `func_train` travels to (see `TrainState` docs). Held
+                // until a `Target`/trigger fires a train, which copies
+                // retail's PathTarget-then-Target pairing.
+                println!("ape-effect: pathtarget {name} (pending for next fired train)");
+                runtime.pending_path_target = Some(name.clone());
             }
             ApeEngineAction::AddNpcToParty { .. }
             | ApeEngineAction::RemoveNpcFromParty { .. }
@@ -3048,28 +4402,168 @@ pub fn process_ape_effects(
                         println!("ape-effect: np {target} {apd} @ {origin:?}");
                     }
                     _ => {
-                        println!("ape-effect: np {target} {apd} (target/apd not resolved, skipped)");
+                        println!(
+                            "ape-effect: np {target} {apd} (target/apd not resolved, skipped)"
+                        );
                         runtime.ignore("np");
                     }
                 }
             }
             ApeEngineAction::KillParticles { target } => {
                 let before = runtime.particle_emitters.len();
-                runtime
-                    .particle_emitters
-                    .retain(|e| !e.target.eq_ignore_ascii_case(target.trim().trim_start_matches('@')));
+                runtime.particle_emitters.retain(|e| {
+                    !e.target
+                        .eq_ignore_ascii_case(target.trim().trim_start_matches('@'))
+                });
                 println!(
                     "ape-effect: npkill {target} (cleared {} emitter(s))",
                     before - runtime.particle_emitters.len()
                 );
             }
-            ApeEngineAction::LoadApe { name } => {
-                println!("ape-effect: loadape {name} (mini-game APE files not loaded, skipped)");
-                runtime.ignore("loadape");
-            }
+            ApeEngineAction::LoadApe { name } => match load_ape_file(data_dir, name) {
+                Some((key, file)) => {
+                    let (windows, switches) = (file.windows.len(), file.switches.len());
+                    runtime
+                        .loaded_apes
+                        .retain(|(k, _)| !k.eq_ignore_ascii_case(&key));
+                    runtime.loaded_apes.push((key.clone(), file));
+                    println!("ape-effect: loadape {name} -> loaded {key}.ape ({windows} windows, {switches} switches)");
+                }
+                None => {
+                    println!("ape-effect: loadape {name} (no matching .ape in GAMEFLOW.dat/BATTLE.dat, skipped)");
+                    runtime.ignore("loadape");
+                }
+            },
             ApeEngineAction::SetFocus { name } => {
-                println!("ape-effect: setfocus {name} (dialogue camera focus not implemented, skipped)");
-                runtime.ignore("setfocus");
+                let point = entity_origin_by_name(bsp, name)
+                    .or(dialogue_npc_origin)
+                    .map(|o| o + Vec3::new(0.0, 0.0, 32.0));
+                runtime.dialogue_camera.focus_name = Some(name.clone());
+                runtime.dialogue_camera.focus_point = point;
+                println!(
+                    "ape-effect: setfocus {name} -> {:?} (dialogue camera)",
+                    point
+                );
+            }
+            ApeEngineAction::CamFrom { point, entity } => {
+                runtime.dialogue_camera.from_point = point.or_else(|| {
+                    entity
+                        .as_deref()
+                        .and_then(|n| resolve_camera_entity(bsp, n, ape_state, dialogue_npc_origin))
+                });
+                runtime.dialogue_camera.from_name = entity.clone();
+                println!(
+                    "ape-effect: cam_from {:?} entity={entity:?} -> {:?}",
+                    point, runtime.dialogue_camera.from_point
+                );
+            }
+            ApeEngineAction::CamTo { point, entity } => {
+                runtime.dialogue_camera.to_point = point.or_else(|| {
+                    entity
+                        .as_deref()
+                        .and_then(|n| resolve_camera_entity(bsp, n, ape_state, dialogue_npc_origin))
+                });
+                runtime.dialogue_camera.to_name = entity.clone();
+                println!(
+                    "ape-effect: cam_to {:?} entity={entity:?} -> {:?}",
+                    point, runtime.dialogue_camera.to_point
+                );
+            }
+            ApeEngineAction::CamZip => {
+                runtime.dialogue_camera.zip = true;
+                println!("ape-effect: cam_zip (dialogue camera snaps)");
+            }
+            ApeEngineAction::CamRestore => {
+                runtime.dialogue_camera.clear();
+                println!("ape-effect: cam_restore (dialogue camera restored)");
+            }
+            ApeEngineAction::CamSet { var, value } => {
+                runtime.dialogue_camera.set_var(var, value);
+                println!("ape-effect: cam_set {var}={value}");
+            }
+            ApeEngineAction::CreateParty { id, members } => {
+                if set_party_roster(inventory, ape_state, *id, members) {
+                    println!(
+                        "ape-effect: create_party {id} -> {:?}",
+                        inventory.parties.get(id)
+                    );
+                } else {
+                    println!("ape-effect: create_party {id} (no resolvable members in {members:?}, skipped)");
+                    runtime.ignore("create_party");
+                }
+            }
+            ApeEngineAction::SetPartyMembers { id, members } => {
+                if set_party_roster(inventory, ape_state, *id, members) {
+                    println!(
+                        "ape-effect: set_party_members {id} -> {:?} (active={:?})",
+                        inventory.parties.get(id),
+                        inventory.active_party
+                    );
+                } else {
+                    println!("ape-effect: set_party_members {id} (no resolvable members in {members:?}, skipped)");
+                    runtime.ignore("set_party_members");
+                }
+            }
+            ApeEngineAction::ActivateParty { id, var } => {
+                let resolved = id.or_else(|| var.as_deref().map(|v| ape_state.get_float(v) as u32));
+                match resolved {
+                    Some(pid) => {
+                        let ok = activate_party_by_id(inventory, pid);
+                        println!(
+                            "ape-effect: activate_party {pid} -> active {:?} (known={ok})",
+                            inventory.active_party
+                        );
+                    }
+                    None => {
+                        println!("ape-effect: activate_party {var:?} (unresolvable, skipped)");
+                        runtime.ignore("activate_party");
+                    }
+                }
+            }
+            ApeEngineAction::OperateOnParty { id } => {
+                let ok = activate_party_by_id(inventory, *id);
+                println!(
+                    "ape-effect: operate_on_party {id} -> active {:?} (known={ok})",
+                    inventory.active_party
+                );
+            }
+            ApeEngineAction::MovePartyToPoint { id, point } => {
+                inventory.party_positions.insert(*id, *point);
+                println!("ape-effect: move_party_to_point {id} -> {point:?} (recorded; no follower models in walking mode)");
+            }
+            ApeEngineAction::CheckPartySize { var } => {
+                let size = inventory.active_party.len() as f32;
+                ape_state.set_float(var, size);
+                println!("ape-effect: check_party_size @{var} = {size}");
+            }
+            ApeEngineAction::GetPartyOrder { vars } => {
+                for (i, var) in vars.iter().enumerate() {
+                    if let Some(name) = inventory.active_party.get(i) {
+                        ape_state.set_string(var, &name.to_ascii_lowercase());
+                    }
+                }
+                println!(
+                    "ape-effect: get_party_order -> {:?} (vars {vars:?})",
+                    inventory.active_party
+                );
+            }
+            ApeEngineAction::PlayMusicSeg { segment } => {
+                println!("ape-effect: playmusicseg {segment:?} (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
+                runtime.ignore("playmusicseg");
+            }
+            ApeEngineAction::LoadMusicSeg { segment } => {
+                println!("ape-effect: loadmusicseg {segment:?} (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
+                runtime.ignore("loadmusicseg");
+            }
+            ApeEngineAction::StopMusicSeg => {
+                println!("ape-effect: stopmusicseg (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
+                runtime.ignore("stopmusicseg");
+            }
+            ApeEngineAction::SetMusicDir { dir } => {
+                println!(
+                    "ape-effect: setmusicdir {dir} (Miles music directory not modeled, skipped)"
+                );
+                runtime.ignore("setmusicdir");
             }
             ApeEngineAction::Echo { text } => println!("ape-echo: {text}"),
             ApeEngineAction::Ignored { verb } => {
@@ -3102,7 +4596,14 @@ pub fn resolve_battlestart_bed(encounters: &[String], number: i64) -> Option<Str
             .unwrap_or(entry)
             .trim_end_matches(".bed")
             .trim_end_matches(".BED");
-        let digits: String = stem.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>().chars().rev().collect();
+        let digits: String = stem
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         digits.parse::<i64>().ok()
     };
     if let Some(bed) = encounters.iter().find(|e| suffix(e) == Some(number)) {
@@ -3120,15 +4621,70 @@ pub fn resolve_battlestart_bed(encounters: &[String], number: i64) -> Option<Str
 pub fn cine_script_for_name(data_dir: &str, script_name: &str) -> Option<String> {
     let archive = AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).ok()?;
     let wanted = script_name.trim().to_ascii_lowercase();
-    let wanted_s = if wanted.ends_with(".s") { wanted.clone() } else { format!("{wanted}.s") };
+    let wanted_s = if wanted.ends_with(".s") {
+        wanted.clone()
+    } else {
+        format!("{wanted}.s")
+    };
     archive
         .entries()
         .iter()
         .find(|e| {
-            let base = e.name.rsplit(['\\', '/']).next().unwrap_or(&e.name).to_ascii_lowercase();
+            let base = e
+                .name
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&e.name)
+                .to_ascii_lowercase();
             base == wanted || base == wanted_s
         })
         .map(|e| e.name.clone())
+}
+
+/// Loads a `LoadApe`-named secondary APE file (Milestone 29: retail
+/// arguments are bare basenames without `.ape` - `sendernet`,
+/// `countdownClock`, `bugaboo`, `ox`, `pooper`, `levpanel`, `biggun`,
+/// `zong2`, `ac`, `rndgame` - 11 distinct across 29 corpus call sites),
+/// searching `GAMEFLOW.dat` first, then `BATTLE.dat`, by entry basename
+/// (case-insensitive). Returns `(lowercase basename without extension,
+/// parsed file)`.
+pub fn load_ape_file(data_dir: &str, name: &str) -> Option<(String, ApeFile)> {
+    let wanted = name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name.trim())
+        .trim_end_matches(".ape")
+        .trim_end_matches(".APE")
+        .to_ascii_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    for archive_name in ["GAMEFLOW.dat", "BATTLE.dat"] {
+        let Ok(mut archive) = AdatArchive::open(format!("{data_dir}/{archive_name}")) else {
+            continue;
+        };
+        let entry = archive
+            .entries()
+            .iter()
+            .find(|e| {
+                e.name.rsplit(['\\', '/']).next().is_some_and(|base| {
+                    base.trim_end_matches(".ape")
+                        .trim_end_matches(".APE")
+                        .eq_ignore_ascii_case(&wanted)
+                })
+            })
+            .map(|e| e.name.clone());
+        if let Some(entry) = entry {
+            if let Ok(bytes) = archive.extract(&entry) {
+                if let Ok(file) = ApeFile::parse(&bytes) {
+                    return Some((wanted, file));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Minimal seeded PRNG for battle loot rolls (`DropEntry::Money` ranges and
@@ -3267,6 +4823,16 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
         save.inventory.credits,
         save.inventory.active_party.join(";"),
     );
+    contents.push_str(&format!(
+        "active_party_id={}\noperating_party_id={}\n",
+        save.inventory.active_party_id, save.inventory.operating_party_id
+    ));
+    for (id, members) in &save.inventory.parties {
+        contents.push_str(&format!("party_roster={id}|{}\n", members.join(";")));
+    }
+    for (id, pos) in &save.inventory.party_positions {
+        contents.push_str(&format!("party_pos={id}|{},{},{}\n", pos.x, pos.y, pos.z));
+    }
     for (name, qty) in &save.inventory.items {
         contents.push_str(&format!("item={name}|{qty}\n"));
     }
@@ -3327,6 +4893,35 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
                     inventory.active_party = arr;
                 }
             }
+            "active_party_id" => inventory.active_party_id = value.parse().unwrap_or(0),
+            "operating_party_id" => inventory.operating_party_id = value.parse().unwrap_or(0),
+            "party_roster" => {
+                if let Some((id, members)) = value.split_once('|') {
+                    if let Ok(id) = id.parse::<u32>() {
+                        inventory.parties.insert(
+                            id,
+                            members
+                                .split(';')
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            "party_pos" => {
+                if let Some((id, coords)) = value.split_once('|') {
+                    let parts: Vec<f32> =
+                        coords.split(',').filter_map(|c| c.parse().ok()).collect();
+                    if parts.len() == 3 {
+                        if let Ok(id) = id.parse::<u32>() {
+                            inventory
+                                .party_positions
+                                .insert(id, Vec3::new(parts[0], parts[1], parts[2]));
+                        }
+                    }
+                }
+            }
             "item" => {
                 if let Some((name, qty)) = value.rsplit_once('|') {
                     if let Ok(qty) = qty.parse::<u32>() {
@@ -3360,6 +4955,12 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
             }
             _ => {}
         }
+    }
+    if !text.contains("party_roster=") {
+        let active_id = inventory.active_party_id;
+        inventory
+            .parties
+            .insert(active_id, inventory.active_party.to_vec());
     }
     if quest_log.active.is_empty() {
         quest_log.active.extend(quest_log.current.iter().cloned());
@@ -3407,6 +5008,7 @@ pub fn run_from_args() {
     let mut populate = false;
     let mut flythrough = false;
     let mut door_demo = false;
+    let mut train_demo = false;
     let mut save_demo = false;
     let mut encounter_demo = false;
     let mut loot_demo = false;
@@ -3434,6 +5036,7 @@ pub fn run_from_args() {
             "--populate" => populate = true,
             "--flythrough" => flythrough = true,
             "--door-demo" => door_demo = true,
+            "--train-demo" => train_demo = true,
             "--save-demo" => save_demo = true,
             "--encounter-demo" => encounter_demo = true,
             "--loot-demo" => loot_demo = true,
@@ -3474,7 +5077,9 @@ pub fn run_from_args() {
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
     let map_name = map_name.unwrap_or_else(|| {
-        if is_battle
+        if train_demo {
+            "bricksb.bsp"
+        } else if is_battle
             || is_cine
             || encounter_demo
             || loot_demo
@@ -3498,6 +5103,7 @@ pub fn run_from_args() {
         || intro_demo
         || progress_demo
         || shop_demo
+        || train_demo
     {
         populate = true;
     }
@@ -3598,9 +5204,13 @@ pub fn run_from_args() {
             scene, hud, menu_data, renderer, window, event_loop, &out_dir,
         );
     } else if shop_demo {
-        run_shop_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_shop_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if dialogue_demo {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
+    } else if train_demo {
+        run_train_demo(scene, renderer, window, event_loop, &data_dir, &out_dir);
     } else if door_demo {
         run_door_demo(scene, renderer, window, event_loop, &out_dir);
     } else if save_demo {
@@ -3881,6 +5491,177 @@ fn run_door_demo(
                         scene.doors[door_idx].open_fraction
                     );
                     elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        })
+        .expect("event loop");
+}
+
+/// Scripted live-window train verification (`--train-demo`, Milestone 29):
+/// on populated `bricksb.bsp`, executes the retail APE pair
+/// `PathTarget corner4` + `Target docktrigger` (the same pair
+/// `bricksb.ape` switch `111104` runs) through `process_ape_effects`,
+/// advances the `dockelevator` `func_train` to the `corner4` stop (top of
+/// the dock shaft, +1792 units), and screenshots before/after from the
+/// same vantage via the headless doors renderer. Asserts the train
+/// actually arrived at the corner4 delta.
+#[allow(clippy::too_many_arguments)]
+fn run_train_demo(
+    mut scene: Scene,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let train_idx = scene
+        .trains
+        .iter()
+        .position(|t| t.targetname.as_deref() == Some("dockelevator"))
+        .expect("bricksb.bsp should have a dockelevator func_train");
+    let train = &scene.trains[train_idx];
+    // Frame the *raised* platform at the top of the shaft (corner4 sits
+    // +1792 above rest in bricksb), from far enough back to show the
+    // platform within its shaft rather than filling the frame.
+    let elevator_center = (train.closed_mins + train.closed_maxs) * 0.5 + Vec3::new(0.0, 0.0, 1850.0);
+    let eye = find_vantage(&scene.bsp, elevator_center, 1500.0)
+        .expect("find_vantage should locate an open camera spot near the dock elevator");
+    let look_dir = (elevator_center - eye).normalize();
+    println!(
+        "train-demo: dockelevator model_idx={} speed={} stops={:?} rest_mins={:?} eye={eye:?}",
+        train.model_idx,
+        train.speed,
+        train
+            .stops
+            .iter()
+            .map(|s| (s.name.clone(), s.delta))
+            .collect::<Vec<_>>(),
+        train.rest_mins
+    );
+
+    // Before shot: platform at rest, same camera as the after shot.
+    {
+        let aspect0 = renderer.aspect();
+        let proj0 = Mat4::perspective_rh(75f32.to_radians(), aspect0, 1.0, 8000.0);
+        let view0 = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+        let img0 = render_headless_models_with_sky_and_doors(
+            &scene.map_mesh,
+            &scene.map_textures,
+            &scene.models,
+            scene.skybox.as_ref().map(|s| (s, eye)),
+            &[],
+            proj0 * view0,
+            WIDTH,
+            HEIGHT,
+        );
+        let path0 = format!("{out_dir}/29-train-elevator-rest.png");
+        image::save_buffer(&path0, &img0.rgba, img0.width, img0.height, image::ColorType::Rgba8)
+            .unwrap_or_else(|e| panic!("writing {path0}: {e}"));
+        println!("train-demo: wrote {path0} (dockelevator at rest)");
+    }
+
+    // Execute the retail PathTarget+Target pair through the real APE
+    // effect pipeline (pending corner consumed by the fired train).
+    let audio = AudioOutput::start(false);
+    let mut runtime = ApeEffectRuntime::default();
+    let mut inventory = PartyInventory::default();
+    let mut ape_state = anox_ape::ApeState::new();
+    let catalog = HashMap::new();
+    process_ape_effects(
+        &[
+            anox_ape::ApeEffect::PathTarget("corner4".to_string()),
+            anox_ape::ApeEffect::Target("docktrigger".to_string()),
+        ],
+        &mut runtime,
+        &scene.bsp,
+        &mut scene.doors,
+        &mut scene.trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        data_dir,
+        None,
+        &mut ape_state,
+    );
+    assert!(
+        scene.trains[train_idx].moving,
+        "dockelevator should be travelling after PathTarget+Target"
+    );
+    let dest_delta = scene.trains[train_idx].stops[scene.trains[train_idx].dest_stop].delta;
+    let dest_name = scene.trains[train_idx].stops[scene.trains[train_idx].dest_stop]
+        .name
+        .clone();
+    assert_eq!(dest_name.as_deref(), Some("corner4"), "train dest should be corner4");
+
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
+    let out_dir = out_dir.to_string();
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+    let mut saved_after = false;
+    let mut ticks = 0u32;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                ticks += 1;
+                update_trains(&mut scene.trains, VIRTUAL_DT);
+                sync_train_solids(&mut scene.solids, &scene.trains);
+                let xforms = combined_submodel_transforms(&scene.doors, &scene.trains);
+                let view = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
+                let view_proj = proj * view;
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let size = window.inner_size();
+                            renderer.resize(size.width, size.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+                let arrived = scene.trains[train_idx].current_offset.distance(dest_delta) < 0.01
+                    && !scene.trains[train_idx].moving;
+                if arrived && !saved_after {
+                    assert_eq!(
+                        scene.trains[train_idx].current_stop,
+                        scene.trains[train_idx].dest_stop,
+                        "train should have arrived at its corner4 stop"
+                    );
+                    let img = render_headless_models_with_sky_and_doors(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &xforms,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/29-train-elevator-top.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "train-demo: wrote {path} (dockelevator at corner4 delta={dest_delta:?}, ticks={ticks})"
+                    );
+                    saved_after = true;
+                    elwt.exit();
+                } else if ticks > 20 * 60 {
+                    panic!(
+                        "train-demo: dockelevator never arrived at corner4 (offset={:?} dest={dest_delta:?} moving={})",
+                        scene.trains[train_idx].current_offset,
+                        scene.trains[train_idx].moving
+                    );
                 } else {
                     window.request_redraw();
                 }
@@ -4665,7 +6446,12 @@ fn walking_load_map(
     let new_scene = load_scene(data_dir, map_name, populate);
     let (spawn_origin, _spawn_angle) =
         find_spawn_point(&new_scene.bsp, spawn_target).unwrap_or((Vec3::ZERO, 0.0));
-    *eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
+    *eye = drop_to_floor(
+        &new_scene.bsp,
+        &new_scene.solids,
+        &new_scene.doors,
+        spawn_origin + Vec3::new(0.0, 0.0, 40.0),
+    );
     *vertical_vel = 0.0;
     monster_defeated.clear();
     runtime.clear_map_scoped();
@@ -4682,6 +6468,25 @@ fn walking_load_map(
     );
     *scene = new_scene;
     apply_map_transition_ape(scene.gameflow_ape.as_ref(), quest_log, inventory, ape_state);
+    // Milestone 29: run the new map's worldspawn entry switch
+    // (whitelisted effects only - trains, LoadApe, ambient, music, cam)
+    // through the same effect queue dialogue uses.
+    if let (Some(ape), Some(entry_switch)) =
+        (scene.gameflow_ape.as_ref(), map_entry_switch_id(&scene.bsp))
+    {
+        sync_ape_state_from_inventory(inventory, ape_state);
+        let effects = collect_map_entry_effects(ape, entry_switch, ape_state);
+        if !effects.is_empty() {
+            println!(
+                "walking: map-entry switch {entry_switch} queued {} effect(s) for {}",
+                effects.len(),
+                scene.map_name
+            );
+            runtime.entry_effects.extend(effects);
+        }
+        sync_ape_quest_state(quest_log, ape_state);
+        sync_ape_inventory_state(inventory, ape_state);
+    }
 }
 
 /// Starts one queued ambient Cinemachronox script in the walking map:
@@ -4716,8 +6521,16 @@ pub fn start_ambient_script(
         ))
         .expect("create live renderer for ambient script"),
     );
-    println!("ape-effect: ambient {} started (looping={looping})", state.script_name);
-    runtime.ambients.push(AmbientScript { script_name: entry, state, elapsed: 0.0, looping });
+    println!(
+        "ape-effect: ambient {} started (looping={looping})",
+        state.script_name
+    );
+    runtime.ambients.push(AmbientScript {
+        script_name: entry,
+        state,
+        elapsed: 0.0,
+        looping,
+    });
     true
 }
 
@@ -4734,9 +6547,17 @@ pub fn stop_ambient_scripts(
     script: &str,
 ) {
     let wanted = script.trim().to_ascii_lowercase();
-    let wanted_s = if wanted.ends_with(".s") { wanted.clone() } else { format!("{wanted}.s") };
+    let wanted_s = if wanted.ends_with(".s") {
+        wanted.clone()
+    } else {
+        format!("{wanted}.s")
+    };
     let matches = |name: &str| {
-        let base = name.rsplit(['\\', '/']).next().unwrap_or(name).to_ascii_lowercase();
+        let base = name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(name)
+            .to_ascii_lowercase();
         base == wanted || base == wanted_s
     };
     let mut kept: Vec<AmbientScript> = Vec::new();
@@ -4796,14 +6617,22 @@ pub fn update_ambient_scripts(
     let mut instances: Vec<ParticleInstance> = Vec::new();
     for ambient in &mut runtime.ambients {
         let duration = ambient.state.duration.max(0.001);
-        let t = if ambient.looping { ambient.elapsed % duration } else { ambient.elapsed };
+        let t = if ambient.looping {
+            ambient.elapsed % duration
+        } else {
+            ambient.elapsed
+        };
         let (mut particles, _) = cine_sample_actors(scene, &mut ambient.state, renderer, t);
         instances.append(&mut particles);
     }
     for emitter in &mut runtime.particle_emitters {
         emitter.elapsed += dt;
         let fx_t = (emitter.elapsed % 2.4).max(0.15);
-        instances.extend(emitter.apd.sample_particles(emitter.origin.to_array(), fx_t, emitter.seed));
+        instances.extend(emitter.apd.sample_particles(
+            emitter.origin.to_array(),
+            fx_t,
+            emitter.seed,
+        ));
     }
 
     if instances.is_empty() {
@@ -4812,7 +6641,13 @@ pub fn update_ambient_scripts(
         }
         return;
     }
-    let batches = build_particle_batches(&instances, runtime.particles_archive.as_mut(), eye, cam_right, cam_up);
+    let batches = build_particle_batches(
+        &instances,
+        runtime.particles_archive.as_mut(),
+        eye,
+        cam_right,
+        cam_up,
+    );
     renderer.set_particles(&batches);
 }
 
@@ -4908,6 +6743,27 @@ fn run_walking(
     let mut effect_runtime = ApeEffectRuntime::default();
     let shop_catalog = load_shop_catalog(&data_dir);
     let mut pending_ape_effects: Vec<anox_ape::ApeEffect> = Vec::new();
+    // Milestone 29: initial map's worldspawn entry switch (fresh sessions
+    // only, mirroring the intro-cutscene condition below).
+    if initial_load.is_none() {
+        if let (Some(ape), Some(entry_switch)) =
+            (scene.gameflow_ape.as_ref(), map_entry_switch_id(&scene.bsp))
+        {
+            sync_ape_state_from_inventory(&inventory, &mut ape_state);
+            let effects = collect_map_entry_effects(ape, entry_switch, &mut ape_state);
+            if !effects.is_empty() {
+                println!(
+                    "walking: map-entry switch {entry_switch} queued {} effect(s) for {}",
+                    effects.len(),
+                    scene.map_name
+                );
+                pending_ape_effects.extend(effects);
+            }
+            sync_ape_quest_state(&mut quest_log, &mut ape_state);
+            sync_ape_inventory_state(&mut inventory, &ape_state);
+        }
+    }
+    let mut elevator_inside: HashSet<usize> = HashSet::new();
     let mut last_ui_key: UiStateKey = (None, None, None, None, (0, 0));
     const MOUSE_SENS: f32 = 0.0025;
     // `Option` so the map-transition sites below (`trigger_changelevel`
@@ -5051,10 +6907,11 @@ fn run_walking(
                                 let closed = effect_runtime.shop_session.take().expect("shop open");
                                 println!("shop: closed {} (credits={})", closed.shop_name, inventory.credits);
                                 if let Some(flow) = closed.return_flow {
-                                    if let Some(ape) = scene.gameflow_ape.as_ref() {
+                                    let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                                    if !files.is_empty() {
                                         sync_ape_state_from_inventory(&inventory, &mut ape_state);
-                                        let (next, effects) = start_ape_dialogue(
-                                            ape,
+                                        let (next, effects) = start_ape_dialogue_multi(
+                                            &files,
                                             closed.npc_index,
                                             Some(flow),
                                             &[],
@@ -5062,6 +6919,12 @@ fn run_walking(
                                         );
                                         pending_ape_effects.extend(effects);
                                         ape_dialogue = next;
+                                        if let Some(session) = ape_dialogue.as_ref() {
+                                            if let Some(cam) = session.cam.clone() {
+                                                let npc_origin = scene.npcs.get(session.npc_index).map(|n| n.origin);
+                                                apply_window_cam(&mut effect_runtime.dialogue_camera, &cam, &scene.bsp, npc_origin, &ape_state);
+                                            }
+                                        }
                                         sync_ape_quest_state(&mut quest_log, &mut ape_state);
                                         sync_ape_inventory_state(&mut inventory, &ape_state);
                                     }
@@ -5150,11 +7013,18 @@ fn run_walking(
                     KeyCode::KeyE | KeyCode::Enter if pressed && !repeat => {
                         if let Some(session) = ape_dialogue.take() {
                             let select_choice = !session.active.choices.is_empty();
-                            if let Some(ape) = scene.gameflow_ape.as_ref() {
+                            let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                            if !files.is_empty() {
                                 sync_ape_state_from_inventory(&inventory, &mut ape_state);
-                                let (next, effects) = advance_ape_dialogue(ape, session, select_choice, &mut ape_state);
+                                let (next, effects) = advance_ape_dialogue_multi(&files, session, select_choice, &mut ape_state);
                                 pending_ape_effects.extend(effects);
                                 ape_dialogue = next;
+                                if let Some(session) = ape_dialogue.as_ref() {
+                                    if let Some(cam) = session.cam.clone() {
+                                        let npc_origin = scene.npcs.get(session.npc_index).map(|n| n.origin);
+                                        apply_window_cam(&mut effect_runtime.dialogue_camera, &cam, &scene.bsp, npc_origin, &ape_state);
+                                    }
+                                }
                                 sync_ape_quest_state(&mut quest_log, &mut ape_state);
                                 sync_ape_inventory_state(&mut inventory, &ape_state);
                             }
@@ -5169,22 +7039,36 @@ fn run_walking(
                             last_ui_key = (None, None, None, None, (0, 0));
                         } else if let Some(npc_i) = nearest_npc(&scene.npcs, eye, 155.0) {
                             sync_ape_state_from_inventory(&inventory, &mut ape_state);
-                            let started = scene.gameflow_ape.as_ref().and_then(|ape| {
-                                let npc = scene.npcs.get(npc_i)?;
-                                if npc.dialogue_entry.is_none() && npc.dialogue_windows.is_empty() {
-                                    return None;
+                            let started = match scene.npcs.get(npc_i) {
+                                Some(npc)
+                                    if npc.dialogue_entry.is_some()
+                                        || npc.sequence_flow.is_some()
+                                        || !npc.dialogue_windows.is_empty() =>
+                                {
+                                    let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                                    if files.is_empty() {
+                                        None
+                                    } else {
+                                        Some(start_ape_dialogue_multi(
+                                            &files,
+                                            npc_i,
+                                            npc.dialogue_entry.or(npc.sequence_flow),
+                                            &npc.dialogue_windows,
+                                            &mut ape_state,
+                                        ))
+                                    }
                                 }
-                                Some(start_ape_dialogue(
-                                    ape,
-                                    npc_i,
-                                    npc.dialogue_entry,
-                                    &npc.dialogue_windows,
-                                    &mut ape_state,
-                                ))
-                            });
+                                _ => None,
+                            };
                             if let Some((session, effects)) = started {
                                 pending_ape_effects.extend(effects);
                                 ape_dialogue = session;
+                                if let Some(session) = ape_dialogue.as_ref() {
+                                    if let Some(cam) = session.cam.clone() {
+                                        let npc_origin = scene.npcs.get(session.npc_index).map(|n| n.origin);
+                                        apply_window_cam(&mut effect_runtime.dialogue_camera, &cam, &scene.bsp, npc_origin, &ape_state);
+                                    }
+                                }
                                 sync_ape_quest_state(&mut quest_log, &mut ape_state);
                                 sync_ape_inventory_state(&mut inventory, &ape_state);
                             } else if scene.npcs.get(npc_i).is_some() {
@@ -5266,7 +7150,7 @@ fn run_walking(
                 }
             }
             Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
-                if cursor_grabbed && !menu_open {
+                if cursor_grabbed && !menu_open && !effect_runtime.dialogue_camera.is_active() {
                     yaw -= delta.0 as f32 * MOUSE_SENS;
                     pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
                 }
@@ -5352,18 +7236,33 @@ fn run_walking(
                         cine_render(&mut scene, cstate, renderer.as_mut().unwrap(), &hud, &window, cutscene_t, false);
                     }
                 } else {
-                    if let (Some(ape), Some(session)) = (scene.gameflow_ape.as_ref(), ape_dialogue.take()) {
-                        let previous = session.active.clone();
-                        sync_ape_state_from_inventory(&inventory, &mut ape_state);
-                        let (next, effects) = tick_ape_dialogue(ape, session, &mut ape_state);
-                        pending_ape_effects.extend(effects);
-                        let changed = next.as_ref().is_none_or(|session| session.active != previous);
-                        ape_dialogue = next;
-                        sync_ape_quest_state(&mut quest_log, &mut ape_state);
-                        sync_ape_inventory_state(&mut inventory, &ape_state);
-                        if changed {
-                            last_ui_key = (None, None, None, None, (0, 0));
+                    if let Some(session) = ape_dialogue.take() {
+                        let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                        if !files.is_empty() {
+                            let previous = session.active.clone();
+                            sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                            let (next, effects) = tick_ape_dialogue_multi(&files, session, &mut ape_state);
+                            pending_ape_effects.extend(effects);
+                            let changed = next.as_ref().is_none_or(|session| session.active != previous);
+                            ape_dialogue = next;
+                            if changed {
+                                if let Some(session) = ape_dialogue.as_ref() {
+                                    if let Some(cam) = session.cam.clone() {
+                                        let npc_origin = scene.npcs.get(session.npc_index).map(|n| n.origin);
+                                        apply_window_cam(&mut effect_runtime.dialogue_camera, &cam, &scene.bsp, npc_origin, &ape_state);
+                                    }
+                                }
+                            }
+                            sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                            sync_ape_inventory_state(&mut inventory, &ape_state);
+                            if changed {
+                                last_ui_key = (None, None, None, None, (0, 0));
+                            }
                         }
+                    }
+                    pending_ape_effects.extend(std::mem::take(&mut effect_runtime.entry_effects));
+                    if ape_dialogue.is_none() && active_dialogue.is_none() && effect_runtime.shop_session.is_none() {
+                        effect_runtime.dialogue_camera.clear();
                     }
                     if !pending_ape_effects.is_empty() {
                         let effects = std::mem::take(&mut pending_ape_effects);
@@ -5376,11 +7275,13 @@ fn run_walking(
                             &mut effect_runtime,
                             &scene.bsp,
                             &mut scene.doors,
+                            &mut scene.trains,
                             &mut inventory,
                             &shop_catalog,
                             &audio,
                             &data_dir,
                             npc_origin,
+                            &mut ape_state,
                         );
                         if effect_runtime.shop_session.is_some() {
                             if let Some(session) = effect_runtime.shop_session.as_mut() {
@@ -5419,6 +7320,47 @@ fn run_walking(
                     let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
 
                     update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
+                    // Milestone 29 trains: advance `func_train` movers,
+                    // fire arrival `sequence` switches (temple buttons),
+                    // edge-trigger `trigger_elevator` proximity, and keep
+                    // train collision solids synced to the live offsets.
+                    let arrived_seqs: Vec<String> = {
+                        let arrived = update_trains(&mut scene.trains, dt);
+                        arrived
+                            .iter()
+                            .filter_map(|&i| scene.trains.get(i).and_then(|t| t.sequence.clone()))
+                            .collect()
+                    };
+                    for seq in &arrived_seqs {
+                        if let (Some(ape), Some(flow_id)) = (
+                            scene.gameflow_ape.as_ref(),
+                            anox_ape::parse_flow_id(seq),
+                        ) {
+                            if ape.switch(flow_id).is_some() {
+                                sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                                let res = ape.execute_switch(flow_id, &mut ape_state);
+                                pending_ape_effects.extend(res.effects);
+                                sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                                sync_ape_inventory_state(&mut inventory, &ape_state);
+                            }
+                        }
+                    }
+                    sync_train_solids(&mut scene.solids, &scene.trains);
+                    if !dialogue_active && !menu_open {
+                        let mut fired_triggers: Vec<String> = Vec::new();
+                        for (i, trig) in scene.elevator_triggers.iter().enumerate() {
+                            let near = eye.distance(trig.origin) < ELEVATOR_TRIGGER_RADIUS;
+                            if near && !elevator_inside.contains(&i) {
+                                elevator_inside.insert(i);
+                                fired_triggers.push(trig.targetname.clone());
+                            } else if !near {
+                                elevator_inside.remove(&i);
+                            }
+                        }
+                        for name in &fired_triggers {
+                            fire_train_target(&mut effect_runtime, &scene.bsp, &mut scene.trains, name);
+                        }
+                    }
                     let (new_eye, new_vz, _grounded) =
                         step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
                     eye = new_eye;
@@ -5662,26 +7604,37 @@ fn run_walking(
                             last_ui_key = ui_key;
                         }
 
-                        let view = Mat4::look_at_rh(eye, eye + forward_look, Vec3::Z);
+                        // Milestone 29 dialogue camera: while `SetFocus`/
+                        // `cam_*`/window-cam state is active, the render
+                        // eye eases to `cam_from` and aims at the target;
+                        // the player eye/yaw underneath are untouched.
+                        let fallback_point = ape_dialogue
+                            .as_ref()
+                            .and_then(|s| scene.npcs.get(s.npc_index))
+                            .map(|n| n.origin + Vec3::new(0.0, 0.0, 32.0));
+                        let (render_eye, render_look) = effect_runtime
+                            .dialogue_camera
+                            .frame(eye, forward_look, fallback_point, dt);
+                        let view = Mat4::look_at_rh(render_eye, render_eye + render_look, Vec3::Z);
                         let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
                         let view_proj = proj * view;
 
-                        let cam_right = forward_look.cross(Vec3::Z).normalize_or_zero();
-                        let cam_up = cam_right.cross(forward_look).normalize_or_zero();
+                        let cam_right = render_look.cross(Vec3::Z).normalize_or_zero();
+                        let cam_up = cam_right.cross(render_look).normalize_or_zero();
                         update_ambient_scripts(
                             &mut effect_runtime,
                             &mut scene,
                             renderer.as_mut().unwrap(),
                             &data_dir,
-                            eye,
+                            render_eye,
                             cam_right,
                             cam_up,
                             dt,
                         );
 
-                        let d_xforms = door_transforms(&scene.doors);
-                        let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                        match renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                        let d_xforms = combined_submodel_transforms(&scene.doors, &scene.trains);
+                        let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, render_eye);
+                        match renderer.as_mut().unwrap().render_with_doors(view_proj, render_eye, Some(&visible), &d_xforms) {
                             Ok(_) => {}
                             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                                 let size = window.inner_size();
@@ -8245,25 +10198,40 @@ fn run_shop_demo(
         .get("healgrease")
         .expect("OBJECTS.dat catalog should contain HealGrease");
     assert_eq!(heal_grease.buy_value, 12, "HealGrease real buy_value");
-    assert_eq!(heal_grease.sell_value, None, "HealGrease ships no sell_value");
-    assert_eq!(heal_grease.sell_price(), 6, "documented half-buy sell fallback");
+    assert_eq!(
+        heal_grease.sell_value, None,
+        "HealGrease ships no sell_value"
+    );
+    assert_eq!(
+        heal_grease.sell_price(),
+        6,
+        "documented half-buy sell fallback"
+    );
 
-    let mut inventory = PartyInventory { credits: 5000, ..Default::default() };
+    let mut inventory = PartyInventory {
+        credits: 5000,
+        ..Default::default()
+    };
     let audio = AudioOutput::start(false);
     let mut runtime = ApeEffectRuntime::default();
     let mut ape_state = anox_ape::ApeState::new();
-    let ape = scene.gameflow_ape.as_ref().expect("zordos.bsp should load zordos.ape");
+    let ape = scene
+        .gameflow_ape
+        .as_ref()
+        .expect("zordos.bsp should load zordos.ape");
     let result = ape.execute_switch(60_105, &mut ape_state);
     process_ape_effects(
         &result.effects,
         &mut runtime,
         &scene.bsp,
         &mut scene.doors,
+        &mut scene.trains,
         &mut inventory,
         &catalog,
         &audio,
         &data_dir,
         None,
+        &mut ape_state,
     );
     let shop_name = runtime
         .shops
@@ -8271,12 +10239,20 @@ fn run_shop_demo(
         .map(|d| d.name.clone())
         .expect("switch 60105 should create+activate Zordo's Gun Palace");
     assert_eq!(shop_name, "Zordo's Gun Palace");
-    let session = runtime.shop_session.as_ref().expect("shop_start should open a session");
-    assert_eq!(session.return_flow, Some(60_110), "shop_start 6:0110 return flow");
+    let session = runtime
+        .shop_session
+        .as_ref()
+        .expect("shop_start should open a session");
+    assert_eq!(
+        session.return_flow,
+        Some(60_110),
+        "shop_start 6:0110 return flow"
+    );
     assert!(!session.sell_only);
     let heal_idx = {
         let rows = shop_rows(session, &runtime.shops, &catalog, &inventory);
-        rows.iter().position(|r| r.name.eq_ignore_ascii_case("HealGrease"))
+        rows.iter()
+            .position(|r| r.name.eq_ignore_ascii_case("HealGrease"))
             .expect("Zordo's stock should include HealGrease")
     };
     println!(
@@ -8314,7 +10290,10 @@ fn run_shop_demo(
         let message = shop_buy_selected(session, &mut runtime.shops, &catalog, &mut inventory);
         session.message = message;
     }
-    println!("shop-demo: screenshot state credits={} owned={:?}", inventory.credits, inventory.items);
+    println!(
+        "shop-demo: screenshot state credits={} owned={:?}",
+        inventory.credits, inventory.items
+    );
 
     let zordo = scene
         .npcs
@@ -8328,11 +10307,17 @@ fn run_shop_demo(
         'outer: for dist in [150.0f32, 175.0, 125.0, 205.0] {
             for off in [0.0f32, 20.0, -20.0, 40.0, -40.0, 65.0, -65.0, 90.0, -90.0] {
                 let (s, c) = (zordo.facing_yaw_deg + off).to_radians().sin_cos();
-                let cand = Vec3::new(zordo_origin.x + c * dist, zordo_origin.y + s * dist, zordo_origin.z + 44.0);
+                let cand = Vec3::new(
+                    zordo_origin.x + c * dist,
+                    zordo_origin.y + s * dist,
+                    zordo_origin.z + 44.0,
+                );
                 if trace_combined(&scene.bsp, &scene.solids, &scene.doors, cand, cand).start_solid {
                     continue;
                 }
-                if let Some((grounded, _)) = ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand) {
+                if let Some((grounded, _)) =
+                    ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand)
+                {
                     found = Some(grounded);
                     break 'outer;
                 }
@@ -8346,7 +10331,10 @@ fn run_shop_demo(
     let mut saved = false;
     event_loop
         .run(move |event, elwt| match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => elwt.exit(),
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
@@ -8363,8 +10351,16 @@ fn run_shop_demo(
                 let proj = Mat4::perspective_rh(72f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
                 let view_proj = proj * view;
                 let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
+                if let Err(e) =
+                    renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms)
+                {
                     match e {
                         wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
                             let size = window.inner_size();
@@ -8397,8 +10393,14 @@ fn run_shop_demo(
                         HEIGHT,
                     );
                     let path = format!("{out_dir}/28-shop-zordos.png");
-                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    image::save_buffer(
+                        &path,
+                        &img.rgba,
+                        img.width,
+                        img.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!("shop-demo: wrote {path} (eye={eye:?}, shop={shop_name:?})");
                     println!("shop-demo: PASS");
                     saved = true;
