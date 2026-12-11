@@ -103,15 +103,19 @@ use anox_gdb::{GdbDatabase, GdbFile, GdbKind};
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_mda::MdaFile;
-use anox_script::{CineScript, ScriptFile};
-use anox_sound::{AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio};
-pub use anox_render::{parse_doors, update_doors, DoorKind, DoorPhase, DoorState};
 use anox_render::{
-    build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes, build_particle_batches,
-    build_text_quads, build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins,
-    load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
-    render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer,
-    LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
+    build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes,
+    build_particle_batches, build_text_quads, build_textured_mesh, decode_pcx_texture,
+    decode_texture, entity_transform, load_ctc_skins, load_map_entities, load_md2_skins,
+    load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
+    render_headless_models_with_sky_and_doors,
+    render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer, LoadedTexture,
+    ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
+};
+pub use anox_render::{parse_doors, update_doors, DoorKind, DoorPhase, DoorState};
+use anox_script::{CineScript, ScriptFile};
+use anox_sound::{
+    AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
@@ -168,7 +172,11 @@ pub const MAX_FALL_SPEED: f32 = 700.0;
 pub const GROUND_PROBE_DISTANCE: f32 = 48.0;
 
 fn to_bsp_vec(v: Vec3) -> anox_bsp::Vec3 {
-    anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z }
+    anox_bsp::Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    }
 }
 fn from_bsp_vec(v: anox_bsp::Vec3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
@@ -201,7 +209,13 @@ pub fn build_face_clusters(bsp: &BspFile) -> HashMap<usize, i16> {
 /// `BspFile::pvs()` and the precomputed face->cluster map. Fails open: a
 /// face with no recorded cluster (shouldn't normally happen for real
 /// static-world faces, but cheap to guard) is always included.
-pub fn visible_faces_for(bsp: &BspFile, pvs: Option<&anox_bsp::Pvs>, face_clusters: &HashMap<usize, i16>, all_faces: &[usize], eye: Vec3) -> HashSet<usize> {
+pub fn visible_faces_for(
+    bsp: &BspFile,
+    pvs: Option<&anox_bsp::Pvs>,
+    face_clusters: &HashMap<usize, i16>,
+    all_faces: &[usize],
+    eye: Vec3,
+) -> HashSet<usize> {
     let Some(pvs) = pvs else {
         return all_faces.iter().copied().collect();
     };
@@ -241,7 +255,14 @@ pub fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
         .filter_map(|e| e.get("origin").and_then(|s| parse_vec3_field(s)))
         .filter(|&p| {
             let eye = to_bsp_vec(p + Vec3::new(0.0, 0.0, 40.0));
-            !bsp.trace_box(head, eye, eye, to_bsp_vec(PLAYER_MINS), to_bsp_vec(PLAYER_MAXS)).start_solid
+            !bsp.trace_box(
+                head,
+                eye,
+                eye,
+                to_bsp_vec(PLAYER_MINS),
+                to_bsp_vec(PLAYER_MAXS),
+            )
+            .start_solid
         })
         .collect();
     if candidates.is_empty() {
@@ -253,8 +274,14 @@ pub fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
         let next = candidates
             .iter()
             .max_by(|&&a, &&b| {
-                let da = chosen.iter().map(|&c| c.distance_squared(a)).fold(f32::MAX, f32::min);
-                let db = chosen.iter().map(|&c| c.distance_squared(b)).fold(f32::MAX, f32::min);
+                let da = chosen
+                    .iter()
+                    .map(|&c| c.distance_squared(a))
+                    .fold(f32::MAX, f32::min);
+                let db = chosen
+                    .iter()
+                    .map(|&c| c.distance_squared(b))
+                    .fold(f32::MAX, f32::min);
                 da.total_cmp(&db)
             })
             .copied()
@@ -291,12 +318,25 @@ pub fn solid_submodels(bsp: &BspFile) -> Vec<SolidSubmodel> {
             if model_idx == 0 || model_idx >= bsp.models.len() {
                 return None;
             }
-            let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
-            if classname.starts_with("trigger_") || classname.starts_with("func_door") || classname == "func_fog" || classname == "func_particle" {
+            let classname = ent
+                .get("classname")
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            if classname.starts_with("trigger_")
+                || classname.starts_with("func_door")
+                || classname == "func_fog"
+                || classname == "func_particle"
+            {
                 return None;
             }
-            let offset = ent.get("origin").and_then(|s| parse_vec3_field(s)).unwrap_or(Vec3::ZERO);
-            Some(SolidSubmodel { head_node: bsp.models[model_idx].head_node, offset })
+            let offset = ent
+                .get("origin")
+                .and_then(|s| parse_vec3_field(s))
+                .unwrap_or(Vec3::ZERO);
+            Some(SolidSubmodel {
+                head_node: bsp.models[model_idx].head_node,
+                offset,
+            })
         })
         .collect()
 }
@@ -344,7 +384,12 @@ pub fn changelevel_volumes(bsp: &BspFile) -> Vec<ChangeLevel> {
 }
 
 pub fn point_in_aabb(p: Vec3, mins: Vec3, maxs: Vec3) -> bool {
-    p.x >= mins.x && p.x <= maxs.x && p.y >= mins.y && p.y <= maxs.y && p.z >= mins.z && p.z <= maxs.z
+    p.x >= mins.x
+        && p.x <= maxs.x
+        && p.y >= mins.y
+        && p.y <= maxs.y
+        && p.z >= mins.z
+        && p.z <= maxs.z
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,9 +404,21 @@ pub struct Trace {
 /// currently-solid [`DoorState`] (sliding doors at their live animated offset;
 /// rotating doors while less than 45% open), taking whichever hit blocks
 /// earliest (the smallest `fraction`).
-pub fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, end: Vec3) -> Trace {
+pub fn trace_combined(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+    start: Vec3,
+    end: Vec3,
+) -> Trace {
     let (bmins, bmaxs) = (to_bsp_vec(PLAYER_MINS), to_bsp_vec(PLAYER_MAXS));
-    let world = bsp.trace_box(bsp.models[0].head_node, to_bsp_vec(start), to_bsp_vec(end), bmins, bmaxs);
+    let world = bsp.trace_box(
+        bsp.models[0].head_node,
+        to_bsp_vec(start),
+        to_bsp_vec(end),
+        bmins,
+        bmaxs,
+    );
     let mut best_fraction = world.fraction;
     let mut best_normal = world.normal.map(from_bsp_vec);
     let mut any_start_solid = world.start_solid;
@@ -378,7 +435,9 @@ pub fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorStat
     }
 
     for d in doors {
-        let Some(offset) = d.current_collision_offset() else { continue };
+        let Some(offset) = d.current_collision_offset() else {
+            continue;
+        };
         let local_start = to_bsp_vec(start - offset);
         let local_end = to_bsp_vec(end - offset);
         let t = bsp.trace_box(d.head_node, local_start, local_end, bmins, bmaxs);
@@ -389,7 +448,12 @@ pub fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorStat
         }
     }
 
-    Trace { fraction: best_fraction, end_pos: start.lerp(end, best_fraction), normal: best_normal, start_solid: any_start_solid }
+    Trace {
+        fraction: best_fraction,
+        end_pos: start.lerp(end, best_fraction),
+        normal: best_normal,
+        start_solid: any_start_solid,
+    }
 }
 
 pub fn door_transforms(doors: &[DoorState]) -> Vec<(usize, Mat4)> {
@@ -406,7 +470,14 @@ pub fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
 /// into-the-wall component) and retries with whatever time/distance is
 /// left - so walking into a wall at an angle slides along it instead of
 /// stopping dead or (with no clipping at all) tunneling through.
-pub fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
+pub fn slide_move(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+    start: Vec3,
+    mut velocity: Vec3,
+    dt: f32,
+) -> (Vec3, Vec3) {
     let mut origin = start;
     let mut time_left = dt;
     for _ in 0..MAX_SLIDE_ITERATIONS {
@@ -436,7 +507,12 @@ pub fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], 
 /// (and, so callers can snap exactly onto it rather than leaving residual
 /// clearance, the exact point reached) if one is found within
 /// [`GROUND_PROBE_DISTANCE`] below `pos`.
-pub fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Option<(Vec3, Vec3)> {
+pub fn ground_probe(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+    pos: Vec3,
+) -> Option<(Vec3, Vec3)> {
     let down = pos - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE);
     let t = trace_combined(bsp, solids, doors, pos, down);
     if t.fraction < 1.0 {
@@ -452,8 +528,15 @@ pub fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState]
 /// guaranteed flush against this exact player hull - see
 /// [`GROUND_PROBE_DISTANCE`]'s docs). Leaves `pos` unchanged if no floor
 /// is found in range.
-pub fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Vec3 {
-    ground_probe(bsp, solids, doors, pos).map(|(p, _)| p).unwrap_or(pos)
+pub fn drop_to_floor(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+    pos: Vec3,
+) -> Vec3 {
+    ground_probe(bsp, solids, doors, pos)
+        .map(|(p, _)| p)
+        .unwrap_or(pos)
 }
 
 /// One tick of real walking physics (gravity, ground snap, Quake-style
@@ -493,7 +576,13 @@ pub fn step_physics(
     if grounded_before && !jump && wish_horiz_sq > 1e-4 {
         let down_horiz_sq = (new_eye.x - eye.x).powi(2) + (new_eye.y - eye.y).powi(2);
         if down_horiz_sq < wish_horiz_sq * 0.99 {
-            let up_trace = trace_combined(bsp, solids, doors, eye, eye + Vec3::new(0.0, 0.0, STEP_HEIGHT));
+            let up_trace = trace_combined(
+                bsp,
+                solids,
+                doors,
+                eye,
+                eye + Vec3::new(0.0, 0.0, STEP_HEIGHT),
+            );
             if !up_trace.start_solid && up_trace.end_pos.z > eye.z + 1.0 {
                 let (step_hi, _) = slide_move(
                     bsp,
@@ -503,13 +592,19 @@ pub fn step_physics(
                     Vec3::new(horizontal_wish.x, horizontal_wish.y, 0.0),
                     dt,
                 );
-                let drop_trace =
-                    trace_combined(bsp, solids, doors, step_hi, step_hi - Vec3::new(0.0, 0.0, STEP_HEIGHT + 2.0));
+                let drop_trace = trace_combined(
+                    bsp,
+                    solids,
+                    doors,
+                    step_hi,
+                    step_hi - Vec3::new(0.0, 0.0, STEP_HEIGHT + 2.0),
+                );
                 if !drop_trace.start_solid
                     && drop_trace.fraction < 1.0
                     && drop_trace.normal.is_some_and(|n| n.z >= MIN_STEP_NORMAL)
                 {
-                    let up_horiz_sq = (drop_trace.end_pos.x - eye.x).powi(2) + (drop_trace.end_pos.y - eye.y).powi(2);
+                    let up_horiz_sq = (drop_trace.end_pos.x - eye.x).powi(2)
+                        + (drop_trace.end_pos.y - eye.y).powi(2);
                     if up_horiz_sq > down_horiz_sq + 0.25 {
                         new_eye = drop_trace.end_pos;
                     }
@@ -564,17 +659,37 @@ pub fn steer_with_avoidance(
     let head_clear = trace_combined(bsp, solids, doors, eye, high_start).fraction > 0.9;
     let jump = head_clear
         && straight.fraction < 0.6
-        && trace_combined(bsp, solids, doors, high_start, high_start + desired * probe_dist).fraction > 0.8;
+        && trace_combined(
+            bsp,
+            solids,
+            doors,
+            high_start,
+            high_start + desired * probe_dist,
+        )
+        .fraction
+            > 0.8;
 
     // Probe symmetric deflection angles, preferring `preferred_side` for consistency.
     let side = *preferred_side;
-    let angles_deg = [35.0 * side, -35.0 * side, 70.0 * side, -70.0 * side, 105.0 * side, -105.0 * side, 140.0 * side];
+    let angles_deg = [
+        35.0 * side,
+        -35.0 * side,
+        70.0 * side,
+        -70.0 * side,
+        105.0 * side,
+        -105.0 * side,
+        140.0 * side,
+    ];
     let mut best_dir = desired;
     let mut best_score = straight.fraction;
     let mut best_sign = side;
     for deg in angles_deg {
         let (s, c) = deg.to_radians().sin_cos();
-        let cand = Vec3::new(desired.x * c - desired.y * s, desired.x * s + desired.y * c, 0.0);
+        let cand = Vec3::new(
+            desired.x * c - desired.y * s,
+            desired.x * s + desired.y * c,
+            0.0,
+        );
         let t = trace_combined(bsp, solids, doors, eye, eye + cand * probe_dist);
         let forward_bias = 0.25 * cand.dot(desired).max(0.0);
         let score = t.fraction + forward_bias;
@@ -598,6 +713,14 @@ pub struct NpcTrigger {
     pub origin: Vec3,
     pub facing_yaw_deg: f32,
     pub lines: Vec<(String, String)>,
+    pub dialogue_windows: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApeDialogueSession {
+    pub npc_index: usize,
+    pub active: anox_ape::ActiveWindow,
+    pub selected_choice: usize,
 }
 
 pub struct HudAssets {
@@ -608,7 +731,11 @@ pub struct HudAssets {
     pub font: Option<LoadedTexture>,
 }
 
-fn load_archive_tex(archive: &mut AdatArchive, wanted: &str, pcx_key: Option<u8>) -> Option<LoadedTexture> {
+fn load_archive_tex(
+    archive: &mut AdatArchive,
+    wanted: &str,
+    pcx_key: Option<u8>,
+) -> Option<LoadedTexture> {
     let entry = archive
         .entries()
         .iter()
@@ -693,7 +820,13 @@ impl HudAssets {
             font = load_archive_tex(a, "fonts\\anox12new.pcx", Some(255));
         }
 
-        Self { party_names, party_plaques, party_pcx_icons, float_icons, font }
+        Self {
+            party_names,
+            party_plaques,
+            party_pcx_icons,
+            float_icons,
+            font,
+        }
     }
 
     pub fn build_ui(
@@ -703,6 +836,17 @@ impl HudAssets {
         prompt: Option<&str>,
         dialogue: Option<(&str, &str, usize, usize)>,
     ) -> Vec<UiBatch> {
+        self.build_ui_mode(width, height, prompt, dialogue, false)
+    }
+
+    fn build_ui_mode(
+        &self,
+        width: u32,
+        height: u32,
+        prompt: Option<&str>,
+        dialogue: Option<(&str, &str, usize, usize)>,
+        choice_mode: bool,
+    ) -> Vec<UiBatch> {
         let mut batches = Vec::new();
         let full_uv = [0.0, 0.0, 1.0, 1.0];
         let panel_bg = [0.04, 0.09, 0.14, 0.78];
@@ -711,19 +855,82 @@ impl HudAssets {
         let h = height as f32;
 
         let mut bg = vec![
-            UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 174.0, uv: full_uv, color: panel_bg },
-            UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan },
-            UiQuad { x: 20.0, y: 190.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan },
-            UiQuad { x: 20.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan },
-            UiQuad { x: 318.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan },
+            UiQuad {
+                x: 20.0,
+                y: 18.0,
+                w: 300.0,
+                h: 174.0,
+                uv: full_uv,
+                color: panel_bg,
+            },
+            UiQuad {
+                x: 20.0,
+                y: 18.0,
+                w: 300.0,
+                h: 2.0,
+                uv: full_uv,
+                color: cyan,
+            },
+            UiQuad {
+                x: 20.0,
+                y: 190.0,
+                w: 300.0,
+                h: 2.0,
+                uv: full_uv,
+                color: cyan,
+            },
+            UiQuad {
+                x: 20.0,
+                y: 18.0,
+                w: 2.0,
+                h: 174.0,
+                uv: full_uv,
+                color: cyan,
+            },
+            UiQuad {
+                x: 318.0,
+                y: 18.0,
+                w: 2.0,
+                h: 174.0,
+                uv: full_uv,
+                color: cyan,
+            },
         ];
         let bars = [(0.92f32, 0.68f32), (0.85, 0.90), (0.78, 0.54)];
         for (i, (hp, nrg)) in bars.iter().enumerate() {
             let ry = 32.0 + i as f32 * 52.0;
-            bg.push(UiQuad { x: 148.0, y: ry + 22.0, w: 152.0, h: 8.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
-            bg.push(UiQuad { x: 148.0, y: ry + 22.0, w: 152.0 * hp, h: 8.0, uv: full_uv, color: [0.18, 0.88, 0.35, 0.95] });
-            bg.push(UiQuad { x: 148.0, y: ry + 34.0, w: 152.0, h: 6.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
-            bg.push(UiQuad { x: 148.0, y: ry + 34.0, w: 152.0 * nrg, h: 6.0, uv: full_uv, color: [0.22, 0.72, 0.98, 0.95] });
+            bg.push(UiQuad {
+                x: 148.0,
+                y: ry + 22.0,
+                w: 152.0,
+                h: 8.0,
+                uv: full_uv,
+                color: [0.1, 0.1, 0.1, 0.9],
+            });
+            bg.push(UiQuad {
+                x: 148.0,
+                y: ry + 22.0,
+                w: 152.0 * hp,
+                h: 8.0,
+                uv: full_uv,
+                color: [0.18, 0.88, 0.35, 0.95],
+            });
+            bg.push(UiQuad {
+                x: 148.0,
+                y: ry + 34.0,
+                w: 152.0,
+                h: 6.0,
+                uv: full_uv,
+                color: [0.1, 0.1, 0.1, 0.9],
+            });
+            bg.push(UiQuad {
+                x: 148.0,
+                y: ry + 34.0,
+                w: 152.0 * nrg,
+                h: 6.0,
+                uv: full_uv,
+                color: [0.22, 0.72, 0.98, 0.95],
+            });
         }
 
         if let Some((_spk, _txt, _idx, _total)) = dialogue {
@@ -731,37 +938,117 @@ impl HudAssets {
             let bx = (w - bw) * 0.5;
             let by = h - 172.0;
             bg.extend_from_slice(&[
-                UiQuad { x: bx, y: by, w: bw, h: 148.0, uv: full_uv, color: [0.03, 0.07, 0.12, 0.85] },
-                UiQuad { x: bx, y: by, w: bw, h: 2.0, uv: full_uv, color: cyan },
-                UiQuad { x: bx, y: by + 146.0, w: bw, h: 2.0, uv: full_uv, color: cyan },
-                UiQuad { x: bx, y: by, w: 2.0, h: 148.0, uv: full_uv, color: cyan },
-                UiQuad { x: bx + bw - 2.0, y: by, w: 2.0, h: 148.0, uv: full_uv, color: cyan },
-                UiQuad { x: bx + 14.0, y: by + 10.0, w: 240.0, h: 28.0, uv: full_uv, color: [0.08, 0.30, 0.40, 0.88] },
+                UiQuad {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: 148.0,
+                    uv: full_uv,
+                    color: [0.03, 0.07, 0.12, 0.85],
+                },
+                UiQuad {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: 2.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
+                UiQuad {
+                    x: bx,
+                    y: by + 146.0,
+                    w: bw,
+                    h: 2.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
+                UiQuad {
+                    x: bx,
+                    y: by,
+                    w: 2.0,
+                    h: 148.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
+                UiQuad {
+                    x: bx + bw - 2.0,
+                    y: by,
+                    w: 2.0,
+                    h: 148.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
+                UiQuad {
+                    x: bx + 14.0,
+                    y: by + 10.0,
+                    w: 240.0,
+                    h: 28.0,
+                    uv: full_uv,
+                    color: [0.08, 0.30, 0.40, 0.88],
+                },
             ]);
         } else if prompt.is_some() {
             let pw = 360.0;
             let px = (w - pw) * 0.5;
             let py = h - 78.0;
             bg.extend_from_slice(&[
-                UiQuad { x: px, y: py, w: pw, h: 40.0, uv: full_uv, color: [0.04, 0.10, 0.16, 0.82] },
-                UiQuad { x: px, y: py, w: pw, h: 2.0, uv: full_uv, color: cyan },
-                UiQuad { x: px, y: py + 38.0, w: pw, h: 2.0, uv: full_uv, color: cyan },
+                UiQuad {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: 40.0,
+                    uv: full_uv,
+                    color: [0.04, 0.10, 0.16, 0.82],
+                },
+                UiQuad {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: 2.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
+                UiQuad {
+                    x: px,
+                    y: py + 38.0,
+                    w: pw,
+                    h: 2.0,
+                    uv: full_uv,
+                    color: cyan,
+                },
             ]);
         }
-        batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+        batches.push(UiBatch {
+            texture: LoadedTexture::white_1x1(),
+            quads: bg,
+        });
 
         for i in 0..3 {
             let ry = 26.0 + i as f32 * 52.0;
             if let Some(Some(tex)) = self.party_plaques.get(i) {
                 batches.push(UiBatch {
                     texture: tex.clone(),
-                    quads: vec![UiQuad { x: 30.0, y: ry, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+                    quads: vec![UiQuad {
+                        x: 30.0,
+                        y: ry,
+                        w: 64.0,
+                        h: 46.0,
+                        uv: full_uv,
+                        color: [1.0; 4],
+                    }],
                 });
             }
             if let Some(Some(tex)) = self.party_pcx_icons.get(i) {
                 batches.push(UiBatch {
                     texture: tex.clone(),
-                    quads: vec![UiQuad { x: 102.0, y: ry + 7.0, w: 34.0, h: 34.0, uv: full_uv, color: [1.0; 4] }],
+                    quads: vec![UiQuad {
+                        x: 102.0,
+                        y: ry + 7.0,
+                        w: 34.0,
+                        h: 34.0,
+                        uv: full_uv,
+                        color: [1.0; 4],
+                    }],
                 });
             }
         }
@@ -770,7 +1057,14 @@ impl HudAssets {
             let x = w - 24.0 - (self.float_icons.len() - i) as f32 * 56.0;
             batches.push(UiBatch {
                 texture: tex.clone(),
-                quads: vec![UiQuad { x, y: 20.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x,
+                    y: 20.0,
+                    w: 48.0,
+                    h: 48.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
 
@@ -779,7 +1073,18 @@ impl HudAssets {
             let mut text_quads = Vec::new();
             for (i, name) in self.party_names.iter().take(3).enumerate() {
                 let ry = 30.0 + i as f32 * 52.0;
-                text_quads.extend(build_text_quads(name, 146.0, ry, 16.0, 16.0, 12.0, 18.0, 160.0, [0.85, 0.96, 1.0, 1.0], grid));
+                text_quads.extend(build_text_quads(
+                    name,
+                    146.0,
+                    ry,
+                    16.0,
+                    16.0,
+                    12.0,
+                    18.0,
+                    160.0,
+                    [0.85, 0.96, 1.0, 1.0],
+                    grid,
+                ));
             }
             if let Some((speaker, line, idx, total)) = dialogue {
                 let bw = (w - 360.0).max(520.0);
@@ -809,7 +1114,11 @@ impl HudAssets {
                     [0.95, 0.98, 1.0, 1.0],
                     grid,
                 ));
-                let footer = format!("[E] NEXT ({}/{})   [ESC] CLOSE", idx + 1, total);
+                let footer = if choice_mode {
+                    "[E] SELECT  UP/DN  ESC CLOSE".to_string()
+                } else {
+                    format!("[E] NEXT ({}/{})   [ESC] CLOSE", idx + 1, total)
+                };
                 text_quads.extend(build_text_quads(
                     &footer,
                     bx + bw - 310.0,
@@ -839,51 +1148,99 @@ impl HudAssets {
                     grid,
                 ));
             }
-            batches.push(UiBatch { texture: font_tex.clone(), quads: text_quads });
+            batches.push(UiBatch {
+                texture: font_tex.clone(),
+                quads: text_quads,
+            });
         }
 
         batches
     }
+
+    pub fn build_ape_dialogue_ui(
+        &self,
+        width: u32,
+        height: u32,
+        active: &anox_ape::ActiveWindow,
+        selected_choice: usize,
+    ) -> Vec<UiBatch> {
+        let total = active.choices.len().max(1);
+        let mut batches = self.build_ui_mode(
+            width,
+            height,
+            None,
+            Some((&active.speaker, &active.text, selected_choice, total)),
+            true,
+        );
+        if active.choices.is_empty() {
+            return batches;
+        }
+        let Some(font) = self.font.as_ref() else {
+            return batches;
+        };
+        let width = width as f32;
+        let height = height as f32;
+        let panel_width = (width - 360.0).max(520.0);
+        let panel_x = (width - panel_width) * 0.5;
+        let panel_y = height - 172.0;
+        let mut quads = Vec::new();
+        let grid = FontGrid::default();
+        for (i, choice) in active.choices.iter().enumerate() {
+            let marker = if i == selected_choice { "> " } else { "  " };
+            quads.extend(build_text_quads(
+                &format!("{marker}{}. {}", i + 1, choice.text),
+                panel_x + 24.0,
+                panel_y + 88.0 + i as f32 * 16.0,
+                13.0,
+                13.0,
+                9.0,
+                16.0,
+                panel_width - 48.0,
+                if i == selected_choice {
+                    [1.0, 0.88, 0.38, 1.0]
+                } else {
+                    [0.78, 0.9, 0.96, 0.96]
+                },
+                grid,
+            ));
+        }
+        batches.push(UiBatch {
+            texture: font.clone(),
+            quads,
+        });
+        batches
+    }
 }
 
-pub fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTrigger> {
+pub fn load_map_npcs(map_name: &str, bsp: &BspFile, ape: Option<&ApeFile>) -> Vec<NpcTrigger> {
     let stem = map_name.strip_suffix(".bsp").unwrap_or(map_name);
-    let ape_lines: Vec<(String, String)> = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat"))
-        .ok()
-        .and_then(|mut gf| {
-            let entry = gf
-                .entries()
-                .iter()
-                .find(|e| {
-                    let lc = e.name.to_ascii_lowercase();
-                    lc == format!("{stem}.ape") || lc.ends_with(&format!("\\{stem}.ape"))
-                })
-                .map(|e| e.name.clone())?;
-            let bytes = gf.extract(&entry).ok()?;
-            let ape = ApeFile::parse(&bytes).ok()?;
-            let out: Vec<(String, String)> = ape
-                .dialogue_lines()
-                .into_iter()
-                .filter(|d| !d.speaker.is_empty() && d.text.len() >= 12 && d.text.len() <= 160)
-                .map(|d| (d.speaker, d.text))
-                .collect();
-            Some(out)
-        })
-        .unwrap_or_default();
+    let ape_dialogue_lines = ape.map(ApeFile::dialogue_lines).unwrap_or_default();
+    let ape_lines: Vec<anox_ape::DialogueLine> = ape_dialogue_lines
+        .iter()
+        .filter(|d| !d.speaker.is_empty() && d.text.len() >= 12 && d.text.len() <= 160)
+        .cloned()
+        .collect();
 
     let mut out = Vec::new();
     for ent in parse_entities(&bsp.entities) {
-        let Some(cn) = ent.get("classname") else { continue };
+        let Some(cn) = ent.get("classname") else {
+            continue;
+        };
         let lc = cn.to_ascii_lowercase();
         if !lc.starts_with("npc_") && !lc.starts_with("character_") {
             continue;
         }
-        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else { continue };
+        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else {
+            continue;
+        };
         let facing_yaw_deg = ent
             .get("angle")
             .and_then(|s| s.trim().parse::<f32>().ok())
             .unwrap_or(0.0);
-        let short = lc.strip_prefix("npc_").or_else(|| lc.strip_prefix("character_")).unwrap_or(&lc);
+        let short = lc
+            .strip_prefix("npc_")
+            .or_else(|| lc.strip_prefix("character_"))
+            .unwrap_or(&lc);
         let raw_name = ent
             .get("targetname")
             .map(|s| s.trim())
@@ -896,23 +1253,50 @@ pub fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTr
             None => cn.clone(),
         };
 
-        let matching: Vec<(String, String)> = ape_lines
+        let matches_speaker = |line: &&anox_ape::DialogueLine| {
+            let speaker = line.speaker.to_ascii_lowercase();
+            speaker.contains(&name_lc) || speaker.contains(short)
+        };
+        let matching_windows: Vec<&anox_ape::DialogueLine> = ape_dialogue_lines
             .iter()
-            .filter(|(spk, _)| {
-                let slc = spk.to_ascii_lowercase();
-                slc.contains(&name_lc) || slc.contains(short)
+            .filter(matches_speaker)
+            .take(32)
+            .collect();
+        let matching: Vec<&anox_ape::DialogueLine> = ape_lines
+            .iter()
+            .filter(|line| {
+                let speaker = line.speaker.to_ascii_lowercase();
+                speaker.contains(&name_lc) || speaker.contains(short)
             })
             .take(8)
-            .cloned()
             .collect();
+        let dialogue_windows: Vec<u32> =
+            matching_windows.iter().map(|line| line.window_id).collect();
         let lines = if !matching.is_empty() {
             matching
+                .iter()
+                .map(|line| (line.speaker.clone(), line.text.clone()))
+                .collect()
         } else if !ape_lines.is_empty() {
-            ape_lines.iter().take(6).cloned().collect()
+            ape_lines
+                .iter()
+                .take(6)
+                .map(|line| (line.speaker.clone(), line.text.clone()))
+                .collect()
         } else {
-            vec![(display_name.clone(), format!("Greetings, traveler. Welcome to {stem}."))]
+            vec![(
+                display_name.clone(),
+                format!("Greetings, traveler. Welcome to {stem}."),
+            )]
         };
-        out.push(NpcTrigger { classname: cn.clone(), display_name, origin, facing_yaw_deg, lines });
+        out.push(NpcTrigger {
+            classname: cn.clone(),
+            display_name,
+            origin,
+            facing_yaw_deg,
+            lines,
+            dialogue_windows,
+        });
     }
     out
 }
@@ -943,6 +1327,7 @@ pub struct Scene {
     pub doors: Vec<DoorState>,
     pub changelevels: Vec<ChangeLevel>,
     pub npcs: Vec<NpcTrigger>,
+    pub gameflow_ape: Option<ApeFile>,
     pub monster_triggers: Vec<MonsterTrigger>,
     pub battle_encounters: Vec<String>,
     /// This map's real Cinemachronox intro cutscene (`cine_intro_for_map`),
@@ -950,10 +1335,6 @@ pub struct Scene {
     /// (Milestone 25), the same way `monster_triggers`/`battle_encounters`
     /// auto-trigger combat (Milestone 22).
     pub intro_script: Option<String>,
-    /// Only commands from a no-dialogue `.ape` that explicitly transitions
-    /// to another map are applied on map entry. Other commands wait for their
-    /// decoded switch/choice trigger rather than being guessed from file order.
-    pub quest_entry_commands: Vec<anox_ape::QuestCommand>,
 }
 
 /// A walking-map BSP entity whose `classname` starts with `monster_`
@@ -977,7 +1358,10 @@ pub fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
                 return None;
             }
             let origin = e.get("origin").and_then(|s| parse_vec3_field(s))?;
-            Some(MonsterTrigger { origin, classname: classname.clone() })
+            Some(MonsterTrigger {
+                origin,
+                classname: classname.clone(),
+            })
         })
         .collect()
 }
@@ -1001,7 +1385,10 @@ pub fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> 
         .iter()
         .filter(|e| {
             e.name.to_ascii_lowercase().ends_with(".bed")
-                && e.name.split(['\\', '/']).next().is_some_and(|dir| dir.eq_ignore_ascii_case(map_base))
+                && e.name
+                    .split(['\\', '/'])
+                    .next()
+                    .is_some_and(|dir| dir.eq_ignore_ascii_case(map_base))
         })
         .map(|e| e.name.clone())
         .collect();
@@ -1023,7 +1410,12 @@ pub fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
     archive
         .entries()
         .iter()
-        .find(|e| e.name.split(['\\', '/']).next_back().is_some_and(|base| base.eq_ignore_ascii_case(&wanted)))
+        .find(|e| {
+            e.name
+                .split(['\\', '/'])
+                .next_back()
+                .is_some_and(|base| base.eq_ignore_ascii_case(&wanted))
+        })
         .map(|e| e.name.clone())
 }
 
@@ -1037,28 +1429,43 @@ pub fn ape_for_map(data_dir: &str, map_base: &str) -> Option<anox_ape::ApeFile> 
     let entry = archive
         .entries()
         .iter()
-        .find(|e| e.name.split(['\\', '/']).next_back().is_some_and(|base| base.eq_ignore_ascii_case(&wanted)))
+        .find(|e| {
+            e.name
+                .split(['\\', '/'])
+                .next_back()
+                .is_some_and(|base| base.eq_ignore_ascii_case(&wanted))
+        })
         .map(|e| e.name.clone())?;
     let bytes = archive.extract(&entry).ok()?;
     anox_ape::ApeFile::parse(&bytes).ok()
 }
 
 pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
-    let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
-    let raw = maps.extract(map_name).unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
+    let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat"))
+        .unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
+    let raw = maps
+        .extract(map_name)
+        .unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
     let bsp = BspFile::parse(&raw).unwrap_or_else(|e| panic!("parsing {map_name}: {e}"));
 
-    let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).unwrap_or_else(|e| panic!("opening TEXTURES.dat: {e}"));
+    let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat"))
+        .unwrap_or_else(|e| panic!("opening TEXTURES.dat: {e}"));
     let map_textures = load_textures_for_bsp(&bsp, &mut textures_archive);
     let map_mesh = build_textured_mesh(&bsp, &map_textures);
 
     let mut graphics_archive = AdatArchive::open(format!("{data_dir}/GRAPHICS.dat")).ok();
-    let skybox = graphics_archive.as_mut().and_then(|a| load_skybox_for_bsp(&bsp, a));
+    let skybox = graphics_archive
+        .as_mut()
+        .and_then(|a| load_skybox_for_bsp(&bsp, a));
 
     let models = if populate {
-        let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-        let entity_bytes = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
-        let table = EntityTable::parse(&entity_bytes).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+        let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+            .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+        let entity_bytes = models_archive
+            .extract("entity.dat")
+            .unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+        let table =
+            EntityTable::parse(&entity_bytes).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
         let mut models_archive2 = AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap();
         load_map_entities(&bsp, &table, &mut models_archive2, &mut textures_archive)
     } else {
@@ -1071,15 +1478,25 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let solids = solid_submodels(&bsp);
     let doors = parse_doors(&bsp);
     let changelevels = changelevel_volumes(&bsp);
-    let npcs = load_map_npcs(data_dir, map_name, &bsp);
     let monster_triggers = load_monster_triggers(&bsp);
     let map_base = map_name.trim_end_matches(".bsp").trim_end_matches(".BSP");
     let battle_encounters = battle_encounters_for_map(data_dir, map_base);
     let intro_script = cine_intro_for_map(data_dir, map_base);
     let map_ape = ape_for_map(data_dir, map_base);
-    let quest_commands = map_ape.as_ref().map(anox_ape::ApeFile::quest_commands).unwrap_or_default();
-    let quest_entry_commands = map_ape.as_ref().map(anox_ape::ApeFile::map_transition_quest_commands).unwrap_or_default();
-    let quest_switch_count = map_ape.as_ref().map(|ape| ape.switches.len()).unwrap_or_default();
+    let npcs = load_map_npcs(map_name, &bsp, map_ape.as_ref());
+    let quest_commands = map_ape
+        .as_ref()
+        .map(anox_ape::ApeFile::quest_commands)
+        .unwrap_or_default();
+    let map_entry_command_count = map_ape
+        .as_ref()
+        .map(anox_ape::ApeFile::map_transition_quest_commands)
+        .unwrap_or_default()
+        .len();
+    let quest_switch_count = map_ape
+        .as_ref()
+        .map(|ape| ape.switches.len())
+        .unwrap_or_default();
     println!(
         "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}, quest commands={}, quest switches={}, map-entry quest commands={}",
         map_mesh.vertices.len(),
@@ -1097,7 +1514,7 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         intro_script.as_deref().unwrap_or("none"),
         quest_commands.len(),
         quest_switch_count,
-        quest_entry_commands.len(),
+        map_entry_command_count,
     );
 
     Scene {
@@ -1114,9 +1531,9 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         doors,
         changelevels,
         npcs,
+        gameflow_ape: map_ape,
         monster_triggers,
         intro_script,
-        quest_entry_commands,
         battle_encounters,
     }
 }
@@ -1147,7 +1564,11 @@ impl Default for PartyInventory {
             credits: 0,
             items: Default::default(),
             equipped_mystech: None,
-            active_party: ["BOOTS".to_string(), "STILETTO".to_string(), "GRUMPOS".to_string()],
+            active_party: [
+                "BOOTS".to_string(),
+                "STILETTO".to_string(),
+                "GRUMPOS".to_string(),
+            ],
         }
     }
 }
@@ -1159,7 +1580,11 @@ impl Default for PartyInventory {
 /// scripted verification, rather than two parallel implementations.
 pub fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    if inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+    if inventory
+        .active_party
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&name))
+    {
         return false;
     }
     let old = inventory.active_party.clone();
@@ -1167,15 +1592,13 @@ pub fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool 
     true
 }
 
-/// Quest state driven only by explicit commands whose trigger is currently
-/// known. Map entry applies the small class of linear no-dialogue `.ape`
-/// scripts that end in a real `map` command. Dialogue switch records are
-/// decoded with their flow IDs by `anox-ape`; nested switch/condition
-/// execution remains unsupported, so those commands are not guessed from
-/// map entry or battle victory.
+/// Quest state synchronized from `ApeState` after an interactive APE dialogue
+/// step. No-dialogue map-transition commands remain a separate map-entry path;
+/// battles never grant or complete quests implicitly.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct QuestLog {
     pub current: Option<String>,
+    pub active: Vec<String>,
     pub completed: Vec<String>,
 }
 
@@ -1184,27 +1607,155 @@ impl QuestLog {
         for command in commands {
             match command {
                 anox_ape::QuestCommand::AddQuest(name) => {
-                    if !self.completed.contains(name) && (self.current.is_none() || self.current.as_deref() == Some(name)) {
-                        self.current = Some(name.clone());
+                    if !self.completed.iter().any(|q| q.eq_ignore_ascii_case(name))
+                        && !self.active.iter().any(|q| q.eq_ignore_ascii_case(name))
+                    {
+                        self.active.push(name.clone());
+                        if self.current.is_none() {
+                            self.current = Some(name.clone());
+                        }
                     }
                 }
                 anox_ape::QuestCommand::CompleteQuest(name) => {
-                    if self.current.as_deref() == Some(name) {
-                        self.current = None;
-                    }
-                    if !self.completed.contains(name) {
+                    self.active.retain(|q| !q.eq_ignore_ascii_case(name));
+                    self.current = self.active.first().cloned();
+                    if !self.completed.iter().any(|q| q.eq_ignore_ascii_case(name)) {
                         self.completed.push(name.clone());
                     }
                 }
                 anox_ape::QuestCommand::CancelQuest(name) => {
-                    if self.current.as_deref() == Some(name) {
-                        self.current = None;
-                    }
+                    self.active.retain(|q| !q.eq_ignore_ascii_case(name));
+                    self.current = self.active.first().cloned();
                 }
                 anox_ape::QuestCommand::IsQuestDone { .. } => {}
             }
         }
     }
+
+    pub fn sync_from_ape_state(&mut self, state: &anox_ape::ApeState) {
+        self.active = state.active_quests().to_vec();
+        self.current = self.active.first().cloned();
+        self.completed = state.completed_quests().iter().cloned().collect();
+        self.completed
+            .sort_unstable_by_key(|name| name.to_ascii_lowercase());
+    }
+}
+
+fn enter_ape_dialogue_window(
+    ape: &ApeFile,
+    mut window_id: u32,
+    state: &mut anox_ape::ApeState,
+    effects: &mut Vec<anox_ape::ApeEffect>,
+) -> Option<anox_ape::ActiveWindow> {
+    for _ in 0..64 {
+        let active = ape.enter_window(window_id, state)?;
+        effects.extend(active.effects.iter().cloned());
+        if active.closed {
+            return None;
+        }
+        if let Some(next) = active.next_window {
+            window_id = next;
+        } else {
+            return Some(active);
+        }
+    }
+    None
+}
+
+pub fn start_ape_dialogue(
+    ape: &ApeFile,
+    npc_index: usize,
+    window_ids: &[u32],
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let mut effects = Vec::new();
+    let active = window_ids
+        .first()
+        .and_then(|&id| enter_ape_dialogue_window(ape, id, state, &mut effects));
+    let session = active.map(|active| ApeDialogueSession {
+        npc_index,
+        active,
+        selected_choice: 0,
+    });
+    (session, effects)
+}
+
+pub fn advance_ape_dialogue(
+    ape: &ApeFile,
+    session: ApeDialogueSession,
+    select_choice: bool,
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let result = if select_choice {
+        ape.select_choice(&session.active, session.selected_choice, state)
+    } else {
+        ape.advance_window(&session.active, state)
+    };
+    let mut effects = result.effects;
+    let next = result
+        .next_window
+        .and_then(|id| enter_ape_dialogue_window(ape, id, state, &mut effects));
+    let next_session = next.map(|active| ApeDialogueSession {
+        npc_index: session.npc_index,
+        selected_choice: 0,
+        active,
+    });
+    (next_session, effects)
+}
+
+pub fn tick_ape_dialogue(
+    ape: &ApeFile,
+    session: ApeDialogueSession,
+    state: &mut anox_ape::ApeState,
+) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
+    let result = ape.think_window(&session.active, state);
+    let mut effects = result.effects;
+    if result.closed {
+        return (None, effects);
+    }
+    if let Some(next) = result.next_window {
+        let active = enter_ape_dialogue_window(ape, next, state, &mut effects);
+        return (
+            active.map(|active| ApeDialogueSession {
+                npc_index: session.npc_index,
+                selected_choice: 0,
+                active,
+            }),
+            effects,
+        );
+    }
+    let active = ape.refresh_window(session.active.window_id, state);
+    (
+        active.map(|active| ApeDialogueSession {
+            selected_choice: session
+                .selected_choice
+                .min(active.choices.len().saturating_sub(1)),
+            active,
+            ..session
+        }),
+        effects,
+    )
+}
+
+pub fn sync_ape_quest_state(quest_log: &mut QuestLog, state: &mut anox_ape::ApeState) {
+    quest_log.sync_from_ape_state(state);
+    state.set_quests(quest_log.active.clone(), quest_log.completed.clone());
+}
+
+pub fn sync_ape_state_from_quest_log(quest_log: &QuestLog, state: &mut anox_ape::ApeState) {
+    state.set_quests(quest_log.active.clone(), quest_log.completed.clone());
+}
+
+pub fn apply_map_transition_ape(
+    ape: Option<&ApeFile>,
+    quest_log: &mut QuestLog,
+    state: &mut anox_ape::ApeState,
+) -> Vec<anox_ape::QuestCommand> {
+    let commands = ape
+        .map(|ape| ape.map_transition_quest_commands_with_state(state))
+        .unwrap_or_default();
+    quest_log.sync_from_ape_state(state);
+    commands
 }
 
 /// Minimal seeded PRNG for battle loot rolls (`DropEntry::Money` ranges and
@@ -1217,7 +1768,10 @@ pub struct LootRng(pub u64);
 
 impl LootRng {
     pub fn seeded() -> Self {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         LootRng(nanos ^ 0x9E37_79B9_7F4A_7C15)
     }
 
@@ -1245,7 +1799,11 @@ impl LootRng {
 /// (`BattleCombatant::battle_drop`, resolved once at `load_battle_state`
 /// time) into `inventory`, returning `(credits_gained, item_descriptions)`
 /// for a combat-log-style summary.
-pub fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[BattleCombatant], rng: &mut LootRng) -> (u32, Vec<String>) {
+pub fn apply_battle_rewards(
+    inventory: &mut PartyInventory,
+    combatants: &[BattleCombatant],
+    rng: &mut LootRng,
+) -> (u32, Vec<String>) {
     let mut credits_gained = 0u32;
     let mut items_gained = Vec::new();
     for c in combatants.iter().filter(|c| !c.is_party) {
@@ -1256,11 +1814,19 @@ pub fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[Battle
                     credits_gained += amount;
                     inventory.credits += amount;
                 }
-                anox_gdb::DropEntry::Item { name, chance_pct, quantity } => {
+                anox_gdb::DropEntry::Item {
+                    name,
+                    chance_pct,
+                    quantity,
+                } => {
                     let hit = chance_pct.is_none_or(|p| rng.roll_percent() < p);
                     if hit {
                         *inventory.items.entry(name.clone()).or_insert(0) += quantity;
-                        items_gained.push(if *quantity > 1 { format!("{quantity}x {name}") } else { name.clone() });
+                        items_gained.push(if *quantity > 1 {
+                            format!("{quantity}x {name}")
+                        } else {
+                            name.clone()
+                        });
                     }
                 }
             }
@@ -1285,6 +1851,33 @@ pub struct SaveGame {
     pub populate: bool,
     pub inventory: PartyInventory,
     pub quest_log: QuestLog,
+    pub ape_state: anox_ape::ApeState,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)? as u8;
+            let low = (pair[1] as char).to_digit(16)? as u8;
+            Some((high << 4) | low)
+        })
+        .collect()
 }
 
 pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
@@ -1310,8 +1903,24 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     if let Some(ref current) = save.quest_log.current {
         contents.push_str(&format!("quest_current={current}\n"));
     }
+    for name in &save.quest_log.active {
+        contents.push_str(&format!("quest_active={name}\n"));
+    }
     for name in &save.quest_log.completed {
         contents.push_str(&format!("quest_done={name}\n"));
+    }
+    for (name, value) in save.ape_state.float_vars() {
+        contents.push_str(&format!(
+            "ape_float={}|{value}\n",
+            encode_hex(name.as_bytes())
+        ));
+    }
+    for (name, value) in save.ape_state.string_vars() {
+        contents.push_str(&format!(
+            "ape_string={}|{}\n",
+            encode_hex(name.as_bytes()),
+            encode_hex(value.as_bytes())
+        ));
     }
     std::fs::write(path, contents)
 }
@@ -1324,8 +1933,11 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
     let mut populate = false;
     let mut inventory = PartyInventory::default();
     let mut quest_log = QuestLog::default();
+    let mut ape_state = anox_ape::ApeState::new();
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         match key {
             "map" => map_name = Some(value.to_string()),
             "x" => x = value.parse().ok(),
@@ -1351,11 +1963,49 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
             }
             "equipped" => inventory.equipped_mystech = Some(value.to_string()),
             "quest_current" => quest_log.current = Some(value.to_string()),
+            "quest_active" => quest_log.active.push(value.to_string()),
             "quest_done" => quest_log.completed.push(value.to_string()),
+            "ape_float" => {
+                if let Some((name, value)) = value.split_once('|') {
+                    if let (Some(name), Ok(value)) = (decode_hex(name), value.parse::<f32>()) {
+                        if let Ok(name) = String::from_utf8(name) {
+                            ape_state.set_float(&name, value);
+                        }
+                    }
+                }
+            }
+            "ape_string" => {
+                if let Some((name, value)) = value.split_once('|') {
+                    if let (Some(name), Some(value)) = (decode_hex(name), decode_hex(value)) {
+                        if let (Ok(name), Ok(value)) =
+                            (String::from_utf8(name), String::from_utf8(value))
+                        {
+                            ape_state.set_string(&name, &value);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
-    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate, inventory, quest_log })
+    if quest_log.active.is_empty() {
+        quest_log.active.extend(quest_log.current.iter().cloned());
+    }
+    if quest_log.current.is_none() {
+        quest_log.current = quest_log.active.first().cloned();
+    }
+    sync_ape_state_from_quest_log(&quest_log, &mut ape_state);
+    Some(SaveGame {
+        map_name: map_name?,
+        eye: Vec3::new(x?, y?, z?),
+        yaw,
+        pitch,
+        vertical_vel: vz,
+        populate,
+        inventory,
+        quest_log,
+        ape_state,
+    })
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -1365,10 +2015,14 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
 pub fn find_spawn_point(bsp: &BspFile, targetname: &str) -> Option<(Vec3, f32)> {
     let blocks = parse_entities(&bsp.entities);
     let ent = blocks.iter().find(|e| {
-        e.get("classname").map(String::as_str) == Some("info_player_start") && e.get("targetname").map(String::as_str) == Some(targetname)
+        e.get("classname").map(String::as_str) == Some("info_player_start")
+            && e.get("targetname").map(String::as_str) == Some(targetname)
     })?;
     let origin = ent.get("origin").and_then(|s| parse_vec3_field(s))?;
-    let angle = ent.get("angle").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
+    let angle = ent
+        .get("angle")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
     Some((origin, angle))
 }
 
@@ -1412,15 +2066,30 @@ pub fn run_from_args() {
             "--intro-demo" => intro_demo = true,
             "--progress-demo" => progress_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
-            "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
+            "--battle" => {
+                battle_bed = Some(
+                    args.next()
+                        .expect("--battle needs a BATTLE.dat .bed entry name"),
+                )
+            }
             "--battle-demo" => battle_demo = true,
-            "--cine" => cine_script = Some(args.next().expect("--cine needs a SCRIPTS.dat .s entry name")),
+            "--cine" => {
+                cine_script = Some(
+                    args.next()
+                        .expect("--cine needs a SCRIPTS.dat .s entry name"),
+                )
+            }
             "--cine-demo" => cine_demo = true,
             "--menu-demo" => menu_demo = true,
             "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
             "--load" => load_path = Some(args.next().expect("--load needs a save file path")),
-            "--party" => party_override = Some(args.next().expect("--party needs Name1,Name2,Name3 from PARTY_ROSTER")),
+            "--party" => {
+                party_override = Some(
+                    args.next()
+                        .expect("--party needs Name1,Name2,Name3 from PARTY_ROSTER"),
+                )
+            }
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
         }
@@ -1428,9 +2097,31 @@ pub fn run_from_args() {
     let data_dir = data_dir.expect("--data-dir <path-to-anoxdata> is required");
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
-    let map_name =
-        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo || intro_demo || progress_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo || intro_demo || progress_demo {
+    let map_name = map_name.unwrap_or_else(|| {
+        if is_battle
+            || is_cine
+            || encounter_demo
+            || loot_demo
+            || mystech_demo
+            || intro_demo
+            || progress_demo
+        {
+            "bricksd.bsp"
+        } else {
+            "zordos.bsp"
+        }
+        .to_string()
+    });
+    if is_battle
+        || is_cine
+        || menu_demo
+        || audio_demo
+        || encounter_demo
+        || loot_demo
+        || mystech_demo
+        || intro_demo
+        || progress_demo
+    {
         populate = true;
     }
 
@@ -1438,7 +2129,10 @@ pub fn run_from_args() {
     // only mode with meaningful persistent player state); it overrides the
     // default map/populate choice so the correct scene is loaded up front.
     let pending_load = load_path.as_deref().and_then(load_game);
-    let map_name = pending_load.as_ref().map(|s| s.map_name.clone()).unwrap_or(map_name);
+    let map_name = pending_load
+        .as_ref()
+        .map(|s| s.map_name.clone())
+        .unwrap_or(map_name);
     if let Some(ref sg) = pending_load {
         populate = sg.populate;
     }
@@ -1450,8 +2144,16 @@ pub fn run_from_args() {
     // Party tab `[ENTER]` swap interaction.
     let active_party: [String; 3] = party_override
         .map(|s| {
-            let names: Vec<String> = s.split(',').map(|n| n.trim().to_ascii_uppercase()).collect();
-            <[String; 3]>::try_from(names).unwrap_or_else(|v| panic!("--party needs exactly 3 comma-separated names, got {}", v.len()))
+            let names: Vec<String> = s
+                .split(',')
+                .map(|n| n.trim().to_ascii_uppercase())
+                .collect();
+            <[String; 3]>::try_from(names).unwrap_or_else(|v| {
+                panic!(
+                    "--party needs exactly 3 comma-separated names, got {}",
+                    v.len()
+                )
+            })
         })
         .unwrap_or_else(|| PartyInventory::default().active_party);
 
@@ -1459,7 +2161,12 @@ pub fn run_from_args() {
     let hud = HudAssets::load(&data_dir);
     let battle_state = if is_battle {
         let bed_name = battle_bed.unwrap_or_else(|| "bricksd\\bricksd1\\bricksd1.bed".to_string());
-        Some(load_battle_state(&data_dir, &bed_name, &mut scene, &active_party))
+        Some(load_battle_state(
+            &data_dir,
+            &bed_name,
+            &mut scene,
+            &active_party,
+        ))
     } else {
         None
     };
@@ -1489,43 +2196,87 @@ pub fn run_from_args() {
     .expect("create live renderer");
 
     if let Some(cine) = cine_state {
-        run_cine(scene, cine, hud, renderer, window, event_loop, &data_dir, cine_demo, &out_dir);
+        run_cine(
+            scene, cine, hud, renderer, window, event_loop, &data_dir, cine_demo, &out_dir,
+        );
     } else if let Some(battle) = battle_state {
-        run_battle(scene, battle, hud, renderer, window, event_loop, &data_dir, battle_demo, &out_dir);
+        run_battle(
+            scene,
+            battle,
+            hud,
+            renderer,
+            window,
+            event_loop,
+            &data_dir,
+            battle_demo,
+            &out_dir,
+        );
     } else if audio_demo {
-        run_audio_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_audio_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if menu_demo {
         let menu_data = load_fatima_menu(&data_dir);
-        run_menu_demo(scene, hud, menu_data, renderer, window, event_loop, &out_dir);
+        run_menu_demo(
+            scene, hud, menu_data, renderer, window, event_loop, &out_dir,
+        );
     } else if dialogue_demo {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
     } else if door_demo {
         run_door_demo(scene, renderer, window, event_loop, &out_dir);
     } else if save_demo {
-        run_save_demo(scene, renderer, window, event_loop, &data_dir, populate, &out_dir);
+        run_save_demo(
+            scene, renderer, window, event_loop, &data_dir, populate, &out_dir,
+        );
     } else if encounter_demo {
-        run_encounter_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_encounter_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if loot_demo {
-        run_loot_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_loot_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if mystech_demo {
-        run_mystech_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_mystech_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if intro_demo {
-        run_intro_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_intro_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if progress_demo {
-        run_progress_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+        run_progress_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
     } else if flythrough {
-        run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
+        run_flythrough(
+            scene, renderer, window, event_loop, &out_dir, &data_dir, populate,
+        );
     } else if noclip {
         run_noclip(scene, renderer, window, event_loop);
     } else {
-        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate, pending_load, active_party);
+        run_walking(
+            scene,
+            hud,
+            renderer,
+            window,
+            event_loop,
+            data_dir,
+            populate,
+            pending_load,
+            active_party,
+        );
     }
 }
 
 /// Finds a closed door with a clear walkable floor position ~120 units in front
 /// of it (outside the 64-unit proximity trigger) and open space on the far side,
 /// returning `(door_index, approach_eye, door_center, normal_toward_approach)`.
-pub fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState]) -> Option<(usize, Vec3, Vec3, Vec3)> {
+pub fn find_demo_door(
+    bsp: &BspFile,
+    solids: &[SolidSubmodel],
+    doors: &[DoorState],
+) -> Option<(usize, Vec3, Vec3, Vec3)> {
     let mut best: Option<(usize, Vec3, Vec3, Vec3)> = None;
     for (i, d) in doors.iter().enumerate() {
         if d.phase != DoorPhase::Closed {
@@ -1555,7 +2306,11 @@ pub fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorStat
             [Vec3::Y, -Vec3::Y, Vec3::X, -Vec3::X]
         };
         for n in normals {
-            let start = Vec3::new(center.x + n.x * 128.0, center.y + n.y * 128.0, door_mins.z + 44.0);
+            let start = Vec3::new(
+                center.x + n.x * 128.0,
+                center.y + n.y * 128.0,
+                door_mins.z + 44.0,
+            );
             let t_self = trace_combined(bsp, solids, doors, start, start);
             if t_self.start_solid {
                 continue;
@@ -1570,7 +2325,11 @@ pub fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorStat
                 continue; // door didn't block the trace
             }
             // Verify far side is open space (not a fake decorative door into solid void).
-            let far = Vec3::new(center.x - n.x * 64.0, center.y - n.y * 64.0, grounded_start.z);
+            let far = Vec3::new(
+                center.x - n.x * 64.0,
+                center.y - n.y * 64.0,
+                grounded_start.z,
+            );
             if trace_combined(bsp, solids, doors, far, far).start_solid {
                 continue;
             }
@@ -1597,9 +2356,16 @@ pub fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorStat
 ///    and saves `door-1-open.png` from the same approach corridor.
 /// 3. Continues walking through the now-open doorway and asserts the player
 ///    physically crosses past the closed door plane.
-fn run_door_demo(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, event_loop: EventLoop<()>, out_dir: &str) {
-    let (door_idx, start_eye, door_center, approach_normal) = find_demo_door(&scene.bsp, &scene.solids, &scene.doors)
-        .expect("no approachable closed door found in this map for --door-demo");
+fn run_door_demo(
+    mut scene: Scene,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    out_dir: &str,
+) {
+    let (door_idx, start_eye, door_center, approach_normal) =
+        find_demo_door(&scene.bsp, &scene.solids, &scene.doors)
+            .expect("no approachable closed door found in this map for --door-demo");
     let door_model_idx = scene.doors[door_idx].model_idx;
     let door_team = scene.doors[door_idx].team.clone();
     println!(
@@ -1613,17 +2379,31 @@ fn run_door_demo(mut scene: Scene, mut renderer: LiveRenderer, window: Arc<Windo
         door_center.y - approach_normal.y * 64.0,
         start_eye.z,
     );
-    let blocked_trace = trace_combined(&scene.bsp, &scene.solids, &scene.doors, start_eye, far_target);
+    let blocked_trace = trace_combined(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        start_eye,
+        far_target,
+    );
     assert!(
         blocked_trace.fraction < 0.85,
         "expected closed door *{door_model_idx} to block player trace, got fraction={}",
         blocked_trace.fraction
     );
-    println!("door-demo: confirmed closed door blocks movement (trace fraction={:.3})", blocked_trace.fraction);
+    println!(
+        "door-demo: confirmed closed door blocks movement (trace fraction={:.3})",
+        blocked_trace.fraction
+    );
 
     let mut eye = start_eye;
     let mut vertical_vel = 0.0f32;
-    let look_dir = Vec3::new(door_center.x - start_eye.x, door_center.y - start_eye.y, 0.0).normalize();
+    let look_dir = Vec3::new(
+        door_center.x - start_eye.x,
+        door_center.y - start_eye.y,
+        0.0,
+    )
+    .normalize();
     let aspect = renderer.aspect();
     let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
     let out_dir = out_dir.to_string();
@@ -1755,7 +2535,12 @@ fn run_save_demo(
     out_dir: &str,
 ) {
     let waypoints = pick_waypoints(&scene.bsp, 1);
-    let eye0 = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let eye0 = drop_to_floor(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+    );
     let yaw0 = 0.7f32;
     let pitch0 = 0.0f32;
     let aspect = renderer.aspect();
@@ -1817,6 +2602,7 @@ fn run_save_demo(
                             populate,
                             inventory: PartyInventory::default(),
                             quest_log: QuestLog::default(),
+                            ape_state: anox_ape::ApeState::default(),
                         };
                         save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
                         println!("save-demo: wrote {SAVE_PATH}");
@@ -1933,7 +2719,12 @@ fn run_flythrough(
     let waypoints = pick_waypoints(&scene.bsp, 4);
     println!("flythrough waypoints: {waypoints:?}");
     let mut target_index = 0usize;
-    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let mut eye = drop_to_floor(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+    );
     let mut vertical_vel = 0f32;
     let mut shot_index = 0usize;
     let mut last_target = usize::MAX;
@@ -2077,7 +2868,12 @@ struct Keys {
 /// The old free-fly/noclip interactive mode (`--noclip`): WASD + mouse
 /// look, no collision at all, Space/Shift to rise/fall. Kept for
 /// comparison/debugging against the real walking mode below.
-fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, event_loop: EventLoop<()>) {
+fn run_noclip(
+    scene: Scene,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+) {
     let waypoints = pick_waypoints(&scene.bsp, 1);
     let mut eye = waypoints[0] + Vec3::new(0.0, 0.0, 40.0);
     let mut yaw = 0f32;
@@ -2090,16 +2886,42 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
 
     event_loop
         .run(move |event, elwt| match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
-            Event::WindowEvent { event: WindowEvent::MouseInput { state: ElementState::Pressed, .. }, .. } => {
-                if window.set_cursor_grab(CursorGrabMode::Confined).or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked)).is_ok() {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => renderer.resize(size.width, size.height),
+            Event::WindowEvent {
+                event:
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => {
+                if window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
+                    .is_ok()
+                {
                     window.set_cursor_visible(false);
                     cursor_grabbed = true;
                 }
             }
             Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, .. }, .. },
+                event:
+                    WindowEvent::KeyboardInput {
+                        event:
+                            KeyEvent {
+                                physical_key: PhysicalKey::Code(code),
+                                state,
+                                ..
+                            },
+                        ..
+                    },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
@@ -2122,10 +2944,14 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
                     _ => {}
                 }
             }
-            Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
+            Event::DeviceEvent {
+                event: DeviceEvent::MouseMotion { delta },
+                ..
+            } => {
                 if cursor_grabbed {
                     yaw -= delta.0 as f32 * MOUSE_SENS;
-                    pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
+                    pitch = (pitch - delta.1 as f32 * MOUSE_SENS)
+                        .clamp(-89f32.to_radians(), 89f32.to_radians());
                 }
             }
             Event::AboutToWait => {
@@ -2133,9 +2959,17 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
                 let dt = (now - last_frame).as_secs_f32().min(0.1);
                 last_frame = now;
 
-                let forward = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
+                let forward = Vec3::new(
+                    yaw.cos() * pitch.cos(),
+                    yaw.sin() * pitch.cos(),
+                    pitch.sin(),
+                );
                 let right_raw = forward.cross(Vec3::Z).normalize_or_zero();
-                let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
+                let right = if right_raw.length_squared() > 0.0 {
+                    right_raw
+                } else {
+                    Vec3::X
+                };
                 let mut delta = Vec3::ZERO;
                 if keys.forward {
                     delta += forward;
@@ -2159,12 +2993,22 @@ fn run_noclip(scene: Scene, mut renderer: LiveRenderer, window: Arc<Window>, eve
                     eye += delta.normalize() * SPEED * dt;
                 }
 
-                let look_dir = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
+                let look_dir = Vec3::new(
+                    yaw.cos() * pitch.cos(),
+                    yaw.sin() * pitch.cos(),
+                    pitch.sin(),
+                );
                 let view = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
                 let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
                 let view_proj = proj * view;
 
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
                 match renderer.render(view_proj, eye, Some(&visible)) {
                     Ok(_) => {}
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -2197,27 +3041,49 @@ fn run_dialogue_demo(
     event_loop: EventLoop<()>,
     out_dir: &str,
 ) {
-    assert!(!scene.npcs.is_empty(), "no NPC entities found in this map for --dialogue-demo");
+    assert!(
+        !scene.npcs.is_empty(),
+        "no NPC entities found in this map for --dialogue-demo"
+    );
 
     // Prefer a named merchant/story NPC (e.g. npc_zordo) that has a clear walkable vantage.
     let mut selected: Option<(usize, Vec3)> = None;
     let mut order: Vec<usize> = (0..scene.npcs.len()).collect();
-    order.sort_by_key(|&i| if scene.npcs[i].classname.to_ascii_lowercase().contains("zordo") { 0 } else { 1 });
+    order.sort_by_key(|&i| {
+        if scene.npcs[i]
+            .classname
+            .to_ascii_lowercase()
+            .contains("zordo")
+        {
+            0
+        } else {
+            1
+        }
+    });
 
     'outer: for i in order {
         let npc = &scene.npcs[i];
         let npc_eye = npc.origin + Vec3::new(0.0, 0.0, 44.0);
         // Prefer standing in front of the NPC (around their BSP `angle` facing yaw)
         // so the camera frames their face rather than the back of their head.
-        let yaw_offsets = [0.0f32, 20.0, -20.0, 40.0, -40.0, 65.0, -65.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0];
+        let yaw_offsets = [
+            0.0f32, 20.0, -20.0, 40.0, -40.0, 65.0, -65.0, 90.0, -90.0, 120.0, -120.0, 150.0,
+            -150.0, 180.0,
+        ];
         for dist in [135.0f32, 115.0, 160.0, 95.0, 185.0] {
             for off in yaw_offsets {
                 let (s, c) = (npc.facing_yaw_deg + off).to_radians().sin_cos();
-                let cand = Vec3::new(npc.origin.x + c * dist, npc.origin.y + s * dist, npc.origin.z + 44.0);
+                let cand = Vec3::new(
+                    npc.origin.x + c * dist,
+                    npc.origin.y + s * dist,
+                    npc.origin.z + 44.0,
+                );
                 if trace_combined(&scene.bsp, &scene.solids, &scene.doors, cand, cand).start_solid {
                     continue;
                 }
-                let Some((grounded, _)) = ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand) else {
+                let Some((grounded, _)) =
+                    ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand)
+                else {
                     continue;
                 };
                 // Verify clear eye-level visual line of sight (passes over waist-high
@@ -2237,10 +3103,28 @@ fn run_dialogue_demo(
         }
     }
 
-    let (npc_idx, start_eye) = selected.expect("no approachable NPC vantage found for --dialogue-demo");
+    let (npc_idx, start_eye) =
+        selected.expect("no approachable NPC vantage found for --dialogue-demo");
     let npc_pos = scene.npcs[npc_idx].origin;
     let npc_name = scene.npcs[npc_idx].display_name.clone();
     let npc_cn = scene.npcs[npc_idx].classname.clone();
+    let mut demo_ape_state = anox_ape::ApeState::new();
+    let mut demo_ape_session = scene.gameflow_ape.as_ref().and_then(|ape| {
+        let npc = scene.npcs.get(npc_idx)?;
+        start_ape_dialogue(ape, npc_idx, &npc.dialogue_windows, &mut demo_ape_state).0
+    });
+    if let Some(ape) = scene.gameflow_ape.as_ref() {
+        for _ in 0..8 {
+            let Some(session) = demo_ape_session.take() else {
+                break;
+            };
+            if !session.active.choices.is_empty() || session.active.goto_flow.is_none() {
+                demo_ape_session = Some(session);
+                break;
+            }
+            demo_ape_session = advance_ape_dialogue(ape, session, false, &mut demo_ape_state).0;
+        }
+    }
     println!(
         "dialogue-demo: selected NPC #{npc_idx} ({npc_cn:?}, {npc_name:?}, {} APE lines) from eye={start_eye:?} -> origin={npc_pos:?}",
         scene.npcs[npc_idx].lines.len()
@@ -2288,8 +3172,12 @@ fn run_dialogue_demo(
                 let desired_state = if in_dialogue { 2 } else if near.is_some() { 1 } else { 0 };
                 let ui_batches = if in_dialogue {
                     let npc = &scene.npcs[npc_idx];
-                    let (spk, txt) = &npc.lines[0];
-                    hud.build_ui(w, h, None, Some((spk, txt, 0, npc.lines.len())))
+                    if let Some(session) = demo_ape_session.as_ref() {
+                        hud.build_ape_dialogue_ui(w, h, &session.active, session.selected_choice)
+                    } else {
+                        let (spk, txt) = &npc.lines[0];
+                        hud.build_ui(w, h, None, Some((spk, txt, 0, npc.lines.len())))
+                    }
                 } else if near.is_some() {
                     let prompt = format!("[E] TALK TO {}", npc_name.to_ascii_uppercase());
                     hud.build_ui(w, h, Some(&prompt), None)
@@ -2320,8 +3208,12 @@ fn run_dialogue_demo(
 
                 if in_dialogue && !saved && ticks >= 22 {
                     let npc = &scene.npcs[npc_idx];
-                    let (spk, txt) = &npc.lines[0];
-                    let shot_ui = hud.build_ui(WIDTH, HEIGHT, None, Some((spk, txt, 0, npc.lines.len())));
+                    let shot_ui = if let Some(session) = demo_ape_session.as_ref() {
+                        hud.build_ape_dialogue_ui(WIDTH, HEIGHT, &session.active, session.selected_choice)
+                    } else {
+                        let (spk, txt) = &npc.lines[0];
+                        hud.build_ui(WIDTH, HEIGHT, None, Some((spk, txt, 0, npc.lines.len())))
+                    };
                     let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
                     let shot_vp = shot_proj * view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
@@ -2341,7 +3233,8 @@ fn run_dialogue_demo(
                         .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!(
                         "dialogue-demo: wrote {path} (eye={eye:?}, dist={dist:.1}, speaker={:?}, text={:?})",
-                        npc.lines[0].0, npc.lines[0].1
+                        demo_ape_session.as_ref().map(|s| s.active.speaker.as_str()).unwrap_or(&npc.lines[0].0),
+                        demo_ape_session.as_ref().map(|s| s.active.text.as_str()).unwrap_or(&npc.lines[0].1)
                     );
                     saved = true;
                 }
@@ -2379,16 +3272,38 @@ fn run_walking(
         sg.eye
     } else {
         let waypoints = pick_waypoints(&scene.bsp, 1);
-        drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0))
+        drop_to_floor(
+            &scene.bsp,
+            &scene.solids,
+            &scene.doors,
+            waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+        )
     };
     let mut vertical_vel = initial_load.as_ref().map(|s| s.vertical_vel).unwrap_or(0.0);
     let mut yaw = initial_load.as_ref().map(|s| s.yaw).unwrap_or(0.0);
     let mut pitch = initial_load.as_ref().map(|s| s.pitch).unwrap_or(0.0);
-    let mut inventory = initial_load.as_ref().map(|s| s.inventory.clone()).unwrap_or_else(|| PartyInventory { active_party, ..Default::default() });
-    let mut quest_log = initial_load.as_ref().map(|s| s.quest_log.clone()).unwrap_or_default();
+    let mut inventory = initial_load
+        .as_ref()
+        .map(|s| s.inventory.clone())
+        .unwrap_or_else(|| PartyInventory {
+            active_party,
+            ..Default::default()
+        });
+    let mut quest_log = initial_load
+        .as_ref()
+        .map(|s| s.quest_log.clone())
+        .unwrap_or_default();
+    let mut ape_state = initial_load
+        .as_ref()
+        .map(|s| s.ape_state.clone())
+        .unwrap_or_default();
+    sync_ape_state_from_quest_log(&quest_log, &mut ape_state);
     let mut loot_rng = LootRng::seeded();
     if initial_load.is_some() {
-        println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
+        println!(
+            "loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}",
+            scene.map_name, inventory.credits
+        );
     }
     let mut keys = Keys::default();
     let mut jump_pressed = false;
@@ -2402,11 +3317,17 @@ fn run_walking(
     println!("audio: started live mixer backend={}", audio.backend_name());
 
     let menu_data = load_fatima_menu(&data_dir);
-    quest_log.apply_commands(&scene.quest_entry_commands);
+    apply_map_transition_ape(scene.gameflow_ape.as_ref(), &mut quest_log, &mut ape_state);
     let mut menu_open = false;
     let mut menu_state = FatimaMenuState::default();
-    type UiStateKey = (Option<usize>, Option<(usize, usize)>, Option<(usize, usize)>, (u32, u32));
+    type UiStateKey = (
+        Option<usize>,
+        Option<(usize, usize)>,
+        Option<(usize, usize)>,
+        (u32, u32),
+    );
     let mut active_dialogue: Option<(usize, usize)> = None;
+    let mut ape_dialogue: Option<ApeDialogueSession> = None;
     let mut last_ui_key: UiStateKey = (None, None, None, (0, 0));
     const MOUSE_SENS: f32 = 0.0025;
     // `Option` so the map-transition sites below (`trigger_changelevel`
@@ -2441,7 +3362,8 @@ fn run_walking(
     let mut pre_cutscene_model_count = 0usize;
     if initial_load.is_none() {
         if let Some(script_name) = scene.intro_script.clone() {
-            let (state, voices, pre_count) = start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
+            let (state, voices, pre_count) =
+                start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
             cutscene = Some(state);
             cutscene_voices = voices;
             pre_cutscene_model_count = pre_count;
@@ -2499,6 +3421,7 @@ fn run_walking(
                     menu_open = !menu_open;
                     if menu_open {
                         active_dialogue = None;
+                        ape_dialogue = None;
                         if cursor_grabbed {
                             let _ = window.set_cursor_grab(CursorGrabMode::None);
                             window.set_cursor_visible(true);
@@ -2546,26 +3469,64 @@ fn run_walking(
                     return;
                 }
                 match code {
+                    KeyCode::ArrowUp if pressed && !repeat && ape_dialogue.is_some() => {
+                        if let Some(session) = ape_dialogue.as_mut() {
+                            session.selected_choice = session.selected_choice.saturating_sub(1);
+                            last_ui_key = (None, None, None, (0, 0));
+                        }
+                    }
+                    KeyCode::ArrowDown if pressed && !repeat && ape_dialogue.is_some() => {
+                        if let Some(session) = ape_dialogue.as_mut() {
+                            if !session.active.choices.is_empty() {
+                                session.selected_choice = (session.selected_choice + 1).min(session.active.choices.len() - 1);
+                                last_ui_key = (None, None, None, (0, 0));
+                            }
+                        }
+                    }
                     KeyCode::KeyW | KeyCode::ArrowUp => keys.forward = pressed,
                     KeyCode::KeyS | KeyCode::ArrowDown => keys.back = pressed,
                     KeyCode::KeyA | KeyCode::ArrowLeft => keys.left = pressed,
                     KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
                     KeyCode::Space => jump_pressed = pressed,
-                    KeyCode::KeyE if pressed && !repeat => {
-                        if let Some((npc_i, line_i)) = active_dialogue {
+                    KeyCode::KeyE | KeyCode::Enter if pressed && !repeat => {
+                        if let Some(session) = ape_dialogue.take() {
+                            let select_choice = !session.active.choices.is_empty();
+                            if let Some(ape) = scene.gameflow_ape.as_ref() {
+                                let (next, _effects) = advance_ape_dialogue(ape, session, select_choice, &mut ape_state);
+                                ape_dialogue = next;
+                                sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                            }
+                            last_ui_key = (None, None, None, (0, 0));
+                        } else if let Some((npc_i, line_i)) = active_dialogue {
                             let total = scene.npcs.get(npc_i).map(|n| n.lines.len()).unwrap_or(0);
                             if line_i + 1 < total {
                                 active_dialogue = Some((npc_i, line_i + 1));
                             } else {
                                 active_dialogue = None;
                             }
+                            last_ui_key = (None, None, None, (0, 0));
                         } else if let Some(npc_i) = nearest_npc(&scene.npcs, eye, 155.0) {
-                            active_dialogue = Some((npc_i, 0));
+                            let started = scene.gameflow_ape.as_ref().and_then(|ape| {
+                                let npc = scene.npcs.get(npc_i)?;
+                                if npc.dialogue_windows.is_empty() {
+                                    return None;
+                                }
+                                Some(start_ape_dialogue(ape, npc_i, &npc.dialogue_windows, &mut ape_state))
+                            });
+                            if let Some((session, _effects)) = started {
+                                ape_dialogue = session;
+                                sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                            } else if scene.npcs.get(npc_i).is_some() {
+                                active_dialogue = Some((npc_i, 0));
+                            }
+                            last_ui_key = (None, None, None, (0, 0));
                         }
                     }
                     KeyCode::Escape if pressed && !repeat => {
-                        if active_dialogue.is_some() {
+                        if active_dialogue.is_some() || ape_dialogue.is_some() {
                             active_dialogue = None;
+                            ape_dialogue = None;
+                            last_ui_key = (None, None, None, (0, 0));
                         } else if cursor_grabbed {
                             let _ = window.set_cursor_grab(CursorGrabMode::None);
                             window.set_cursor_visible(true);
@@ -2584,6 +3545,7 @@ fn run_walking(
                             populate,
                             inventory: inventory.clone(),
                             quest_log: quest_log.clone(),
+                            ape_state: ape_state.clone(),
                         };
                         match save_game(SAVE_PATH, &save) {
                             Ok(()) => println!(
@@ -2617,7 +3579,9 @@ fn run_walking(
                             vertical_vel = save.vertical_vel;
                             inventory = save.inventory;
                             quest_log = save.quest_log;
+                            ape_state = save.ape_state;
                             active_dialogue = None;
+                            ape_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, (0, 0));
                             println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
@@ -2715,12 +3679,23 @@ fn run_walking(
                         cine_render(&mut scene, cstate, renderer.as_mut().unwrap(), &hud, &window, cutscene_t, false);
                     }
                 } else {
+                    if let (Some(ape), Some(session)) = (scene.gameflow_ape.as_ref(), ape_dialogue.take()) {
+                        let previous = session.active.clone();
+                        let (next, _effects) = tick_ape_dialogue(ape, session, &mut ape_state);
+                        let changed = next.as_ref().is_none_or(|session| session.active != previous);
+                        ape_dialogue = next;
+                        sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                        if changed {
+                            last_ui_key = (None, None, None, (0, 0));
+                        }
+                    }
+                    let dialogue_active = active_dialogue.is_some() || ape_dialogue.is_some();
                     let forward_look = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
                     let forward_flat = Vec3::new(yaw.cos(), yaw.sin(), 0.0).normalize_or_zero();
                     let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
                     let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
                     let mut wish = Vec3::ZERO;
-                    if active_dialogue.is_none() && !menu_open {
+                    if !dialogue_active && !menu_open {
                         if keys.forward {
                             wish += forward_flat;
                         }
@@ -2738,7 +3713,7 @@ fn run_walking(
 
                     update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
                     let (new_eye, new_vz, _grounded) =
-                        step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && active_dialogue.is_none() && !menu_open, dt);
+                        step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
                     eye = new_eye;
                     vertical_vel = new_vz;
 
@@ -2752,6 +3727,7 @@ fn run_walking(
                             eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                             vertical_vel = 0.0;
                             active_dialogue = None;
+                            ape_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, (0, 0));
                             monster_defeated.clear();
@@ -2767,7 +3743,11 @@ fn run_walking(
                                 .expect("create live renderer for new map"),
                             );
                             scene = new_scene;
-                            quest_log.apply_commands(&scene.quest_entry_commands);
+                            apply_map_transition_ape(
+                                scene.gameflow_ape.as_ref(),
+                                &mut quest_log,
+                                &mut ape_state,
+                            );
                             if let Some(script_name) = scene.intro_script.clone() {
                                 let (state, voices, pre_count) =
                                     start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
@@ -2787,7 +3767,7 @@ fn run_walking(
                     // `MonsterTrigger`/`battle_encounters_for_map` docs for how the
                     // specific `.bed` is chosen - a reimplementation choice, not
                     // reverse-engineered retail data).
-                    if active_dialogue.is_none() && !menu_open {
+                    if !dialogue_active && !menu_open {
                         for (i, trig) in scene.monster_triggers.iter().enumerate() {
                             if monster_defeated.contains(&i) || scene.battle_encounters.is_empty() {
                                 continue;
@@ -2835,6 +3815,8 @@ fn run_walking(
                             let (w, h) = renderer.as_ref().unwrap().size();
                             let ui = if menu_open {
                                 build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, w, h)
+                            } else if let Some(session) = ape_dialogue.as_ref() {
+                                hud.build_ape_dialogue_ui(w, h, &session.active, session.selected_choice)
                             } else if let Some((npc_i, line_i)) = active_dialogue {
                                 if let Some(npc) = scene.npcs.get(npc_i) {
                                     let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
@@ -2874,7 +3856,6 @@ fn run_walking(
         })
         .expect("event loop");
 }
-
 
 // ---------------------------------------------------------------------
 // Milestone 16: Live Tactical Turn-Based Battle Engine (`--battle` / `--battle-demo`)
@@ -2926,7 +3907,11 @@ impl BattleCombatant {
             entity_transform(pos, Vec3::new(0.0, yaw, 0.0), Vec3::ONE)
         } else {
             // Defeated combatant tilts down flat onto the arena floor.
-            entity_transform(pos + Vec3::new(0.0, 0.0, 8.0), Vec3::new(82.0, yaw, 0.0), Vec3::ONE)
+            entity_transform(
+                pos + Vec3::new(0.0, 0.0, 8.0),
+                Vec3::new(82.0, yaw, 0.0),
+                Vec3::ONE,
+            )
         }
     }
 
@@ -3005,11 +3990,19 @@ impl EquippedMystech {
 /// real attack device (shouldn't happen in practice since only entries
 /// with both `mystech_element`/`mystech_tier` are ever offered for
 /// equipping - see the Fatima MysTech tab's `[ENTER] EQUIP` handling).
-pub fn resolve_equipped_mystech(data_dir: &str, inventory: &PartyInventory) -> Option<EquippedMystech> {
+pub fn resolve_equipped_mystech(
+    data_dir: &str,
+    inventory: &PartyInventory,
+) -> Option<EquippedMystech> {
     let name = inventory.equipped_mystech.as_ref()?;
     let mut gdb = GdbDatabase::new();
     if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
-        let gdb_names: Vec<String> = oa.entries().iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb")).map(|e| e.name.clone()).collect();
+        let gdb_names: Vec<String> = oa
+            .entries()
+            .iter()
+            .filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb"))
+            .map(|e| e.name.clone())
+            .collect();
         for n in gdb_names {
             if let Ok(bytes) = oa.extract(&n) {
                 let _ = gdb.parse_and_add(n, &bytes);
@@ -3021,7 +4014,13 @@ pub fn resolve_equipped_mystech(data_dir: &str, inventory: &PartyInventory) -> O
     let tier = anox_gdb::mystech_tier(obj)?;
     let buy_value = obj.buy_value().unwrap_or(0);
     let desc = obj.desc().unwrap_or("Mystech device.").to_string();
-    Some(EquippedMystech { name: name.clone(), element, tier, buy_value, desc })
+    Some(EquippedMystech {
+        name: name.clone(),
+        element,
+        tier,
+        buy_value,
+        desc,
+    })
 }
 
 fn parse_damage_hp(spec: Option<&str>, default_hp: i32) -> i32 {
@@ -3069,7 +4068,11 @@ fn append_ctc_combatant(
         return None;
     }
     let (pmin, _) = model_parts_bounds(&parts);
-    let xform = entity_transform(origin - Vec3::new(0.0, 0.0, pmin.z), Vec3::new(0.0, yaw_deg, 0.0), Vec3::ONE);
+    let xform = entity_transform(
+        origin - Vec3::new(0.0, 0.0, pmin.z),
+        Vec3::new(0.0, yaw_deg, 0.0),
+        Vec3::ONE,
+    );
     let mut indices = Vec::new();
     for (skin_idx, part_mesh) in parts {
         if part_mesh.indices.is_empty() {
@@ -3078,7 +4081,10 @@ fn append_ctc_combatant(
         let idx = scene_models.len();
         scene_models.push(SceneModel {
             mesh: part_mesh,
-            texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+            texture: skins
+                .get(&skin_idx)
+                .cloned()
+                .unwrap_or_else(LoadedTexture::white_1x1),
             transform: xform,
             tint: [1.0, 1.0, 1.0, 1.0],
             light_bias: [0.22, 0.22, 0.24],
@@ -3099,7 +4105,10 @@ fn append_entity_combatant(
     let def = table.get(classname)?;
     let (raw_model, wanted_profile) = def.model_and_profile();
     let rel_raw = raw_model.replace('/', "\\");
-    let rel = rel_raw.strip_prefix("models\\").unwrap_or(&rel_raw).to_string();
+    let rel = rel_raw
+        .strip_prefix("models\\")
+        .unwrap_or(&rel_raw)
+        .to_string();
     let entry = models_archive
         .entries()
         .iter()
@@ -3140,7 +4149,11 @@ fn append_entity_combatant(
         .flat_map(|(_, m)| m.vertices.iter())
         .map(|v| v.position[2])
         .fold(f32::MAX, f32::min);
-    let xform = entity_transform(origin - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, yaw_deg, 0.0), Vec3::ONE);
+    let xform = entity_transform(
+        origin - Vec3::new(0.0, 0.0, min_z),
+        Vec3::new(0.0, yaw_deg, 0.0),
+        Vec3::ONE,
+    );
     let mut indices = Vec::with_capacity(parts.len());
     for (skin_idx, mesh) in parts {
         let texture = mda_skins
@@ -3171,9 +4184,18 @@ fn append_entity_combatant(
 /// Finds a clean elevated 3/4 tactical battle camera looking across BOTH teams
 /// (perpendicular to the party-vs-enemy line so neither team blocks the other)
 /// while verifying open BSP space and clear eye-level LOS to the arena center.
-pub fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, manager_origin: Option<Vec3>) -> (Vec3, Vec3) {
+pub fn find_battle_camera(
+    bsp: &BspFile,
+    party_center: Vec3,
+    enemy_center: Vec3,
+    manager_origin: Option<Vec3>,
+) -> (Vec3, Vec3) {
     let arena_center = (party_center + enemy_center) * 0.5 + Vec3::new(0.0, 0.0, 36.0);
-    let axis = Vec3::new(enemy_center.x - party_center.x, enemy_center.y - party_center.y, 0.0);
+    let axis = Vec3::new(
+        enemy_center.x - party_center.x,
+        enemy_center.y - party_center.y,
+        0.0,
+    );
     let base_yaw = if axis.length_squared() > 1.0 {
         axis.y.atan2(axis.x).to_degrees()
     } else {
@@ -3182,7 +4204,9 @@ pub fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3,
 
     // Prefer perpendicular + slightly behind-party-shoulder angles (roughly +75°/+105°/-75°/-105°)
     // so the party stands cleanly on one side and enemies on the other across the frame.
-    let angle_offsets = [105.0f32, -105.0, 80.0, -80.0, 125.0, -125.0, 60.0, -60.0, 145.0, -145.0, 35.0, -35.0];
+    let angle_offsets = [
+        105.0f32, -105.0, 80.0, -80.0, 125.0, -125.0, 60.0, -60.0, 145.0, -145.0, 35.0, -35.0,
+    ];
     let dists = [255.0f32, 220.0, 290.0, 185.0, 330.0];
     let heights = [82.0f32, 64.0, 105.0, 48.0];
 
@@ -3190,7 +4214,11 @@ pub fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3,
         for &d in &dists {
             for &off in &angle_offsets {
                 let (s, c) = (base_yaw + off).to_radians().sin_cos();
-                let eye = Vec3::new(arena_center.x + c * d, arena_center.y + s * d, arena_center.z + h);
+                let eye = Vec3::new(
+                    arena_center.x + c * d,
+                    arena_center.y + s * d,
+                    arena_center.z + h,
+                );
                 let leaf = bsp.leaf_at(to_bsp_vec(eye));
                 if (leaf.contents & anox_bsp::CONTENTS_SOLID) != 0 {
                     continue;
@@ -3260,30 +4288,102 @@ pub struct PartyMemberSpec {
 /// party members (only `#monster` stats come from real `OBJECTS.dat`
 /// fields).
 pub const PARTY_ROSTER: [PartyMemberSpec; 7] = [
-    PartyMemberSpec { name: "BOOTS", classname: "character_boots", ctc_path: Some("grumpos\\boots.ctc"), max_hp: 130, max_energy: 80, speed: 0.34, melee_dmg: 24 },
-    PartyMemberSpec { name: "STILETTO", classname: "character_stiletto", ctc_path: Some("stiletto\\stiletto.ctc"), max_hp: 115, max_energy: 95, speed: 0.38, melee_dmg: 28 },
-    PartyMemberSpec { name: "GRUMPOS", classname: "character_grumpos", ctc_path: Some("grumpos\\grumpos.ctc"), max_hp: 145, max_energy: 70, speed: 0.29, melee_dmg: 22 },
-    PartyMemberSpec { name: "RHO", classname: "character_rho", ctc_path: Some("rho\\rho.ctc"), max_hp: 100, max_energy: 110, speed: 0.31, melee_dmg: 16 },
-    PartyMemberSpec { name: "PACO", classname: "character_paco", ctc_path: Some("paco\\paco.ctc"), max_hp: 150, max_energy: 60, speed: 0.33, melee_dmg: 30 },
-    PartyMemberSpec { name: "PAL", classname: "character_pal", ctc_path: None, max_hp: 90, max_energy: 120, speed: 0.36, melee_dmg: 18 },
-    PartyMemberSpec { name: "DEMOCRATUS", classname: "character_democratus", ctc_path: None, max_hp: 160, max_energy: 50, speed: 0.25, melee_dmg: 26 },
+    PartyMemberSpec {
+        name: "BOOTS",
+        classname: "character_boots",
+        ctc_path: Some("grumpos\\boots.ctc"),
+        max_hp: 130,
+        max_energy: 80,
+        speed: 0.34,
+        melee_dmg: 24,
+    },
+    PartyMemberSpec {
+        name: "STILETTO",
+        classname: "character_stiletto",
+        ctc_path: Some("stiletto\\stiletto.ctc"),
+        max_hp: 115,
+        max_energy: 95,
+        speed: 0.38,
+        melee_dmg: 28,
+    },
+    PartyMemberSpec {
+        name: "GRUMPOS",
+        classname: "character_grumpos",
+        ctc_path: Some("grumpos\\grumpos.ctc"),
+        max_hp: 145,
+        max_energy: 70,
+        speed: 0.29,
+        melee_dmg: 22,
+    },
+    PartyMemberSpec {
+        name: "RHO",
+        classname: "character_rho",
+        ctc_path: Some("rho\\rho.ctc"),
+        max_hp: 100,
+        max_energy: 110,
+        speed: 0.31,
+        melee_dmg: 16,
+    },
+    PartyMemberSpec {
+        name: "PACO",
+        classname: "character_paco",
+        ctc_path: Some("paco\\paco.ctc"),
+        max_hp: 150,
+        max_energy: 60,
+        speed: 0.33,
+        melee_dmg: 30,
+    },
+    PartyMemberSpec {
+        name: "PAL",
+        classname: "character_pal",
+        ctc_path: None,
+        max_hp: 90,
+        max_energy: 120,
+        speed: 0.36,
+        melee_dmg: 18,
+    },
+    PartyMemberSpec {
+        name: "DEMOCRATUS",
+        classname: "character_democratus",
+        ctc_path: None,
+        max_hp: 160,
+        max_energy: 50,
+        speed: 0.25,
+        melee_dmg: 26,
+    },
 ];
 
 pub fn party_member_spec(name: &str) -> &'static PartyMemberSpec {
-    PARTY_ROSTER.iter().find(|p| p.name.eq_ignore_ascii_case(name)).unwrap_or(&PARTY_ROSTER[0])
+    PARTY_ROSTER
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .unwrap_or(&PARTY_ROSTER[0])
 }
 
-pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, active_party: &[String; 3]) -> BattleState {
-    let mut battle_archive =
-        AdatArchive::open(format!("{data_dir}/BATTLE.dat")).unwrap_or_else(|e| panic!("opening BATTLE.dat: {e}"));
+pub fn load_battle_state(
+    data_dir: &str,
+    bed_name: &str,
+    scene: &mut Scene,
+    active_party: &[String; 3],
+) -> BattleState {
+    let mut battle_archive = AdatArchive::open(format!("{data_dir}/BATTLE.dat"))
+        .unwrap_or_else(|e| panic!("opening BATTLE.dat: {e}"));
     let bed_entry = battle_archive
         .entries()
         .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(bed_name) || e.name.to_ascii_lowercase().ends_with(&bed_name.to_ascii_lowercase()))
+        .find(|e| {
+            e.name.eq_ignore_ascii_case(bed_name)
+                || e.name
+                    .to_ascii_lowercase()
+                    .ends_with(&bed_name.to_ascii_lowercase())
+        })
         .map(|e| e.name.clone())
         .unwrap_or_else(|| panic!("encounter {bed_name:?} not found in BATTLE.dat"));
-    let bed_bytes = battle_archive.extract(&bed_entry).unwrap_or_else(|e| panic!("extracting {bed_entry}: {e}"));
-    let encounter = BattleEncounter::parse(&bed_bytes).unwrap_or_else(|e| panic!("parsing {bed_entry}: {e}"));
+    let bed_bytes = battle_archive
+        .extract(&bed_entry)
+        .unwrap_or_else(|e| panic!("extracting {bed_entry}: {e}"));
+    let encounter =
+        BattleEncounter::parse(&bed_bytes).unwrap_or_else(|e| panic!("parsing {bed_entry}: {e}"));
 
     // Load full OBJECTS.dat GDB database for #monster stats, classnames, and AI paths.
     let mut gdb = GdbDatabase::new();
@@ -3301,10 +4401,13 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
         }
     }
 
-    let mut models_archive =
-        AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-    let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
-    let entity_table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+    let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+        .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+    let entity_raw = models_archive
+        .extract("entity.dat")
+        .unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+    let entity_table =
+        EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
 
     // Gather party start positions (`start1`, `start2`, `start3`).
     let mut start_nodes: Vec<_> = encounter.start_positions().cloned().collect();
@@ -3326,14 +4429,33 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
         let pos_node = sp
             .targetname
             .as_deref()
-            .and_then(|tn| encounter.positions.iter().find(|p| p.message.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(tn))))
-            .or_else(|| encounter.positions.iter().find(|p| p.message.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&format!("monster{}", i + 1)))));
-        let origin = pos_node.map(|p| Vec3::from(p.origin)).unwrap_or_else(|| Vec3::from(sp.origin));
+            .and_then(|tn| {
+                encounter.positions.iter().find(|p| {
+                    p.message
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(tn))
+                })
+            })
+            .or_else(|| {
+                encounter.positions.iter().find(|p| {
+                    p.message
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(&format!("monster{}", i + 1)))
+                })
+            });
+        let origin = pos_node
+            .map(|p| Vec3::from(p.origin))
+            .unwrap_or_else(|| Vec3::from(sp.origin));
         enemy_origins.push((origin, pos_node.and_then(|p| p.uid)));
     }
 
     let party_center = if !start_nodes.is_empty() {
-        start_nodes.iter().take(3).map(|p| Vec3::from(p.origin)).sum::<Vec3>() / start_nodes.len().min(3) as f32
+        start_nodes
+            .iter()
+            .take(3)
+            .map(|p| Vec3::from(p.origin))
+            .sum::<Vec3>()
+            / start_nodes.len().min(3) as f32
     } else {
         Vec3::ZERO
     };
@@ -3356,16 +4478,30 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
         let spec = party_member_spec(member_name);
         let origin = Vec3::from(node.origin);
         let yaw_deg = yaw_toward(origin, enemy_center);
-        let (model_indices, base_z_offset, model_yaw_offset) = if let Some(ctc_path) = spec.ctc_path {
+        let (model_indices, base_z_offset, model_yaw_offset) = if let Some(ctc_path) = spec.ctc_path
+        {
             // Skinned `.ctc` meshes face +Y in local space (unlike Quake/MD2's
             // +X), so subtract 90° so `yaw_deg` aims their front at the enemy team.
             let model_yaw_offset = -90.0;
-            let (indices, z) = append_ctc_combatant(&mut models_archive, ctc_path, origin, yaw_deg + model_yaw_offset, &mut scene.models)
-                .unwrap_or((Vec::new(), 0.0));
+            let (indices, z) = append_ctc_combatant(
+                &mut models_archive,
+                ctc_path,
+                origin,
+                yaw_deg + model_yaw_offset,
+                &mut scene.models,
+            )
+            .unwrap_or((Vec::new(), 0.0));
             (indices, z, model_yaw_offset)
         } else {
-            let (indices, z) = append_entity_combatant(&mut models_archive, &entity_table, spec.classname, origin, yaw_deg, &mut scene.models)
-                .unwrap_or((Vec::new(), 0.0));
+            let (indices, z) = append_entity_combatant(
+                &mut models_archive,
+                &entity_table,
+                spec.classname,
+                origin,
+                yaw_deg,
+                &mut scene.models,
+            )
+            .unwrap_or((Vec::new(), 0.0));
             (indices, z, 0.0)
         };
         combatants.push(BattleCombatant {
@@ -3396,9 +4532,15 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
     // 2) Enemy spawns resolved through OBJECTS.dat (#monster) + BATTLE.dat (ai/*.txt) + MODELS.dat (entity.dat).
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     for (i, sp) in encounter.spawns.iter().enumerate() {
-        let base_monster_name = sp.weighted_choices().first().map(|(n, _)| *n).unwrap_or(&sp.monster_name);
+        let base_monster_name = sp
+            .weighted_choices()
+            .first()
+            .map(|(n, _)| *n)
+            .unwrap_or(&sp.monster_name);
         let gdb_obj = gdb.get(base_monster_name);
-        let classname = gdb_obj.and_then(|o| o.classname()).unwrap_or("monster_drugpusher");
+        let classname = gdb_obj
+            .and_then(|o| o.classname())
+            .unwrap_or("monster_drugpusher");
         let max_hp = gdb_obj.and_then(|o| o.get_int("maxhp")).unwrap_or(100) as i32;
         let max_energy = gdb_obj.and_then(|o| o.get_int("maxenergy")).unwrap_or(80) as i32;
         let melee_dmg = parse_damage_hp(gdb_obj.and_then(|o| o.get_str("damage")), 25);
@@ -3423,11 +4565,19 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
 
         let (origin, pos_uid) = enemy_origins[i];
         let yaw_deg = yaw_toward(origin, party_center);
-        let (model_indices, base_z_offset) =
-            append_entity_combatant(&mut models_archive, &entity_table, classname, origin, yaw_deg, &mut scene.models)
-                .unwrap_or((Vec::new(), 0.0));
+        let (model_indices, base_z_offset) = append_entity_combatant(
+            &mut models_archive,
+            &entity_table,
+            classname,
+            origin,
+            yaw_deg,
+            &mut scene.models,
+        )
+        .unwrap_or((Vec::new(), 0.0));
 
-        let cnt = name_counts.entry(base_monster_name.to_string()).or_insert(0);
+        let cnt = name_counts
+            .entry(base_monster_name.to_string())
+            .or_insert(0);
         *cnt += 1;
         let label = if encounter.spawns.len() > 1 {
             format!("{} #{}", base_monster_name.to_ascii_uppercase(), *cnt)
@@ -3464,8 +4614,17 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
     let mut particles_archive = AdatArchive::open(format!("{data_dir}/PARTICLES.dat")).ok();
     let mut apd_effects = Vec::new();
     if let Some(ref mut pa) = particles_archive {
-        for wanted in ["343\\blue_mystech.apd", "jake\\cineend\\bob_spawn_explosion_purple.apd", "fatima_appear.apd"] {
-            if let Some(entry) = pa.entries().iter().find(|e| e.name.eq_ignore_ascii_case(wanted)).map(|e| e.name.clone()) {
+        for wanted in [
+            "343\\blue_mystech.apd",
+            "jake\\cineend\\bob_spawn_explosion_purple.apd",
+            "fatima_appear.apd",
+        ] {
+            if let Some(entry) = pa
+                .entries()
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(wanted))
+                .map(|e| e.name.clone())
+            {
                 if let Ok(bytes) = pa.extract(&entry) {
                     if let Ok(apd) = ApdFile::parse(&bytes) {
                         apd_effects.push(apd);
@@ -3477,8 +4636,13 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
 
     let first_enemy = combatants.iter().position(|c| !c.is_party).unwrap_or(0);
     let mgr_origin = encounter.manager.as_ref().map(|m| Vec3::from(m.origin));
-    let (cam_base_eye, cam_target) = find_battle_camera(&scene.bsp, party_center, enemy_center, mgr_origin);
-    let cam_orbit_speed = encounter.manager.as_ref().map(|m| m.cam_idle_speed).unwrap_or(-10.0);
+    let (cam_base_eye, cam_target) =
+        find_battle_camera(&scene.bsp, party_center, enemy_center, mgr_origin);
+    let cam_orbit_speed = encounter
+        .manager
+        .as_ref()
+        .map(|m| m.cam_idle_speed)
+        .unwrap_or(-10.0);
 
     println!(
         "battle: loaded {bed_entry} ({} tactical nodes, {} party, {} enemies, {} APD VFX); cam eye={cam_base_eye:?} -> target={cam_target:?}",
@@ -3493,7 +4657,10 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
         combatants,
         selected_enemy: first_enemy,
         active_hero: None,
-        combat_log: format!("ENCOUNTER START: {} HOSTILES DETECTED!", name_counts.values().sum::<usize>()),
+        combat_log: format!(
+            "ENCOUNTER START: {} HOSTILES DETECTED!",
+            name_counts.values().sum::<usize>()
+        ),
         turn_banner: "ATB GAUGES CHARGING...".to_string(),
         apd_effects,
         active_fx: Vec::new(),
@@ -3509,7 +4676,13 @@ pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, acti
 /// state (`sl.hp < 50%`, `sl.naden > 0`, `default`), returning `(verb, target_idx, dmg, use_vfx)`.
 pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, usize, i32, bool) {
     let enemy = &state.combatants[enemy_idx];
-    let alive_heroes: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| c.is_party && c.alive()).map(|(i, _)| i).collect();
+    let alive_heroes: Vec<usize> = state
+        .combatants
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_party && c.alive())
+        .map(|(i, _)| i)
+        .collect();
     if alive_heroes.is_empty() {
         return ("pass".into(), 0, 0, false);
     }
@@ -3517,11 +4690,20 @@ pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, us
     let adjacent_heroes: Vec<usize> = enemy
         .pos_uid
         .map(|uid| {
-            let nbrs: Vec<u32> = state.encounter.neighbors(uid).into_iter().map(|(e, _)| e.target_uid).collect();
+            let nbrs: Vec<u32> = state
+                .encounter
+                .neighbors(uid)
+                .into_iter()
+                .map(|(e, _)| e.target_uid)
+                .collect();
             alive_heroes
                 .iter()
                 .copied()
-                .filter(|&hi| state.combatants[hi].pos_uid.is_some_and(|hu| nbrs.contains(&hu)))
+                .filter(|&hi| {
+                    state.combatants[hi]
+                        .pos_uid
+                        .is_some_and(|hu| nbrs.contains(&hu))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -3539,7 +4721,11 @@ pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, us
                 rule.conditions.iter().all(|cond| {
                     let c = cond.trim().to_ascii_lowercase();
                     if let Some(rest) = c.strip_prefix("sl.hp <") {
-                        let thr = rest.trim().trim_end_matches('%').parse::<f32>().unwrap_or(50.0);
+                        let thr = rest
+                            .trim()
+                            .trim_end_matches('%')
+                            .parse::<f32>()
+                            .unwrap_or(50.0);
                         hp_pct < thr
                     } else if c.contains("sl.naden > 0") {
                         !adjacent_heroes.is_empty()
@@ -3569,8 +4755,14 @@ pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, us
     }
 
     let target_idx = match chosen_target_mode.as_str() {
-        "nelohp" => *alive_heroes.iter().min_by_key(|&&i| state.combatants[i].hp).unwrap(),
-        "nehihp" => *alive_heroes.iter().max_by_key(|&&i| state.combatants[i].hp).unwrap(),
+        "nelohp" => *alive_heroes
+            .iter()
+            .min_by_key(|&&i| state.combatants[i].hp)
+            .unwrap(),
+        "nehihp" => *alive_heroes
+            .iter()
+            .max_by_key(|&&i| state.combatants[i].hp)
+            .unwrap(),
         "ae" if !adjacent_heroes.is_empty() => adjacent_heroes[0],
         _ => *alive_heroes
             .iter()
@@ -3583,11 +4775,20 @@ pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, us
     };
 
     let is_range = chosen_verb.eq_ignore_ascii_case("range");
-    let dmg = if is_range { enemy.range_dmg } else { enemy.melee_dmg };
+    let dmg = if is_range {
+        enemy.range_dmg
+    } else {
+        enemy.melee_dmg
+    };
     (chosen_verb, target_idx, dmg, is_range)
 }
 
-pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height: u32) -> Vec<UiBatch> {
+pub fn build_battle_ui(
+    hud: &HudAssets,
+    state: &BattleState,
+    width: u32,
+    height: u32,
+) -> Vec<UiBatch> {
     let mut batches = Vec::new();
     let full_uv = [0.0, 0.0, 1.0, 1.0];
     let panel_bg = [0.04, 0.09, 0.14, 0.80];
@@ -3599,57 +4800,204 @@ pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height:
 
     let mut bg = vec![
         // Top-left Party Tactical Status Panel
-        UiQuad { x: 20.0, y: 18.0, w: 326.0, h: 196.0, uv: full_uv, color: panel_bg },
-        UiQuad { x: 20.0, y: 18.0, w: 326.0, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: 20.0, y: 212.0, w: 326.0, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: 20.0, y: 18.0, w: 2.0, h: 196.0, uv: full_uv, color: cyan },
-        UiQuad { x: 344.0, y: 18.0, w: 2.0, h: 196.0, uv: full_uv, color: cyan },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 326.0,
+            h: 196.0,
+            uv: full_uv,
+            color: panel_bg,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 326.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 212.0,
+            w: 326.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 2.0,
+            h: 196.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: 344.0,
+            y: 18.0,
+            w: 2.0,
+            h: 196.0,
+            uv: full_uv,
+            color: cyan,
+        },
     ];
 
-    let party: Vec<(usize, &BattleCombatant)> = state.combatants.iter().enumerate().filter(|(_, c)| c.is_party).collect();
+    let party: Vec<(usize, &BattleCombatant)> = state
+        .combatants
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_party)
+        .collect();
     for (slot, &(ci, c)) in party.iter().take(3).enumerate() {
         let ry = 28.0 + slot as f32 * 60.0;
         if state.active_hero == Some(ci) {
-            bg.push(UiQuad { x: 24.0, y: ry - 2.0, w: 318.0, h: 56.0, uv: full_uv, color: [0.08, 0.26, 0.36, 0.55] });
+            bg.push(UiQuad {
+                x: 24.0,
+                y: ry - 2.0,
+                w: 318.0,
+                h: 56.0,
+                uv: full_uv,
+                color: [0.08, 0.26, 0.36, 0.55],
+            });
         }
         let hp_frac = (c.hp.max(0) as f32 / c.max_hp.max(1) as f32).clamp(0.0, 1.0);
         let en_frac = (c.energy.max(0) as f32 / c.max_energy.max(1) as f32).clamp(0.0, 1.0);
         let atb_frac = c.atb.clamp(0.0, 1.0);
-        bg.push(UiQuad { x: 148.0, y: ry + 20.0, w: 182.0, h: 8.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
-        bg.push(UiQuad { x: 148.0, y: ry + 20.0, w: 182.0 * hp_frac, h: 8.0, uv: full_uv, color: [0.18, 0.88, 0.35, 0.95] });
-        bg.push(UiQuad { x: 148.0, y: ry + 31.0, w: 182.0, h: 6.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
-        bg.push(UiQuad { x: 148.0, y: ry + 31.0, w: 182.0 * en_frac, h: 6.0, uv: full_uv, color: [0.22, 0.72, 0.98, 0.95] });
-        bg.push(UiQuad { x: 148.0, y: ry + 40.0, w: 182.0, h: 6.0, uv: full_uv, color: [0.10, 0.10, 0.12, 0.9] });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 20.0,
+            w: 182.0,
+            h: 8.0,
+            uv: full_uv,
+            color: [0.10, 0.10, 0.12, 0.9],
+        });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 20.0,
+            w: 182.0 * hp_frac,
+            h: 8.0,
+            uv: full_uv,
+            color: [0.18, 0.88, 0.35, 0.95],
+        });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 31.0,
+            w: 182.0,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.10, 0.10, 0.12, 0.9],
+        });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 31.0,
+            w: 182.0 * en_frac,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.22, 0.72, 0.98, 0.95],
+        });
+        bg.push(UiQuad {
+            x: 148.0,
+            y: ry + 40.0,
+            w: 182.0,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.10, 0.10, 0.12, 0.9],
+        });
         bg.push(UiQuad {
             x: 148.0,
             y: ry + 40.0,
             w: 182.0 * atb_frac,
             h: 6.0,
             uv: full_uv,
-            color: if atb_frac >= 0.99 { gold } else { [0.85, 0.62, 0.18, 0.92] },
+            color: if atb_frac >= 0.99 {
+                gold
+            } else {
+                [0.85, 0.62, 0.18, 0.92]
+            },
         });
     }
 
     // Top-right Enemy Status Panel
-    let enemies: Vec<(usize, &BattleCombatant)> = state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party).collect();
+    let enemies: Vec<(usize, &BattleCombatant)> = state
+        .combatants
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_party)
+        .collect();
     let ew = 360.0;
     let ex = w - ew - 20.0;
     let eh = 40.0 + (enemies.len().max(1) as f32) * 46.0;
     bg.extend_from_slice(&[
-        UiQuad { x: ex, y: 18.0, w: ew, h: eh, uv: full_uv, color: panel_bg },
-        UiQuad { x: ex, y: 18.0, w: ew, h: 2.0, uv: full_uv, color: crimson },
-        UiQuad { x: ex, y: 18.0 + eh - 2.0, w: ew, h: 2.0, uv: full_uv, color: crimson },
-        UiQuad { x: ex, y: 18.0, w: 2.0, h: eh, uv: full_uv, color: crimson },
-        UiQuad { x: ex + ew - 2.0, y: 18.0, w: 2.0, h: eh, uv: full_uv, color: crimson },
+        UiQuad {
+            x: ex,
+            y: 18.0,
+            w: ew,
+            h: eh,
+            uv: full_uv,
+            color: panel_bg,
+        },
+        UiQuad {
+            x: ex,
+            y: 18.0,
+            w: ew,
+            h: 2.0,
+            uv: full_uv,
+            color: crimson,
+        },
+        UiQuad {
+            x: ex,
+            y: 18.0 + eh - 2.0,
+            w: ew,
+            h: 2.0,
+            uv: full_uv,
+            color: crimson,
+        },
+        UiQuad {
+            x: ex,
+            y: 18.0,
+            w: 2.0,
+            h: eh,
+            uv: full_uv,
+            color: crimson,
+        },
+        UiQuad {
+            x: ex + ew - 2.0,
+            y: 18.0,
+            w: 2.0,
+            h: eh,
+            uv: full_uv,
+            color: crimson,
+        },
     ]);
     for (slot, &(ci, e)) in enemies.iter().enumerate() {
         let ry = 48.0 + slot as f32 * 46.0;
         if state.selected_enemy == ci && e.alive() {
-            bg.push(UiQuad { x: ex + 4.0, y: ry - 4.0, w: ew - 8.0, h: 40.0, uv: full_uv, color: [0.32, 0.08, 0.10, 0.55] });
+            bg.push(UiQuad {
+                x: ex + 4.0,
+                y: ry - 4.0,
+                w: ew - 8.0,
+                h: 40.0,
+                uv: full_uv,
+                color: [0.32, 0.08, 0.10, 0.55],
+            });
         }
         let hp_frac = (e.hp.max(0) as f32 / e.max_hp.max(1) as f32).clamp(0.0, 1.0);
-        bg.push(UiQuad { x: ex + 16.0, y: ry + 22.0, w: ew - 32.0, h: 9.0, uv: full_uv, color: [0.12, 0.08, 0.08, 0.9] });
-        bg.push(UiQuad { x: ex + 16.0, y: ry + 22.0, w: (ew - 32.0) * hp_frac, h: 9.0, uv: full_uv, color: crimson });
+        bg.push(UiQuad {
+            x: ex + 16.0,
+            y: ry + 22.0,
+            w: ew - 32.0,
+            h: 9.0,
+            uv: full_uv,
+            color: [0.12, 0.08, 0.08, 0.9],
+        });
+        bg.push(UiQuad {
+            x: ex + 16.0,
+            y: ry + 22.0,
+            w: (ew - 32.0) * hp_frac,
+            h: 9.0,
+            uv: full_uv,
+            color: crimson,
+        });
     }
 
     // Bottom Battle Command & Combat Log Panel
@@ -3657,15 +5005,60 @@ pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height:
     let bx = (w - bw) * 0.5;
     let by = h - 134.0;
     bg.extend_from_slice(&[
-        UiQuad { x: bx, y: by, w: bw, h: 114.0, uv: full_uv, color: [0.03, 0.07, 0.12, 0.86] },
-        UiQuad { x: bx, y: by, w: bw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: bx, y: by + 112.0, w: bw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: bx, y: by, w: 2.0, h: 114.0, uv: full_uv, color: cyan },
-        UiQuad { x: bx + bw - 2.0, y: by, w: 2.0, h: 114.0, uv: full_uv, color: cyan },
-        UiQuad { x: bx + 12.0, y: by + 10.0, w: 360.0, h: 24.0, uv: full_uv, color: [0.08, 0.28, 0.38, 0.88] },
+        UiQuad {
+            x: bx,
+            y: by,
+            w: bw,
+            h: 114.0,
+            uv: full_uv,
+            color: [0.03, 0.07, 0.12, 0.86],
+        },
+        UiQuad {
+            x: bx,
+            y: by,
+            w: bw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: bx,
+            y: by + 112.0,
+            w: bw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: bx,
+            y: by,
+            w: 2.0,
+            h: 114.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: bx + bw - 2.0,
+            y: by,
+            w: 2.0,
+            h: 114.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: bx + 12.0,
+            y: by + 10.0,
+            w: 360.0,
+            h: 24.0,
+            uv: full_uv,
+            color: [0.08, 0.28, 0.38, 0.88],
+        },
     ]);
 
-    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+    batches.push(UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: bg,
+    });
 
     // Party plaques + color-keyed .pcx portraits
     for i in 0..party.len().min(3) {
@@ -3673,13 +5066,27 @@ pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height:
         if let Some(Some(tex)) = hud.party_plaques.get(i) {
             batches.push(UiBatch {
                 texture: tex.clone(),
-                quads: vec![UiQuad { x: 30.0, y: ry + 2.0, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x: 30.0,
+                    y: ry + 2.0,
+                    w: 64.0,
+                    h: 46.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
         if let Some(Some(tex)) = hud.party_pcx_icons.get(i) {
             batches.push(UiBatch {
                 texture: tex.clone(),
-                quads: vec![UiQuad { x: 102.0, y: ry + 8.0, w: 34.0, h: 34.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x: 102.0,
+                    y: ry + 8.0,
+                    w: 34.0,
+                    h: 34.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
     }
@@ -3691,37 +5098,119 @@ pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height:
         for (slot, &(_, c)) in party.iter().take(3).enumerate() {
             let ry = 28.0 + slot as f32 * 60.0;
             let label = format!("{}  {}/{}", c.name, c.hp.max(0), c.max_hp);
-            tq.extend(build_text_quads(&label, 148.0, ry + 2.0, 15.0, 15.0, 10.8, 17.0, 190.0, [0.90, 0.98, 1.0, 1.0], grid));
+            tq.extend(build_text_quads(
+                &label,
+                148.0,
+                ry + 2.0,
+                15.0,
+                15.0,
+                10.8,
+                17.0,
+                190.0,
+                [0.90, 0.98, 1.0, 1.0],
+                grid,
+            ));
         }
 
-        tq.extend(build_text_quads("HOSTILES", ex + 16.0, 24.0, 16.0, 16.0, 12.0, 18.0, 200.0, [1.0, 0.55, 0.55, 1.0], grid));
+        tq.extend(build_text_quads(
+            "HOSTILES",
+            ex + 16.0,
+            24.0,
+            16.0,
+            16.0,
+            12.0,
+            18.0,
+            200.0,
+            [1.0, 0.55, 0.55, 1.0],
+            grid,
+        ));
         for (slot, &(ci, e)) in enemies.iter().enumerate() {
             let ry = 48.0 + slot as f32 * 46.0;
-            let prefix = if state.selected_enemy == ci && e.alive() { ">" } else { " " };
+            let prefix = if state.selected_enemy == ci && e.alive() {
+                ">"
+            } else {
+                " "
+            };
             let status = if e.alive() {
                 format!("{prefix}{}  {}/{}", e.name, e.hp, e.max_hp)
             } else {
                 format!(" {}  KO", e.name)
             };
-            tq.extend(build_text_quads(&status, ex + 14.0, ry + 2.0, 14.5, 14.5, 10.2, 16.0, ew - 24.0, [1.0, 0.92, 0.92, 1.0], grid));
+            tq.extend(build_text_quads(
+                &status,
+                ex + 14.0,
+                ry + 2.0,
+                14.5,
+                14.5,
+                10.2,
+                16.0,
+                ew - 24.0,
+                [1.0, 0.92, 0.92, 1.0],
+                grid,
+            ));
         }
 
-        tq.extend(build_text_quads(&state.turn_banner, bx + 20.0, by + 14.0, 16.0, 16.0, 11.5, 18.0, 350.0, [0.42, 0.96, 1.0, 1.0], grid));
-        tq.extend(build_text_quads(&state.combat_log, bx + 20.0, by + 46.0, 18.0, 18.0, 12.5, 22.0, bw - 40.0, [0.96, 0.98, 1.0, 1.0], grid));
-        let cmd_bar = "[1] ATTACK    [2] MYSTECH    [3] MOVE    [4] HEAL    [TAB] TARGET    [ESC] EXIT";
-        tq.extend(build_text_quads(cmd_bar, bx + 20.0, by + 84.0, 15.0, 15.0, 10.6, 18.0, bw - 36.0, [0.98, 0.85, 0.35, 0.96], grid));
-        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+        tq.extend(build_text_quads(
+            &state.turn_banner,
+            bx + 20.0,
+            by + 14.0,
+            16.0,
+            16.0,
+            11.5,
+            18.0,
+            350.0,
+            [0.42, 0.96, 1.0, 1.0],
+            grid,
+        ));
+        tq.extend(build_text_quads(
+            &state.combat_log,
+            bx + 20.0,
+            by + 46.0,
+            18.0,
+            18.0,
+            12.5,
+            22.0,
+            bw - 40.0,
+            [0.96, 0.98, 1.0, 1.0],
+            grid,
+        ));
+        let cmd_bar =
+            "[1] ATTACK    [2] MYSTECH    [3] MOVE    [4] HEAL    [TAB] TARGET    [ESC] EXIT";
+        tq.extend(build_text_quads(
+            cmd_bar,
+            bx + 20.0,
+            by + 84.0,
+            15.0,
+            15.0,
+            10.6,
+            18.0,
+            bw - 36.0,
+            [0.98, 0.85, 0.35, 0.96],
+            grid,
+        ));
+        batches.push(UiBatch {
+            texture: font_tex.clone(),
+            quads: tq,
+        });
     }
 
     batches
 }
 
 pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
-    let enemies_alive: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
+    let enemies_alive: Vec<usize> = state
+        .combatants
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_party && c.alive())
+        .map(|(i, _)| i)
+        .collect();
     if enemies_alive.is_empty() {
         return;
     }
-    if !state.combatants[state.selected_enemy].alive() || state.combatants[state.selected_enemy].is_party {
+    if !state.combatants[state.selected_enemy].alive()
+        || state.combatants[state.selected_enemy].is_party
+    {
         state.selected_enemy = enemies_alive[0];
     }
     let target_idx = state.selected_enemy;
@@ -3748,15 +5237,25 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
             // rely on, since none of them carry a player inventory).
             let (cost, dmg, device_name) = match &state.equipped_mystech {
                 Some(eq) => (eq.energy_cost(), eq.damage(), eq.name.clone()),
-                None => (20, state.combatants[hero_idx].range_dmg, "BLUE MYSTECH".to_string()),
+                None => (
+                    20,
+                    state.combatants[hero_idx].range_dmg,
+                    "BLUE MYSTECH".to_string(),
+                ),
             };
             if state.combatants[hero_idx].energy < cost {
-                state.combat_log = format!("{} NEEDS {cost} ENERGY FOR {}!", state.combatants[hero_idx].name, device_name.to_ascii_uppercase());
+                state.combat_log = format!(
+                    "{} NEEDS {cost} ENERGY FOR {}!",
+                    state.combatants[hero_idx].name,
+                    device_name.to_ascii_uppercase()
+                );
                 return;
             }
             let hero_name = state.combatants[hero_idx].name.clone();
-            let to_hero = (state.combatants[hero_idx].origin - state.combatants[target_idx].origin).normalize_or_zero();
-            let target_pos = state.combatants[target_idx].origin + to_hero * 18.0 + Vec3::new(0.0, 0.0, 38.0);
+            let to_hero = (state.combatants[hero_idx].origin - state.combatants[target_idx].origin)
+                .normalize_or_zero();
+            let target_pos =
+                state.combatants[target_idx].origin + to_hero * 18.0 + Vec3::new(0.0, 0.0, 38.0);
             state.combatants[hero_idx].energy -= cost;
             state.combatants[hero_idx].atb = 0.0;
             state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
@@ -3785,13 +5284,21 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
                     eq.element.label(),
                     eq.desc
                 ),
-                None => format!("{hero_name} CASTS {} ON {target_name} FOR {dmg} DMG!", device_name.to_ascii_uppercase()),
+                None => format!(
+                    "{hero_name} CASTS {} ON {target_name} FOR {dmg} DMG!",
+                    device_name.to_ascii_uppercase()
+                ),
             };
         }
         3 => {
             // Move to an unoccupied adjacent tactical node along `alisttext` edges
             let cur_uid = state.combatants[hero_idx].pos_uid;
-            let occupied: HashSet<u32> = state.combatants.iter().filter(|c| c.alive()).filter_map(|c| c.pos_uid).collect();
+            let occupied: HashSet<u32> = state
+                .combatants
+                .iter()
+                .filter(|c| c.alive())
+                .filter_map(|c| c.pos_uid)
+                .collect();
             let next_node = cur_uid.and_then(|uid| {
                 state
                     .encounter
@@ -3809,7 +5316,10 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
                 state.combatants[hero_idx].pos_uid = node.uid;
                 state.combatants[hero_idx].yaw_deg = yaw_toward(new_origin, target_pos);
                 state.combatants[hero_idx].atb = 0.0;
-                state.combat_log = format!("{hero_name} REPOSITIONS TO TACTICAL NODE #{}.", node.uid.unwrap_or(0));
+                state.combat_log = format!(
+                    "{hero_name} REPOSITIONS TO TACTICAL NODE #{}.",
+                    node.uid.unwrap_or(0)
+                );
             } else {
                 state.combat_log = format!("{hero_name} HAS NO OPEN ADJACENT TACTICAL NODE!");
                 return;
@@ -3819,7 +5329,10 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
             // Heal lowest-HP party ally
             let cost = 15;
             if state.combatants[hero_idx].energy < cost {
-                state.combat_log = format!("{} NEEDS {cost} ENERGY TO HEAL!", state.combatants[hero_idx].name);
+                state.combat_log = format!(
+                    "{} NEEDS {cost} ENERGY TO HEAL!",
+                    state.combatants[hero_idx].name
+                );
                 return;
             }
             if let Some(ally_idx) = state
@@ -3834,7 +5347,8 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
                 let ally_name = state.combatants[ally_idx].name.clone();
                 state.combatants[hero_idx].energy -= cost;
                 state.combatants[hero_idx].atb = 0.0;
-                state.combatants[ally_idx].hp = (state.combatants[ally_idx].hp + 35).min(state.combatants[ally_idx].max_hp);
+                state.combatants[ally_idx].hp =
+                    (state.combatants[ally_idx].hp + 35).min(state.combatants[ally_idx].max_hp);
                 state.combat_log = format!("{hero_name} USES HEALGREASE ON {ally_name} (+35 HP)!");
             }
         }
@@ -3866,17 +5380,27 @@ pub enum BattleOutcome {
 pub fn battle_handle_key(state: &mut BattleState, code: KeyCode) -> bool {
     match code {
         KeyCode::Tab => {
-            let enemies: Vec<usize> =
-                state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
+            let enemies: Vec<usize> = state
+                .combatants
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.is_party && c.alive())
+                .map(|(i, _)| i)
+                .collect();
             if enemies.is_empty() {
                 return false;
             }
-            let cur = enemies.iter().position(|&i| i == state.selected_enemy).unwrap_or(0);
+            let cur = enemies
+                .iter()
+                .position(|&i| i == state.selected_enemy)
+                .unwrap_or(0);
             state.selected_enemy = enemies[(cur + 1) % enemies.len()];
             true
         }
         KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 => {
-            let Some(hi) = state.active_hero else { return false };
+            let Some(hi) = state.active_hero else {
+                return false;
+            };
             let action = match code {
                 KeyCode::Digit1 => 1,
                 KeyCode::Digit2 => 2,
@@ -3907,7 +5431,12 @@ pub struct BattleFrameResult {
 /// out from rendering (`battle_render`) so a caller like `--battle-demo`'s
 /// scripted auto-cast can act on a just-readied hero (`state.active_hero`)
 /// *between* turn resolution and rendering, in the same frame.
-pub fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32, ui_dirty: &mut bool) -> BattleOutcome {
+pub fn battle_advance(
+    state: &mut BattleState,
+    dt: f32,
+    elapsed_total: &mut f32,
+    ui_dirty: &mut bool,
+) -> BattleOutcome {
     *elapsed_total += dt;
 
     let party_alive = state.combatants.iter().any(|c| c.is_party && c.alive());
@@ -3931,15 +5460,24 @@ pub fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32,
                     c.atb = (c.atb + c.atb_speed * dt).min(1.0);
                 }
             }
-            if let Some(hi) = state.combatants.iter().position(|c| c.is_party && c.alive() && c.atb >= 1.0) {
+            if let Some(hi) = state
+                .combatants
+                .iter()
+                .position(|c| c.is_party && c.alive() && c.atb >= 1.0)
+            {
                 state.active_hero = Some(hi);
                 state.turn_banner = format!("READY: {}'S TURN!", state.combatants[hi].name);
                 *ui_dirty = true;
-            } else if let Some(ei) = state.combatants.iter().position(|c| !c.is_party && c.alive() && c.atb >= 1.0) {
+            } else if let Some(ei) = state
+                .combatants
+                .iter()
+                .position(|c| !c.is_party && c.alive() && c.atb >= 1.0)
+            {
                 let (verb, target_idx, dmg, use_vfx) = evaluate_monster_ai(state, ei);
                 let ename = state.combatants[ei].name.clone();
                 let tname = state.combatants[target_idx].name.clone();
-                let dir = (state.combatants[target_idx].origin - state.combatants[ei].origin).normalize_or_zero();
+                let dir = (state.combatants[target_idx].origin - state.combatants[ei].origin)
+                    .normalize_or_zero();
                 state.combatants[ei].atb = 0.0;
                 state.combatants[ei].lunge_timer = 0.35;
                 state.combatants[ei].lunge_dir = dir;
@@ -3953,7 +5491,10 @@ pub fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32,
                         duration: 1.2,
                     });
                 }
-                state.combat_log = format!("{ename} ({}) HITS {tname} FOR {dmg} DMG!", verb.to_ascii_uppercase());
+                state.combat_log = format!(
+                    "{ename} ({}) HITS {tname} FOR {dmg} DMG!",
+                    verb.to_ascii_uppercase()
+                );
                 *ui_dirty = true;
             } else {
                 // Refresh ATB bars smoothly while charging
@@ -3961,7 +5502,11 @@ pub fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32,
             }
         }
     } else {
-        state.turn_banner = if party_alive { "VICTORY!".to_string() } else { "PARTY DEFEATED".to_string() };
+        state.turn_banner = if party_alive {
+            "VICTORY!".to_string()
+        } else {
+            "PARTY DEFEATED".to_string()
+        };
         *ui_dirty = true;
     }
 
@@ -4011,7 +5556,12 @@ pub fn battle_render(
     let offset = state.cam_base_eye - state.cam_target;
     let sway = (elapsed_total * state.cam_orbit_speed.to_radians() * 0.25).sin() * 0.14;
     let (s, c) = sway.sin_cos();
-    let eye = state.cam_target + Vec3::new(offset.x * c - offset.y * s, offset.x * s + offset.y * c, offset.z);
+    let eye = state.cam_target
+        + Vec3::new(
+            offset.x * c - offset.y * s,
+            offset.x * s + offset.y * c,
+            offset.z,
+        );
     let forward = (state.cam_target - eye).normalize_or_zero();
     let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
     let cam_up = cam_right.cross(forward).normalize_or_zero();
@@ -4021,13 +5571,23 @@ pub fn battle_render(
     for fx in &mut state.active_fx {
         fx.elapsed += dt;
         if let Some(apd) = state.apd_effects.get(fx.apd_index) {
-            live_particles.extend(apd.sample_particles(fx.origin.to_array(), fx.elapsed.max(0.05), 42));
+            live_particles.extend(apd.sample_particles(
+                fx.origin.to_array(),
+                fx.elapsed.max(0.05),
+                42,
+            ));
         }
     }
     state.active_fx.retain(|fx| fx.elapsed < fx.duration);
 
     let particle_batches: Vec<ParticleBatch> = if !live_particles.is_empty() {
-        build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+        build_particle_batches(
+            &live_particles,
+            state.particles_archive.as_mut(),
+            eye,
+            cam_right,
+            cam_up,
+        )
     } else {
         Vec::new()
     };
@@ -4045,7 +5605,13 @@ pub fn battle_render(
     let proj = Mat4::perspective_rh(62f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
     let view_proj = proj * view;
     let d_xforms = door_transforms(&scene.doors);
-    let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+    let visible = visible_faces_for(
+        &scene.bsp,
+        scene.pvs.as_ref(),
+        &scene.face_clusters,
+        &scene.all_face_indices,
+        eye,
+    );
 
     if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
         match e {
@@ -4059,7 +5625,12 @@ pub fn battle_render(
     }
 
     let live_particle_count = live_particles.len();
-    BattleFrameResult { eye, d_xforms, particle_batches, live_particle_count }
+    BattleFrameResult {
+        eye,
+        d_xforms,
+        particle_batches,
+        live_particle_count,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4085,13 +5656,29 @@ fn run_battle(
 
     event_loop
         .run(move |event, elwt| match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
                 renderer.resize(size.width, size.height);
                 ui_dirty = true;
             }
             Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state: ks, repeat, .. }, .. },
+                event:
+                    WindowEvent::KeyboardInput {
+                        event:
+                            KeyEvent {
+                                physical_key: PhysicalKey::Code(code),
+                                state: ks,
+                                repeat,
+                                ..
+                            },
+                        ..
+                    },
                 ..
             } if ks == ElementState::Pressed && !repeat && !demo_mode => {
                 if code == KeyCode::Escape {
@@ -4118,22 +5705,45 @@ fn run_battle(
                     if let Some(hi) = state.active_hero {
                         execute_hero_action(&mut state, hi, 2);
                         // Also charge Stiletto so the HUD shows an active hero turn ready right after the cast!
-                        if let Some(stiletto) = state.combatants.iter_mut().find(|c| c.name == "STILETTO") {
+                        if let Some(stiletto) =
+                            state.combatants.iter_mut().find(|c| c.name == "STILETTO")
+                        {
                             stiletto.atb = 1.0;
                         }
-                        state.active_hero = state.combatants.iter().position(|c| c.name == "STILETTO");
+                        state.active_hero =
+                            state.combatants.iter().position(|c| c.name == "STILETTO");
                         state.turn_banner = "READY: STILETTO'S TURN!".to_string();
                         demo_cast_done = true;
                         ui_dirty = true;
                     }
                 }
 
-                let frame = battle_render(&mut scene, &mut state, &mut renderer, &hud, &window, dt, elapsed_total, &mut ui_dirty, &mut last_size);
+                let frame = battle_render(
+                    &mut scene,
+                    &mut state,
+                    &mut renderer,
+                    &hud,
+                    &window,
+                    dt,
+                    elapsed_total,
+                    &mut ui_dirty,
+                    &mut last_size,
+                );
 
                 // In --battle-demo, capture the peak of the Blue MysTech particle burst on Gorian #1!
-                if demo_mode && demo_cast_done && !demo_saved && !state.active_fx.is_empty() && state.active_fx[0].elapsed >= 0.48 {
+                if demo_mode
+                    && demo_cast_done
+                    && !demo_saved
+                    && !state.active_fx.is_empty()
+                    && state.active_fx[0].elapsed >= 0.48
+                {
                     let shot_ui = build_battle_ui(&hud, &state, WIDTH, HEIGHT);
-                    let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_proj = Mat4::perspective_rh(
+                        62f32.to_radians(),
+                        WIDTH as f32 / HEIGHT as f32,
+                        1.0,
+                        8000.0,
+                    );
                     let shot_view = Mat4::look_at_rh(frame.eye, state.cam_target, Vec3::Z);
                     let shot_vp = shot_proj * shot_view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
@@ -4149,8 +5759,14 @@ fn run_battle(
                         HEIGHT,
                     );
                     let path = format!("{out_dir}/battle-0-action.png");
-                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    image::save_buffer(
+                        &path,
+                        &img.rgba,
+                        img.width,
+                        img.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!(
                         "battle-demo: wrote {path} (particles={}, log={:?})",
                         frame.live_particle_count, state.combat_log
@@ -4176,9 +5792,22 @@ fn run_battle(
 /// not for "walk in from open ground"), every direction here stays in the
 /// XY plane.
 fn horizontal_vantage(bsp: &BspFile, target: Vec3, pref_dist: f32) -> Option<Vec3> {
-    let to_bspvec = |v: Vec3| anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z };
+    let to_bspvec = |v: Vec3| anox_bsp::Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    };
     let is_open = |p: Vec3| bsp.leaf_at(to_bspvec(p)).contents & anox_bsp::CONTENTS_SOLID == 0;
-    const DIRS: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)];
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (-1.0, -1.0),
+    ];
     for &dist in &[pref_dist, pref_dist * 0.75, pref_dist * 0.5, 96.0, 64.0] {
         for (dx, dy) in DIRS {
             let dir = Vec3::new(dx, dy, 0.0).normalize();
@@ -4226,7 +5855,10 @@ fn run_encounter_demo(
         .find(|_| !scene.battle_encounters.is_empty())
         .expect("bricksd.bsp should have a monster trigger with a resolvable .bed encounter for --encounter-demo");
     let bed_name = scene.battle_encounters[trig_idx % scene.battle_encounters.len()].clone();
-    println!("encounter-demo: targeting monster trigger #{trig_idx} ({}) at {:?} -> {bed_name}", trig.classname, trig.origin);
+    println!(
+        "encounter-demo: targeting monster trigger #{trig_idx} ({}) at {:?} -> {bed_name}",
+        trig.classname, trig.origin
+    );
 
     // `find_vantage` also tries vertical approach directions (good for framing
     // an isolated model close-up, its original use case) - a vertical camera
@@ -4236,7 +5868,12 @@ fn run_encounter_demo(
     // ground to walk across first.
     let start = horizontal_vantage(&scene.bsp, trig.origin, MONSTER_TRIGGER_RADIUS + 120.0)
         .unwrap_or(trig.origin + Vec3::new(MONSTER_TRIGGER_RADIUS + 120.0, 0.0, 0.0));
-    let mut eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, start + Vec3::new(0.0, 0.0, 40.0));
+    let mut eye = drop_to_floor(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        start + Vec3::new(0.0, 0.0, 40.0),
+    );
     let mut vertical_vel = 0.0f32;
 
     let aspect = renderer.aspect();
@@ -4451,14 +6088,17 @@ fn run_intro_demo(
 ) {
     let data_dir = data_dir.to_string();
     let out_dir = out_dir.to_string();
-    let script_name = scene
-        .intro_script
-        .clone()
-        .expect("bricksd.bsp should resolve a real bricksd_intro.s via cine_intro_for_map for --intro-demo");
-    println!("intro-demo: {} has intro_script={script_name}", scene.map_name);
+    let script_name = scene.intro_script.clone().expect(
+        "bricksd.bsp should resolve a real bricksd_intro.s via cine_intro_for_map for --intro-demo",
+    );
+    println!(
+        "intro-demo: {} has intro_script={script_name}",
+        scene.map_name
+    );
 
     let mut renderer = Some(renderer);
-    let (mut state, voices, pre_model_count) = start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
+    let (mut state, voices, pre_model_count) =
+        start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
     let audio = AudioOutput::start(false);
     let mut triggered_voices: HashSet<usize> = HashSet::new();
 
@@ -4598,7 +6238,11 @@ fn run_loot_demo(
     let default_party = PartyInventory::default().active_party;
     let bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &default_party);
     assert!(
-        bstate.combatants.iter().filter(|c| !c.is_party).all(|c| !c.battle_drop.is_empty()),
+        bstate
+            .combatants
+            .iter()
+            .filter(|c| !c.is_party)
+            .all(|c| !c.battle_drop.is_empty()),
         "expected every enemy in {bed_name} to carry a real OBJECTS.dat battle_drop table"
     );
 
@@ -4606,7 +6250,10 @@ fn run_loot_demo(
     let mut rng = LootRng::seeded();
     let (credits, items) = apply_battle_rewards(&mut inventory, &bstate.combatants, &mut rng);
     println!("loot-demo: rolled rewards from {bed_name}: {credits} credits, items={items:?}");
-    assert!(credits > 0 || !items.is_empty(), "expected at least one reward from a real encounter's battle_drop");
+    assert!(
+        credits > 0 || !items.is_empty(),
+        "expected at least one reward from a real encounter's battle_drop"
+    );
 
     let save = SaveGame {
         map_name: scene.map_name.clone(),
@@ -4617,11 +6264,19 @@ fn run_loot_demo(
         populate: true,
         inventory: inventory.clone(),
         quest_log: QuestLog::default(),
+        ape_state: anox_ape::ApeState::default(),
     };
     save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
-    let loaded = load_game(SAVE_PATH).expect("save file should exist and parse right after writing it");
-    assert_eq!(loaded.inventory.credits, inventory.credits, "credits should round-trip through save_game/load_game");
-    assert_eq!(loaded.inventory.items, inventory.items, "owned items should round-trip through save_game/load_game");
+    let loaded =
+        load_game(SAVE_PATH).expect("save file should exist and parse right after writing it");
+    assert_eq!(
+        loaded.inventory.credits, inventory.credits,
+        "credits should round-trip through save_game/load_game"
+    );
+    assert_eq!(
+        loaded.inventory.items, inventory.items,
+        "owned items should round-trip through save_game/load_game"
+    );
     println!(
         "loot-demo: save/load round-trip preserved {} credits across {} item stack(s)",
         loaded.inventory.credits,
@@ -4641,20 +6296,48 @@ fn run_loot_demo(
     // populated `bricksd.bsp` geometry behind the translucent Fatima panel.
     let eye = bstate.cam_base_eye;
     let look_target = bstate.cam_target;
-    let proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+    let proj = Mat4::perspective_rh(
+        75f32.to_radians(),
+        WIDTH as f32 / HEIGHT as f32,
+        1.0,
+        8000.0,
+    );
     let view_proj = proj * Mat4::look_at_rh(eye, look_target, Vec3::Z);
 
     event_loop
         .run(move |event, elwt| {
-            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+            if let Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } = &event
+            {
                 renderer.as_mut().unwrap().resize(size.width, size.height);
             }
             if let Event::AboutToWait = event {
-                let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &QuestLog::default(), &menu_state, WIDTH, HEIGHT);
+                let ui = build_fatima_menu_ui(
+                    &hud,
+                    &menu_data,
+                    &inventory,
+                    &QuestLog::default(),
+                    &menu_state,
+                    WIDTH,
+                    HEIGHT,
+                );
                 renderer.as_mut().unwrap().set_ui(&ui);
                 let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-                if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
+                if let Err(e) = renderer.as_mut().unwrap().render_with_doors(
+                    view_proj,
+                    eye,
+                    Some(&visible),
+                    &d_xforms,
+                ) {
                     eprintln!("render error: {e}");
                 }
 
@@ -4672,8 +6355,14 @@ fn run_loot_demo(
                         HEIGHT,
                     );
                     let path = format!("{out_dir}/23-loot-items-tab.png");
-                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    image::save_buffer(
+                        &path,
+                        &img.rgba,
+                        img.width,
+                        img.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!("loot-demo: wrote {path}");
                     println!("loot-demo: PASS");
                     done = true;
@@ -4716,7 +6405,8 @@ fn run_mystech_demo(
     inventory.items.insert("FreezeCubist".to_string(), 1);
     inventory.equipped_mystech = Some("FreezeCubist".to_string());
 
-    let equipped = resolve_equipped_mystech(&data_dir, &inventory).expect("FreezeCubist should resolve to a real classified mystech device");
+    let equipped = resolve_equipped_mystech(&data_dir, &inventory)
+        .expect("FreezeCubist should resolve to a real classified mystech device");
     println!(
         "mystech-demo: equipped {} (element={:?}, tier={}, energy_cost={}, damage={})",
         equipped.name,
@@ -4725,19 +6415,42 @@ fn run_mystech_demo(
         equipped.energy_cost(),
         equipped.damage()
     );
-    assert_eq!(equipped.element, anox_gdb::MystechElement::Freeze, "FreezeCubist should classify as Freeze");
-    assert_eq!(equipped.tier, 3, "FreezeCubist (buy_value=2000) should be tier 3");
-    assert_eq!(equipped.energy_cost(), 30, "tier 3 energy cost should be 10*tier");
-    assert_eq!(equipped.damage(), 200, "FreezeCubist damage should be buy_value/10");
+    assert_eq!(
+        equipped.element,
+        anox_gdb::MystechElement::Freeze,
+        "FreezeCubist should classify as Freeze"
+    );
+    assert_eq!(
+        equipped.tier, 3,
+        "FreezeCubist (buy_value=2000) should be tier 3"
+    );
+    assert_eq!(
+        equipped.energy_cost(),
+        30,
+        "tier 3 energy cost should be 10*tier"
+    );
+    assert_eq!(
+        equipped.damage(),
+        200,
+        "FreezeCubist damage should be buy_value/10"
+    );
 
     let mut menu_state = FatimaMenuState::default();
     menu_state.set_tab(2);
-    if let Some(idx) = menu_data.tabs[2].iter().position(|e| e.title.eq_ignore_ascii_case("FreezeCubist")) {
+    if let Some(idx) = menu_data.tabs[2]
+        .iter()
+        .position(|e| e.title.eq_ignore_ascii_case("FreezeCubist"))
+    {
         menu_state.move_sel(idx as isize, menu_data.tabs[2].len());
     }
 
     let default_party = PartyInventory::default().active_party;
-    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene, &default_party);
+    let mut bstate = load_battle_state(
+        &data_dir,
+        "bricksd\\bricksd1\\bricksd1.bed",
+        &mut scene,
+        &default_party,
+    );
     bstate.equipped_mystech = Some(equipped);
 
     let mut renderer = Some(renderer);
@@ -4749,19 +6462,39 @@ fn run_mystech_demo(
 
     event_loop
         .run(move |event, elwt| {
-            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+            if let Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } = &event
+            {
                 renderer.as_mut().unwrap().resize(size.width, size.height);
             }
             if let Event::AboutToWait = event {
                 match phase {
                     0 => {
-                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &QuestLog::default(), &menu_state, WIDTH, HEIGHT);
+                        let ui = build_fatima_menu_ui(
+                            &hud,
+                            &menu_data,
+                            &inventory,
+                            &QuestLog::default(),
+                            &menu_state,
+                            WIDTH,
+                            HEIGHT,
+                        );
                         renderer.as_mut().unwrap().set_ui(&ui);
                         let eye = bstate.cam_base_eye;
-                        let view_proj =
-                            Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0) * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
+                        let view_proj = Mat4::perspective_rh(
+                            75f32.to_radians(),
+                            WIDTH as f32 / HEIGHT as f32,
+                            1.0,
+                            8000.0,
+                        ) * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
                         let d_xforms = door_transforms(&scene.doors);
-                        if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, None, &d_xforms) {
+                        if let Err(e) = renderer
+                            .as_mut()
+                            .unwrap()
+                            .render_with_doors(view_proj, eye, None, &d_xforms)
+                        {
                             eprintln!("render error: {e}");
                         }
                         let img = render_headless_models_with_sky_doors_particles_and_ui(
@@ -4777,18 +6510,32 @@ fn run_mystech_demo(
                             HEIGHT,
                         );
                         let path = format!("{out_dir}/24-mystech-equipped.png");
-                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        image::save_buffer(
+                            &path,
+                            &img.rgba,
+                            img.width,
+                            img.height,
+                            image::ColorType::Rgba8,
+                        )
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                         println!("mystech-demo: wrote {path}");
                         phase = 1;
                     }
                     1 => {
-                        let outcome = battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                        let outcome = battle_advance(
+                            &mut bstate,
+                            VIRTUAL_DT,
+                            &mut battle_elapsed,
+                            &mut battle_ui_dirty,
+                        );
                         if let Some(hi) = bstate.active_hero {
                             execute_hero_action(&mut bstate, hi, 2);
                             battle_ui_dirty = true;
                             assert!(
-                                bstate.combat_log.to_ascii_uppercase().contains("FREEZECUBIST"),
+                                bstate
+                                    .combat_log
+                                    .to_ascii_uppercase()
+                                    .contains("FREEZECUBIST"),
                                 "expected combat log to name the equipped device, got {:?}",
                                 bstate.combat_log
                             );
@@ -4822,8 +6569,14 @@ fn run_mystech_demo(
                         );
                         if !bstate.active_fx.is_empty() && bstate.active_fx[0].elapsed >= 0.3 {
                             let shot_ui = build_battle_ui(&hud, &bstate, WIDTH, HEIGHT);
-                            let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
-                            let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, bstate.cam_target, Vec3::Z);
+                            let shot_proj = Mat4::perspective_rh(
+                                62f32.to_radians(),
+                                WIDTH as f32 / HEIGHT as f32,
+                                1.0,
+                                8000.0,
+                            );
+                            let shot_vp =
+                                shot_proj * Mat4::look_at_rh(frame.eye, bstate.cam_target, Vec3::Z);
                             let img = render_headless_models_with_sky_doors_particles_and_ui(
                                 &scene.map_mesh,
                                 &scene.map_textures,
@@ -4837,14 +6590,25 @@ fn run_mystech_demo(
                                 HEIGHT,
                             );
                             let path = format!("{out_dir}/24-mystech-battle.png");
-                            image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                                .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                            image::save_buffer(
+                                &path,
+                                &img.rgba,
+                                img.width,
+                                img.height,
+                                image::ColorType::Rgba8,
+                            )
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                             println!("mystech-demo: wrote {path}");
                             println!("mystech-demo: PASS");
                             elwt.exit();
                             return;
                         }
-                        battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                        battle_advance(
+                            &mut bstate,
+                            VIRTUAL_DT,
+                            &mut battle_elapsed,
+                            &mut battle_ui_dirty,
+                        );
                     }
                     _ => {}
                 }
@@ -4882,30 +6646,76 @@ fn run_progress_demo(
     let data_dir = data_dir.to_string();
     let out_dir = out_dir.to_string();
     let menu_data = load_fatima_menu(&data_dir);
-    assert!(menu_data.root_quest_names.len() > 10, "expected a real root quest catalog, got {}", menu_data.root_quest_names.len());
+    assert!(
+        menu_data.root_quest_names.len() > 10,
+        "expected a real root quest catalog, got {}",
+        menu_data.root_quest_names.len()
+    );
 
     let mut inventory = PartyInventory::default();
     let swapped = swap_in_party_member(&mut inventory, "Rho");
-    assert!(swapped, "Rho should swap into the default Boots/Stiletto/Grumpos party");
-    assert!(inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case("RHO")), "Rho should now be active");
-    assert!(!inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case("GRUMPOS")), "Grumpos should have been dropped (oldest slot)");
-    println!("progress-demo: swapped party to {:?}", inventory.active_party);
+    assert!(
+        swapped,
+        "Rho should swap into the default Boots/Stiletto/Grumpos party"
+    );
+    assert!(
+        inventory
+            .active_party
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("RHO")),
+        "Rho should now be active"
+    );
+    assert!(
+        !inventory
+            .active_party
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("GRUMPOS")),
+        "Grumpos should have been dropped (oldest slot)"
+    );
+    println!(
+        "progress-demo: swapped party to {:?}",
+        inventory.active_party
+    );
 
     let mut quest_log = QuestLog::default();
-    quest_log.apply_commands(&scene.quest_entry_commands);
-    assert!(quest_log.current.is_none(), "bricksd's dialogue-driven quest commands must not fire just because the map loaded");
+    let mut ape_state = anox_ape::ApeState::default();
+    let map_commands =
+        apply_map_transition_ape(scene.gameflow_ape.as_ref(), &mut quest_log, &mut ape_state);
+    assert!(
+        quest_log.current.is_none(),
+        "bricksd's dialogue-driven quest commands must not fire just because the map loaded"
+    );
+    assert!(map_commands.is_empty());
     println!("progress-demo: map entry did not fire dialogue-gated bricksd quest commands");
 
     let mut menu_state = FatimaMenuState::default();
     menu_state.set_tab(0);
-    if let Some(idx) = menu_data.tabs[0].iter().position(|e| e.title.eq_ignore_ascii_case("RHO")) {
+    if let Some(idx) = menu_data.tabs[0]
+        .iter()
+        .position(|e| e.title.eq_ignore_ascii_case("RHO"))
+    {
         menu_state.move_sel(idx as isize, menu_data.tabs[0].len());
     }
 
-    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene, &inventory.active_party);
-    let rho = bstate.combatants.iter().find(|c| c.name.eq_ignore_ascii_case("RHO")).expect("RHO should be a real battle combatant");
-    assert!(!rho.model_indices.is_empty(), "RHO should render via his real rho\\rho.ctc battle model, not an empty fallback");
-    println!("progress-demo: RHO fielded in battle with {} model parts", rho.model_indices.len());
+    let mut bstate = load_battle_state(
+        &data_dir,
+        "bricksd\\bricksd1\\bricksd1.bed",
+        &mut scene,
+        &inventory.active_party,
+    );
+    let rho = bstate
+        .combatants
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("RHO"))
+        .expect("RHO should be a real battle combatant");
+    assert!(
+        !rho.model_indices.is_empty(),
+        "RHO should render via his real rho\\rho.ctc battle model, not an empty fallback"
+    );
+    println!(
+        "progress-demo: RHO fielded in battle with {} model parts",
+        rho.model_indices.len()
+    );
     for c in bstate.combatants.iter_mut().filter(|c| !c.is_party) {
         c.hp = 1;
     }
@@ -5090,25 +6900,37 @@ pub struct CineState {
 }
 
 pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> CineState {
-    let mut scripts_archive =
-        AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).unwrap_or_else(|e| panic!("opening SCRIPTS.dat: {e}"));
+    let mut scripts_archive = AdatArchive::open(format!("{data_dir}/SCRIPTS.dat"))
+        .unwrap_or_else(|e| panic!("opening SCRIPTS.dat: {e}"));
     let entry = scripts_archive
         .entries()
         .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(script_name) || e.name.to_ascii_lowercase().ends_with(&script_name.to_ascii_lowercase()))
+        .find(|e| {
+            e.name.eq_ignore_ascii_case(script_name)
+                || e.name
+                    .to_ascii_lowercase()
+                    .ends_with(&script_name.to_ascii_lowercase())
+        })
         .map(|e| e.name.clone())
         .unwrap_or_else(|| panic!("script {script_name:?} not found in SCRIPTS.dat"));
-    let bytes = scripts_archive.extract(&entry).unwrap_or_else(|e| panic!("extracting {entry}: {e}"));
+    let bytes = scripts_archive
+        .extract(&entry)
+        .unwrap_or_else(|e| panic!("extracting {entry}: {e}"));
     let parsed = ScriptFile::parse(&bytes).unwrap_or_else(|e| panic!("parsing {entry}: {e}"));
     let script = match parsed {
         ScriptFile::Cinemachronox(s) => s,
-        ScriptFile::CommandList(_) => panic!("{entry} is a plain command list, not a Cinemachronox timeline"),
+        ScriptFile::CommandList(_) => {
+            panic!("{entry} is a plain command list, not a Cinemachronox timeline")
+        }
     };
 
-    let mut models_archive =
-        AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-    let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
-    let entity_table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+    let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+        .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+    let entity_raw = models_archive
+        .extract("entity.dat")
+        .unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+    let entity_table =
+        EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
     let mut particles_archive = AdatArchive::open(format!("{data_dir}/PARTICLES.dat")).ok();
     let mut sound_archive = AdatArchive::open(format!("{data_dir}/SOUND.dat")).ok();
 
@@ -5130,7 +6952,8 @@ pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> 
                     let lc = seg.to_ascii_lowercase();
                     if let Some(rest) = lc.strip_prefix("newent=") {
                         if spawn_class.is_none() {
-                            spawn_class = Some(rest.split(',').next().unwrap_or(rest).trim().to_string());
+                            spawn_class =
+                                Some(rest.split(',').next().unwrap_or(rest).trim().to_string());
                         }
                     } else if let Some(rest) = lc.strip_prefix("linkent=") {
                         if spawn_class.is_none() {
@@ -5148,7 +6971,12 @@ pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> 
                     } else if let Some(rest) = lc.strip_prefix("hidden=") {
                         hidden_events.push((ev_t, rest.trim() == "1"));
                     } else if lc.starts_with("np=") || lc.starts_with("npsimple=") {
-                        if let Some(apd_stem) = seg.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(apd_stem) = seg
+                            .rsplit(',')
+                            .next()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             let norm = apd_stem.replace('/', "\\");
                             let wanted = if norm.to_ascii_lowercase().ends_with(".apd") {
                                 norm
@@ -5208,7 +7036,8 @@ pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> 
                                 if let Ok(scn_bytes) = sa.extract(&scn_entry) {
                                     if let Ok(scn) = SoundScene::parse(&scn_bytes) {
                                         let lip = scn.actors.first().and_then(|(_, stem)| {
-                                            let lip_want = format!("{}.lip", stem.replace('/', "\\"));
+                                            let lip_want =
+                                                format!("{}.lip", stem.replace('/', "\\"));
                                             let lip_entry = sa
                                                 .entries()
                                                 .iter()
@@ -5235,33 +7064,66 @@ pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> 
             let Some(classname) = spawn_class else {
                 continue;
             };
-            let init_pos = group.position.sample_vec3(0.0).map(Vec3::from).unwrap_or(Vec3::ZERO);
+            let init_pos = group
+                .position
+                .sample_vec3(0.0)
+                .map(Vec3::from)
+                .unwrap_or(Vec3::ZERO);
 
             let (loaded, is_ctc, ctc_path_opt) = match classname.as_str() {
                 "character_boots" => (
-                    append_ctc_combatant(&mut models_archive, "grumpos\\boots.ctc", init_pos, 0.0, &mut scene.models),
+                    append_ctc_combatant(
+                        &mut models_archive,
+                        "grumpos\\boots.ctc",
+                        init_pos,
+                        0.0,
+                        &mut scene.models,
+                    ),
                     true,
                     Some("grumpos\\boots.ctc"),
                 ),
                 "character_stiletto" => (
-                    append_ctc_combatant(&mut models_archive, "stiletto\\stiletto.ctc", init_pos, 0.0, &mut scene.models),
+                    append_ctc_combatant(
+                        &mut models_archive,
+                        "stiletto\\stiletto.ctc",
+                        init_pos,
+                        0.0,
+                        &mut scene.models,
+                    ),
                     true,
                     Some("stiletto\\stiletto.ctc"),
                 ),
                 "character_grumpos" => (
-                    append_ctc_combatant(&mut models_archive, "grumpos\\grumpos.ctc", init_pos, 0.0, &mut scene.models),
+                    append_ctc_combatant(
+                        &mut models_archive,
+                        "grumpos\\grumpos.ctc",
+                        init_pos,
+                        0.0,
+                        &mut scene.models,
+                    ),
                     true,
                     Some("grumpos\\grumpos.ctc"),
                 ),
                 other => (
-                    append_entity_combatant(&mut models_archive, &entity_table, other, init_pos, 0.0, &mut scene.models),
+                    append_entity_combatant(
+                        &mut models_archive,
+                        &entity_table,
+                        other,
+                        init_pos,
+                        0.0,
+                        &mut scene.models,
+                    ),
                     false,
                     None,
                 ),
             };
 
             let ctc_model = ctc_path_opt.and_then(|p| {
-                let en = models_archive.entries().iter().find(|e| e.name.eq_ignore_ascii_case(p)).map(|e| e.name.clone())?;
+                let en = models_archive
+                    .entries()
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(p))
+                    .map(|e| e.name.clone())?;
                 let bytes = models_archive.extract(&en).ok()?;
                 CtcModel::parse(&bytes).ok()
             });
@@ -5282,7 +7144,12 @@ pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> 
         }
     }
 
-    let duration = script.blocks.first().map(|b| b.duration()).unwrap_or(10.0).max(1.0);
+    let duration = script
+        .blocks
+        .first()
+        .map(|b| b.duration())
+        .unwrap_or(10.0)
+        .max(1.0);
     println!(
         "cine: loaded {entry} (v{}, duration={duration:.1}s, actors={}, apd_effects={}, dialogue_scn={})",
         script.version,
@@ -5321,8 +7188,14 @@ pub fn start_intro_cutscene(
     let state = load_cine_state(data_dir, script_name, scene);
     drop(renderer.take());
     *renderer = Some(
-        pollster::block_on(LiveRenderer::new(window.clone(), &scene.map_mesh, &scene.map_textures, &scene.models, scene.skybox.as_ref()))
-            .expect("create live renderer for intro cutscene"),
+        pollster::block_on(LiveRenderer::new(
+            window.clone(),
+            &scene.map_mesh,
+            &scene.map_textures,
+            &scene.models,
+            scene.skybox.as_ref(),
+        ))
+        .expect("create live renderer for intro cutscene"),
     );
     let voices: Vec<(f32, Arc<AudioClip>)> = state
         .dialogue_events
@@ -5359,15 +7232,60 @@ pub fn build_cine_ui(
     let progress = (t / state.duration.max(0.01)).clamp(0.0, 1.0);
     let bg = vec![
         // Top & bottom cinematic letterbox bars
-        UiQuad { x: 0.0, y: 0.0, w, h: bar_h, uv: full_uv, color: bar_bg },
-        UiQuad { x: 0.0, y: bar_h - 2.0, w, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: 0.0, y: h - bar_h, w, h: bar_h, uv: full_uv, color: bar_bg },
-        UiQuad { x: 0.0, y: h - bar_h, w, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: bar_h,
+            uv: full_uv,
+            color: bar_bg,
+        },
+        UiQuad {
+            x: 0.0,
+            y: bar_h - 2.0,
+            w,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: 0.0,
+            y: h - bar_h,
+            w,
+            h: bar_h,
+            uv: full_uv,
+            color: bar_bg,
+        },
+        UiQuad {
+            x: 0.0,
+            y: h - bar_h,
+            w,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
         // Timeline scrubber progress bar
-        UiQuad { x: 24.0, y: h - bar_h + 8.0, w: w - 48.0, h: 6.0, uv: full_uv, color: [0.10, 0.16, 0.22, 0.92] },
-        UiQuad { x: 24.0, y: h - bar_h + 8.0, w: (w - 48.0) * progress, h: 6.0, uv: full_uv, color: [0.28, 0.92, 1.0, 0.96] },
+        UiQuad {
+            x: 24.0,
+            y: h - bar_h + 8.0,
+            w: w - 48.0,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.10, 0.16, 0.22, 0.92],
+        },
+        UiQuad {
+            x: 24.0,
+            y: h - bar_h + 8.0,
+            w: (w - 48.0) * progress,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.28, 0.92, 1.0, 0.96],
+        },
     ];
-    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+    batches.push(UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: bg,
+    });
 
     if let Some(ref font_tex) = hud.font {
         let grid = FontGrid::default();
@@ -5379,7 +7297,18 @@ pub fn build_cine_ui(
             state.duration,
             state.actors.len(),
         );
-        tq.extend(build_text_quads(&header, 24.0, 17.0, 16.0, 16.0, 11.2, 18.0, w - 48.0, [0.85, 0.97, 1.0, 1.0], grid));
+        tq.extend(build_text_quads(
+            &header,
+            24.0,
+            17.0,
+            16.0,
+            16.0,
+            11.2,
+            18.0,
+            w - 48.0,
+            [0.85, 0.97, 1.0, 1.0],
+            grid,
+        ));
 
         // Check active SOUND.dat .scn/.lip lip-sync event
         let lip_status = state.dialogue_events.iter().find_map(|ev| {
@@ -5390,7 +7319,11 @@ pub fn build_cine_ui(
                     .as_ref()
                     .and_then(|l| l.viseme_at_time(dt).ctc_morph_name())
                     .unwrap_or("1_MouthClosed");
-                let clip = ev.soundfile.rsplit(['/', '\\']).next().unwrap_or(&ev.soundfile);
+                let clip = ev
+                    .soundfile
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&ev.soundfile);
                 Some(format!(
                     "LIP-SYNC: {} ({})  [VISEME: {}]",
                     ev.scn_name.to_ascii_uppercase(),
@@ -5417,7 +7350,10 @@ pub fn build_cine_ui(
             [0.98, 0.86, 0.36, 0.96],
             grid,
         ));
-        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+        batches.push(UiBatch {
+            texture: font_tex.clone(),
+            quads: tq,
+        });
     }
 
     batches
@@ -5428,10 +7364,19 @@ pub fn build_cine_ui(
 /// `cine_voices`) the first tick `t` crosses its `start_t`. Shared between
 /// standalone `run_cine` and `run_walking`'s auto-triggered intro
 /// cutscenes (Milestone 25).
-pub fn cine_trigger_voices(cine_voices: &[(f32, Arc<AudioClip>)], t: f32, triggered: &mut HashSet<usize>, audio: &AudioOutput) {
+pub fn cine_trigger_voices(
+    cine_voices: &[(f32, Arc<AudioClip>)],
+    t: f32,
+    triggered: &mut HashSet<usize>,
+    audio: &AudioOutput,
+) {
     for (vi, (start_t, clip)) in cine_voices.iter().enumerate() {
         if t >= *start_t && triggered.insert(vi) {
-            audio.mixer().lock().unwrap().play_sfx(Arc::clone(clip), 0.9, 0.0);
+            audio
+                .mixer()
+                .lock()
+                .unwrap()
+                .play_sfx(Arc::clone(clip), 0.9, 0.0);
         }
     }
 }
@@ -5455,7 +7400,15 @@ pub struct CineFrameResult {
 /// FOV splines, updates every actor's pose (+ live 3D `.lip` lip-sync
 /// morphing) and `.apd` particle emitters along their own splines, builds
 /// the cutscene HUD (letterbox + timeline), and renders the frame.
-pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut LiveRenderer, hud: &HudAssets, window: &Window, t: f32, paused: bool) -> CineFrameResult {
+pub fn cine_render(
+    scene: &mut Scene,
+    state: &mut CineState,
+    renderer: &mut LiveRenderer,
+    hud: &HudAssets,
+    window: &Window,
+    t: f32,
+    paused: bool,
+) -> CineFrameResult {
     let block = &state.script.blocks[0];
 
     // 1) Evaluate Director camera, Focus target, and dynamic FOV
@@ -5467,13 +7420,19 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
         .or_else(|| {
             block
                 .active_groups()
-                .find(|g| g.position.name.to_ascii_lowercase().contains("cam") && !g.position.nodes.is_empty())
+                .find(|g| {
+                    g.position.name.to_ascii_lowercase().contains("cam")
+                        && !g.position.nodes.is_empty()
+                })
                 .map(|g| g.index)
         })
         .unwrap_or(0);
 
     let cam_group = block.group(cam_group_idx);
-    let eye = cam_group.and_then(|g| g.position.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ZERO);
+    let eye = cam_group
+        .and_then(|g| g.position.sample_vec3(t))
+        .map(Vec3::from)
+        .unwrap_or(Vec3::ZERO);
     let focus_target = cam_group
         .and_then(|g| g.focus.sample_focus(t))
         .and_then(|fi| usize::try_from(fi).ok())
@@ -5488,7 +7447,11 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
         })
         .unwrap_or(eye + Vec3::X * 100.0);
 
-    let hfov_deg = block.fov().and_then(|p| p.sample_scalar(t)).unwrap_or(82.0).clamp(40.0, 105.0);
+    let hfov_deg = block
+        .fov()
+        .and_then(|p| p.sample_scalar(t))
+        .unwrap_or(82.0)
+        .clamp(40.0, 105.0);
     let aspect = renderer.aspect();
     let vfov_rad = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / aspect).atan();
 
@@ -5500,17 +7463,28 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
         if let Some(ref ctc) = actor.ctc_model {
             let wanted_morph: Option<String> = state.dialogue_events.iter().find_map(|ev| {
                 if ev.actor_group == actor.group_index && t >= ev.start_t && t <= ev.start_t + 6.0 {
-                    ev.lip.as_ref().and_then(|l| l.viseme_at_time(t - ev.start_t).ctc_morph_name()).map(ToString::to_string)
+                    ev.lip
+                        .as_ref()
+                        .and_then(|l| l.viseme_at_time(t - ev.start_t).ctc_morph_name())
+                        .map(ToString::to_string)
                 } else {
                     None
                 }
             });
             if wanted_morph != actor.last_morph {
                 let seqs = ctc.animations();
-                if let Some(seq) = seqs.iter().find(|s| s.name.eq_ignore_ascii_case("talk_a")).or_else(|| seqs.first()) {
+                if let Some(seq) = seqs
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case("talk_a"))
+                    .or_else(|| seqs.first())
+                {
                     let morphs = ctc.morph_targets();
-                    let morph_ref =
-                        wanted_morph.as_deref().and_then(|mn| morphs.iter().find(|m| m.name.eq_ignore_ascii_case(mn)).map(|m| (m, 1.0f32)));
+                    let morph_ref = wanted_morph.as_deref().and_then(|mn| {
+                        morphs
+                            .iter()
+                            .find(|m| m.name.eq_ignore_ascii_case(mn))
+                            .map(|m| (m, 1.0f32))
+                    });
                     let parts = build_ctc_meshes_animated(ctc, seq, 0.35, morph_ref);
                     for (&mi, (_, part_mesh)) in actor.model_indices.iter().zip(parts) {
                         renderer.update_model_vertices(mi, &part_mesh.vertices);
@@ -5533,7 +7507,11 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
         let xf = if hidden {
             Mat4::from_scale(Vec3::ZERO)
         } else {
-            let scale = group.scale.and_then(|s| s.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ONE);
+            let scale = group
+                .scale
+                .and_then(|s| s.sample_vec3(t))
+                .map(Vec3::from)
+                .unwrap_or(Vec3::ONE);
             let yaw = group
                 .focus
                 .sample_focus(t)
@@ -5548,7 +7526,11 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
                 })
                 .unwrap_or(0.0);
             let yaw_adj = if actor.is_ctc { yaw - 90.0 } else { yaw };
-            let pos = if actor.floor_align { raw_pos - Vec3::new(0.0, 0.0, actor.base_z_offset) } else { raw_pos };
+            let pos = if actor.floor_align {
+                raw_pos - Vec3::new(0.0, 0.0, actor.base_z_offset)
+            } else {
+                raw_pos
+            };
             entity_transform(pos, Vec3::new(0.0, yaw_adj, 0.0), scale)
         };
 
@@ -5566,7 +7548,11 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
                     if let Some(apd) = state.apd_effects.get(pe.apd_index) {
                         let fx_t = ((t - pe.start_t) % 2.4).max(0.15);
                         let fx_pos = raw_pos + pe.offset;
-                        live_particles.extend(apd.sample_particles(fx_pos.to_array(), fx_t, (actor.group_index * 17 + ei) as u64));
+                        live_particles.extend(apd.sample_particles(
+                            fx_pos.to_array(),
+                            fx_t,
+                            (actor.group_index * 17 + ei) as u64,
+                        ));
                     }
                 }
             }
@@ -5577,21 +7563,43 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
     let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
     let cam_up = cam_right.cross(forward).normalize_or_zero();
     let particle_batches = if !live_particles.is_empty() {
-        build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+        build_particle_batches(
+            &live_particles,
+            state.particles_archive.as_mut(),
+            eye,
+            cam_right,
+            cam_up,
+        )
     } else {
         Vec::new()
     };
     renderer.set_particles(&particle_batches);
 
     let (w, h) = renderer.size();
-    let ui = build_cine_ui(hud, state, t, cam_group_idx, hfov_deg, paused, active_fx_count, w, h);
+    let ui = build_cine_ui(
+        hud,
+        state,
+        t,
+        cam_group_idx,
+        hfov_deg,
+        paused,
+        active_fx_count,
+        w,
+        h,
+    );
     renderer.set_ui(&ui);
 
     let view = Mat4::look_at_rh(eye, focus_target, Vec3::Z);
     let proj = Mat4::perspective_rh(vfov_rad, aspect, 1.0, 12000.0);
     let view_proj = proj * view;
     let d_xforms = door_transforms(&scene.doors);
-    let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+    let visible = visible_faces_for(
+        &scene.bsp,
+        scene.pvs.as_ref(),
+        &scene.face_clusters,
+        &scene.all_face_indices,
+        eye,
+    );
 
     if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
         match e {
@@ -5604,7 +7612,14 @@ pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut Live
     }
 
     let live_particle_count = live_particles.len();
-    CineFrameResult { eye, focus_target, hfov_deg, d_xforms, particle_batches, live_particle_count }
+    CineFrameResult {
+        eye,
+        focus_target,
+        hfov_deg,
+        d_xforms,
+        particle_batches,
+        live_particle_count,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5726,7 +7741,6 @@ fn run_cine(
         .expect("event loop");
 }
 
-
 // ---------------------------------------------------------------------
 // Milestone 19: Interactive Fatima Life Cursor Menu (`[Tab]` / `--menu-demo`)
 // ---------------------------------------------------------------------
@@ -5746,7 +7760,8 @@ pub struct FatimaMenuData {
 }
 
 impl FatimaMenuData {
-    pub const TAB_NAMES: [&'static str; 5] = ["1:PARTY", "2:QUESTS", "3:MYSTECH", "4:ITEMS", "5:GLOSSARY"];
+    pub const TAB_NAMES: [&'static str; 5] =
+        ["1:PARTY", "2:QUESTS", "3:MYSTECH", "4:ITEMS", "5:GLOSSARY"];
 
     pub fn tab_len(&self, tab: usize) -> usize {
         self.tabs.get(tab).map(|v| v.len()).unwrap_or(0)
@@ -5812,7 +7827,11 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
             let desc = o.desc().unwrap_or("Playable Anachronox party member.");
             party.push(FatimaEntry {
                 title: o.name.clone(),
-                subtitle: format!("CLASS: {}  |  COLOR: {}", cn.to_ascii_uppercase(), col.to_ascii_uppercase()),
+                subtitle: format!(
+                    "CLASS: {}  |  COLOR: {}",
+                    cn.to_ascii_uppercase(),
+                    col.to_ascii_uppercase()
+                ),
                 body: desc.to_string(),
             });
         }
@@ -5830,25 +7849,38 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
 
         for o in gdb.mystech() {
             let ty = o.object_type().unwrap_or("mystech");
-            let elem = o.get_str("element").or_else(|| o.get_str("color")).unwrap_or("ARCANE");
+            let elem = o
+                .get_str("element")
+                .or_else(|| o.get_str("color"))
+                .unwrap_or("ARCANE");
             let desc = o.desc().unwrap_or("Ancient MysTech artifact.");
             mystech.push(FatimaEntry {
                 title: o.name.clone(),
-                subtitle: format!("TYPE: {}  |  AFFINITY: {}", ty.to_ascii_uppercase(), elem.to_ascii_uppercase()),
+                subtitle: format!(
+                    "TYPE: {}  |  AFFINITY: {}",
+                    ty.to_ascii_uppercase(),
+                    elem.to_ascii_uppercase()
+                ),
                 body: desc.to_string(),
             });
         }
 
         for o in gdb.by_kind(&GdbKind::Object) {
             let ty = o.object_type().unwrap_or("item");
-            if !matches!(ty.to_ascii_lowercase().as_str(), "weapon" | "item" | "shield" | "aux") {
+            if !matches!(
+                ty.to_ascii_lowercase().as_str(),
+                "weapon" | "item" | "shield" | "aux"
+            ) {
                 continue;
             }
             let price = o.buy_value().unwrap_or(0);
             let desc = o.desc().unwrap_or("Equipment or consumable.");
             items.push(FatimaEntry {
                 title: o.name.clone(),
-                subtitle: format!("TYPE: {}  |  PRICE: {price} CREDITS", ty.to_ascii_uppercase()),
+                subtitle: format!(
+                    "TYPE: {}  |  PRICE: {price} CREDITS",
+                    ty.to_ascii_uppercase()
+                ),
                 body: desc.to_string(),
             });
         }
@@ -5891,7 +7923,10 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
         glossary.len()
     );
 
-    FatimaMenuData { tabs: [party, quests, mystech, items, glossary], root_quest_names }
+    FatimaMenuData {
+        tabs: [party, quests, mystech, items, glossary],
+        root_quest_names,
+    }
 }
 
 /// Builds the Fatima **Items** tab's live entry list from the player's
@@ -5911,9 +7946,15 @@ pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
         .items
         .iter()
         .map(|(name, qty)| FatimaEntry {
-            title: if *qty > 1 { format!("{name} x{qty}") } else { name.clone() },
+            title: if *qty > 1 {
+                format!("{name} x{qty}")
+            } else {
+                name.clone()
+            },
             subtitle: format!("CREDITS: {}", inventory.credits),
-            body: format!("Owned quantity: {qty}. Found as real battle loot (see OBJECTS.dat battle_drop)."),
+            body: format!(
+                "Owned quantity: {qty}. Found as real battle loot (see OBJECTS.dat battle_drop)."
+            ),
         })
         .collect()
 }
@@ -5960,26 +8001,131 @@ pub fn build_fatima_menu_ui(
 
     let mut bg = vec![
         // Outer translucent Fatima Life Cursor frame
-        UiQuad { x: mx, y: my, w: mw, h: mh, uv: full_uv, color: [0.02, 0.06, 0.11, 0.88] },
-        UiQuad { x: mx, y: my, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my + mh - 2.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
-        UiQuad { x: mx + mw - 2.0, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: mh,
+            uv: full_uv,
+            color: [0.02, 0.06, 0.11, 0.88],
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my + mh - 2.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx + mw - 2.0,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
         // Header strip
-        UiQuad { x: mx + 2.0, y: my + 2.0, w: mw - 4.0, h: 64.0, uv: full_uv, color: [0.05, 0.15, 0.24, 0.90] },
-        UiQuad { x: mx, y: my + 66.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad {
+            x: mx + 2.0,
+            y: my + 2.0,
+            w: mw - 4.0,
+            h: 64.0,
+            uv: full_uv,
+            color: [0.05, 0.15, 0.24, 0.90],
+        },
+        UiQuad {
+            x: mx,
+            y: my + 66.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
         // Left scrollable entry pane
-        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.82] },
-        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: mx + 12.0, y: content_y + content_h - 1.5, w: left_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y,
+            w: left_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.08, 0.14, 0.82],
+        },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y,
+            w: left_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y + content_h - 1.5,
+            w: left_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
         // Right detail card pane
-        UiQuad { x: right_x, y: content_y, w: right_w, h: content_h, uv: full_uv, color: [0.03, 0.09, 0.15, 0.84] },
-        UiQuad { x: right_x, y: content_y, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
-        UiQuad { x: right_x, y: content_y + content_h - 1.5, w: right_w, h: 1.5, uv: full_uv, color: [0.16, 0.52, 0.65, 0.9] },
+        UiQuad {
+            x: right_x,
+            y: content_y,
+            w: right_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.09, 0.15, 0.84],
+        },
+        UiQuad {
+            x: right_x,
+            y: content_y,
+            w: right_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
+        UiQuad {
+            x: right_x,
+            y: content_y + content_h - 1.5,
+            w: right_w,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.16, 0.52, 0.65, 0.9],
+        },
         // Selected detail title accent bar
-        UiQuad { x: right_x + 14.0, y: content_y + 14.0, w: right_w - 28.0, h: 34.0, uv: full_uv, color: [0.08, 0.28, 0.40, 0.88] },
+        UiQuad {
+            x: right_x + 14.0,
+            y: content_y + 14.0,
+            w: right_w - 28.0,
+            h: 34.0,
+            uv: full_uv,
+            color: [0.08, 0.28, 0.40, 0.88],
+        },
         // Footer separator
-        UiQuad { x: mx, y: my + mh - 42.0, w: mw, h: 1.5, uv: full_uv, color: [0.18, 0.62, 0.76, 0.9] },
+        UiQuad {
+            x: mx,
+            y: my + mh - 42.0,
+            w: mw,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.18, 0.62, 0.76, 0.9],
+        },
     ];
 
     // 5 Tab buttons
@@ -5994,18 +8140,36 @@ pub fn build_fatima_menu_ui(
             w: tab_w,
             h: 32.0,
             uv: full_uv,
-            color: if active { [0.10, 0.38, 0.50, 0.94] } else { [0.04, 0.11, 0.18, 0.82] },
+            color: if active {
+                [0.10, 0.38, 0.50, 0.94]
+            } else {
+                [0.04, 0.11, 0.18, 0.82]
+            },
         });
         if active {
-            bg.push(UiQuad { x: tx, y: ty + 30.0, w: tab_w, h: 2.0, uv: full_uv, color: gold });
+            bg.push(UiQuad {
+                x: tx,
+                y: ty + 30.0,
+                w: tab_w,
+                h: 2.0,
+                uv: full_uv,
+                color: gold,
+            });
         }
     }
 
     // Active selection row highlight in left pane
     const VISIBLE_ROWS: usize = 11;
     let owned_items_tab = build_owned_items_tab(inventory);
-    let items: &[FatimaEntry] = if state.tab == 3 { &owned_items_tab } else { &data.tabs[state.tab] };
-    if !items.is_empty() && state.selected >= state.scroll && state.selected < state.scroll + VISIBLE_ROWS {
+    let items: &[FatimaEntry] = if state.tab == 3 {
+        &owned_items_tab
+    } else {
+        &data.tabs[state.tab]
+    };
+    if !items.is_empty()
+        && state.selected >= state.scroll
+        && state.selected < state.scroll + VISIBLE_ROWS
+    {
         let vis_row = state.selected - state.scroll;
         let ry = content_y + 10.0 + vis_row as f32 * 38.0;
         bg.push(UiQuad {
@@ -6018,13 +8182,23 @@ pub fn build_fatima_menu_ui(
         });
     }
 
-    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+    batches.push(UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: bg,
+    });
 
     // Fatima's glowing Life Cursor icon in header top-left + active party plaques top-right!
     if let Some(fatty) = hud.float_icons.first() {
         batches.push(UiBatch {
             texture: fatty.clone(),
-            quads: vec![UiQuad { x: mx + 14.0, y: my + 10.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+            quads: vec![UiQuad {
+                x: mx + 14.0,
+                y: my + 10.0,
+                w: 48.0,
+                h: 48.0,
+                uv: full_uv,
+                color: [1.0; 4],
+            }],
         });
     }
     for i in 0..3 {
@@ -6032,7 +8206,14 @@ pub fn build_fatima_menu_ui(
             let px = mx + mw - 24.0 - (3 - i) as f32 * 74.0;
             batches.push(UiBatch {
                 texture: tex.clone(),
-                quads: vec![UiQuad { x: px, y: my + 11.0, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x: px,
+                    y: my + 11.0,
+                    w: 64.0,
+                    h: 46.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
     }
@@ -6063,16 +8244,47 @@ pub fn build_fatima_menu_ui(
             data.tabs[4].len(),
             inventory.credits,
         );
-        tq.extend(build_text_quads(&counts, mx + 74.0, my + 42.0, 14.5, 14.5, 10.0, 16.0, mw - 320.0, [0.80, 0.90, 0.96, 0.92], grid));
+        tq.extend(build_text_quads(
+            &counts,
+            mx + 74.0,
+            my + 42.0,
+            14.5,
+            14.5,
+            10.0,
+            16.0,
+            mw - 320.0,
+            [0.80, 0.90, 0.96, 0.92],
+            grid,
+        ));
 
         for (i, label) in FatimaMenuData::TAB_NAMES.iter().enumerate() {
             let tx = mx + 12.0 + i as f32 * (tab_w + 8.0);
             let ty = my + 82.0;
-            let col = if i == state.tab { gold } else { [0.78, 0.90, 0.96, 0.90] };
-            tq.extend(build_text_quads(label, tx + 16.0, ty, 16.0, 16.0, 11.4, 18.0, tab_w - 20.0, col, grid));
+            let col = if i == state.tab {
+                gold
+            } else {
+                [0.78, 0.90, 0.96, 0.90]
+            };
+            tq.extend(build_text_quads(
+                label,
+                tx + 16.0,
+                ty,
+                16.0,
+                16.0,
+                11.4,
+                18.0,
+                tab_w - 20.0,
+                col,
+                grid,
+            ));
         }
 
-        for (row, entry) in items.iter().skip(state.scroll).take(VISIBLE_ROWS).enumerate() {
+        for (row, entry) in items
+            .iter()
+            .skip(state.scroll)
+            .take(VISIBLE_ROWS)
+            .enumerate()
+        {
             let abs_i = state.scroll + row;
             let ry = content_y + 18.0 + row as f32 * 38.0;
             let prefix = if abs_i == state.selected { "> " } else { "  " };
@@ -6084,13 +8296,25 @@ pub fn build_fatima_menu_ui(
             // which real root quest is active/done (`QuestLog`) - onto their
             // own otherwise-static catalogs.
             let suffix = if state.tab == 0 {
-                if inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case(&entry.title)) {
+                if inventory
+                    .active_party
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&entry.title))
+                {
                     " [ACTIVE]"
                 } else {
                     ""
                 }
             } else if state.tab == 1 {
-                if quest_log.current.as_deref() == Some(entry.title.as_str()) {
+                if quest_log
+                    .active
+                    .iter()
+                    .any(|q| q.eq_ignore_ascii_case(&entry.title))
+                    || quest_log
+                        .current
+                        .as_deref()
+                        .is_some_and(|q| q.eq_ignore_ascii_case(&entry.title))
+                {
                     " [ACTIVE]"
                 } else if quest_log.completed.iter().any(|q| q == &entry.title) {
                     " [DONE]"
@@ -6112,8 +8336,23 @@ pub fn build_fatima_menu_ui(
             if label.len() > 26 {
                 label.truncate(26);
             }
-            let col = if abs_i == state.selected { [1.0, 0.98, 0.85, 1.0] } else { [0.82, 0.92, 0.98, 0.92] };
-            tq.extend(build_text_quads(&label, mx + 22.0, ry, 15.5, 15.5, 10.8, 18.0, left_w - 22.0, col, grid));
+            let col = if abs_i == state.selected {
+                [1.0, 0.98, 0.85, 1.0]
+            } else {
+                [0.82, 0.92, 0.98, 0.92]
+            };
+            tq.extend(build_text_quads(
+                &label,
+                mx + 22.0,
+                ry,
+                15.5,
+                15.5,
+                10.8,
+                18.0,
+                left_w - 22.0,
+                col,
+                grid,
+            ));
         }
 
         if let Some(sel) = items.get(state.selected) {
@@ -6160,8 +8399,22 @@ pub fn build_fatima_menu_ui(
             2 => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] EQUIP OWNED    [TAB / ESC] RESUME",
             _ => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME",
         };
-        tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.5, 15.5, 11.0, 18.0, mw - 40.0, gold, grid));
-        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+        tq.extend(build_text_quads(
+            footer,
+            mx + 20.0,
+            my + mh - 28.0,
+            15.5,
+            15.5,
+            11.0,
+            18.0,
+            mw - 40.0,
+            gold,
+            grid,
+        ));
+        batches.push(UiBatch {
+            texture: font_tex.clone(),
+            quads: tq,
+        });
     }
 
     batches
@@ -6179,7 +8432,12 @@ fn run_menu_demo(
     let out_dir = out_dir.to_string();
     // Pick an open floor vantage inside Zordo's Gun Shop facing the neon weapon cases.
     let waypoints = pick_waypoints(&scene.bsp, 2);
-    let eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let eye = drop_to_floor(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+    );
     let look_target = if waypoints.len() > 1 {
         waypoints[1] + Vec3::new(0.0, 0.0, 40.0)
     } else {
@@ -6202,13 +8460,27 @@ fn run_menu_demo(
 
     event_loop
         .run(move |event, elwt| match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.resize(size.width, size.height),
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => renderer.resize(size.width, size.height),
             Event::AboutToWait => {
                 ticks += 1;
                 let cur_size = renderer.size();
                 if cur_size != last_size {
-                    let ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &QuestLog::default(), &state, cur_size.0, cur_size.1);
+                    let ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &PartyInventory::default(),
+                        &QuestLog::default(),
+                        &state,
+                        cur_size.0,
+                        cur_size.1,
+                    );
                     renderer.set_ui(&ui);
                     last_size = cur_size;
                 }
@@ -6217,9 +8489,17 @@ fn run_menu_demo(
                 let proj = Mat4::perspective_rh(72f32.to_radians(), renderer.aspect(), 1.0, 8000.0);
                 let view_proj = proj * view;
                 let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
 
-                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                if let Err(e) =
+                    renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms)
+                {
                     match e {
                         wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
                             let sz = window.inner_size();
@@ -6230,8 +8510,21 @@ fn run_menu_demo(
                 }
 
                 if !saved && ticks >= 4 {
-                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &QuestLog::default(), &state, WIDTH, HEIGHT);
-                    let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let shot_ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &PartyInventory::default(),
+                        &QuestLog::default(),
+                        &state,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let shot_proj = Mat4::perspective_rh(
+                        72f32.to_radians(),
+                        WIDTH as f32 / HEIGHT as f32,
+                        1.0,
+                        8000.0,
+                    );
                     let shot_vp = shot_proj * view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
                         &scene.map_mesh,
@@ -6246,9 +8539,18 @@ fn run_menu_demo(
                         HEIGHT,
                     );
                     let path = format!("{out_dir}/menu-0-fatima.png");
-                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
-                    println!("menu-demo: wrote {path} (tab={}, selected={})", state.tab, state.selected);
+                    image::save_buffer(
+                        &path,
+                        &img.rgba,
+                        img.width,
+                        img.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "menu-demo: wrote {path} (tab={}, selected={})",
+                        state.tab, state.selected
+                    );
                     saved = true;
                 }
 
@@ -6262,7 +8564,6 @@ fn run_menu_demo(
         })
         .expect("event loop");
 }
-
 
 // ---------------------------------------------------------------------
 // Milestone 20: Live Audio Mixer & Jukebox Visualizer (`--audio-demo`)
@@ -6295,9 +8596,13 @@ pub fn load_loose_audio(data_dir: &str, rel: &str) -> Option<Arc<AudioClip>> {
     let bytes = std::fs::read(&path).ok()?;
     let lc = path.to_string_lossy().to_ascii_lowercase();
     if lc.ends_with(".mp3") {
-        Mp3Audio::parse(&bytes).ok().map(|m| Arc::new(AudioClip::from_mp3(m)))
+        Mp3Audio::parse(&bytes)
+            .ok()
+            .map(|m| Arc::new(AudioClip::from_mp3(m)))
     } else if lc.ends_with(".wav") {
-        WavAudio::parse(&bytes).ok().map(|w| Arc::new(AudioClip::from_wav(&w)))
+        WavAudio::parse(&bytes)
+            .ok()
+            .map(|w| Arc::new(AudioClip::from_wav(&w)))
     } else {
         None
     }
@@ -6311,7 +8616,9 @@ pub fn load_sound_dat_wav(data_dir: &str, entry_name: &str) -> Option<Arc<AudioC
         .find(|e| e.name.eq_ignore_ascii_case(entry_name))
         .map(|e| e.name.clone())?;
     let bytes = sa.extract(&found).ok()?;
-    WavAudio::parse(&bytes).ok().map(|w| Arc::new(AudioClip::from_wav(&w)))
+    WavAudio::parse(&bytes)
+        .ok()
+        .map(|w| Arc::new(AudioClip::from_wav(&w)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6349,18 +8656,81 @@ pub fn build_audio_hud_ui(
 
     let mut bg = vec![
         // Outer console panel
-        UiQuad { x: mx, y: my, w: mw, h: mh, uv: full_uv, color: [0.02, 0.05, 0.10, 0.88] },
-        UiQuad { x: mx, y: my, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my + mh - 2.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
-        UiQuad { x: mx, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
-        UiQuad { x: mx + mw - 2.0, y: my, w: 2.0, h: mh, uv: full_uv, color: cyan },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: mh,
+            uv: full_uv,
+            color: [0.02, 0.05, 0.10, 0.88],
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my + mh - 2.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
+        UiQuad {
+            x: mx + mw - 2.0,
+            y: my,
+            w: 2.0,
+            h: mh,
+            uv: full_uv,
+            color: cyan,
+        },
         // Header strip
-        UiQuad { x: mx + 2.0, y: my + 2.0, w: mw - 4.0, h: 66.0, uv: full_uv, color: [0.05, 0.14, 0.24, 0.90] },
-        UiQuad { x: mx, y: my + 68.0, w: mw, h: 2.0, uv: full_uv, color: cyan },
+        UiQuad {
+            x: mx + 2.0,
+            y: my + 2.0,
+            w: mw - 4.0,
+            h: 66.0,
+            uv: full_uv,
+            color: [0.05, 0.14, 0.24, 0.90],
+        },
+        UiQuad {
+            x: mx,
+            y: my + 68.0,
+            w: mw,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan,
+        },
         // Left playlist pane
-        UiQuad { x: mx + 12.0, y: content_y, w: left_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.84] },
+        UiQuad {
+            x: mx + 12.0,
+            y: content_y,
+            w: left_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.08, 0.14, 0.84],
+        },
         // Right visualizer pane
-        UiQuad { x: right_x, y: content_y, w: right_w, h: content_h, uv: full_uv, color: [0.03, 0.08, 0.14, 0.84] },
+        UiQuad {
+            x: right_x,
+            y: content_y,
+            w: right_w,
+            h: content_h,
+            uv: full_uv,
+            color: [0.03, 0.08, 0.14, 0.84],
+        },
         // Active track highlight
         UiQuad {
             x: mx + 16.0,
@@ -6371,7 +8741,14 @@ pub fn build_audio_hud_ui(
             color: [0.10, 0.34, 0.46, 0.80],
         },
         // Footer line
-        UiQuad { x: mx, y: my + mh - 42.0, w: mw, h: 1.5, uv: full_uv, color: [0.18, 0.62, 0.76, 0.9] },
+        UiQuad {
+            x: mx,
+            y: my + mh - 42.0,
+            w: mw,
+            h: 1.5,
+            uv: full_uv,
+            color: [0.18, 0.62, 0.76, 0.9],
+        },
     ];
 
     // 16-band real-time logarithmic spectrum analyzer
@@ -6379,8 +8756,22 @@ pub fn build_audio_hud_ui(
     let spec_y = content_y + 104.0;
     let spec_w = right_w - 44.0;
     let spec_h = 176.0;
-    bg.push(UiQuad { x: spec_x, y: spec_y, w: spec_w, h: spec_h, uv: full_uv, color: [0.01, 0.03, 0.06, 0.92] });
-    bg.push(UiQuad { x: spec_x, y: spec_y + spec_h, w: spec_w, h: 1.5, uv: full_uv, color: cyan });
+    bg.push(UiQuad {
+        x: spec_x,
+        y: spec_y,
+        w: spec_w,
+        h: spec_h,
+        uv: full_uv,
+        color: [0.01, 0.03, 0.06, 0.92],
+    });
+    bg.push(UiQuad {
+        x: spec_x,
+        y: spec_y + spec_h,
+        w: spec_w,
+        h: 1.5,
+        uv: full_uv,
+        color: cyan,
+    });
     let bar_gap = 8.0;
     let bar_w = (spec_w - 20.0 - 15.0 * bar_gap) / 16.0;
     for (i, &lvl) in meters.bands.iter().enumerate() {
@@ -6395,41 +8786,136 @@ pub fn build_audio_hud_ui(
         } else {
             [0.20, 0.78, 0.98, 0.94]
         };
-        bg.push(UiQuad { x: bx, y: by, w: bar_w, h: bh, uv: full_uv, color: col });
-        bg.push(UiQuad { x: bx, y: (by - 4.0).max(spec_y + 2.0), w: bar_w, h: 3.0, uv: full_uv, color: [0.95, 0.98, 1.0, 0.95] });
+        bg.push(UiQuad {
+            x: bx,
+            y: by,
+            w: bar_w,
+            h: bh,
+            uv: full_uv,
+            color: col,
+        });
+        bg.push(UiQuad {
+            x: bx,
+            y: (by - 4.0).max(spec_y + 2.0),
+            w: bar_w,
+            h: 3.0,
+            uv: full_uv,
+            color: [0.95, 0.98, 1.0, 0.95],
+        });
     }
 
     // 64-point real-time oscilloscope waveform
     let wave_y = spec_y + spec_h + 20.0;
     let wave_h = 96.0;
-    bg.push(UiQuad { x: spec_x, y: wave_y, w: spec_w, h: wave_h, uv: full_uv, color: [0.01, 0.03, 0.06, 0.92] });
-    bg.push(UiQuad { x: spec_x, y: wave_y + wave_h * 0.5, w: spec_w, h: 1.0, uv: full_uv, color: [0.14, 0.36, 0.48, 0.7] });
+    bg.push(UiQuad {
+        x: spec_x,
+        y: wave_y,
+        w: spec_w,
+        h: wave_h,
+        uv: full_uv,
+        color: [0.01, 0.03, 0.06, 0.92],
+    });
+    bg.push(UiQuad {
+        x: spec_x,
+        y: wave_y + wave_h * 0.5,
+        w: spec_w,
+        h: 1.0,
+        uv: full_uv,
+        color: [0.14, 0.36, 0.48, 0.7],
+    });
     let step_x = (spec_w - 16.0) / 64.0;
     for (i, &sample) in meters.waveform.iter().enumerate() {
         let amp = (sample.abs() * 1.45).clamp(0.02, 1.0) * (wave_h * 0.44);
         let wx = spec_x + 8.0 + i as f32 * step_x;
-        let wy = if sample >= 0.0 { wave_y + wave_h * 0.5 - amp } else { wave_y + wave_h * 0.5 };
-        bg.push(UiQuad { x: wx, y: wy, w: (step_x - 1.5).max(2.0), h: amp.max(2.0), uv: full_uv, color: [0.35, 0.96, 0.85, 0.94] });
+        let wy = if sample >= 0.0 {
+            wave_y + wave_h * 0.5 - amp
+        } else {
+            wave_y + wave_h * 0.5
+        };
+        bg.push(UiQuad {
+            x: wx,
+            y: wy,
+            w: (step_x - 1.5).max(2.0),
+            h: amp.max(2.0),
+            uv: full_uv,
+            color: [0.35, 0.96, 0.85, 0.94],
+        });
     }
 
     // Stereo L / R VU bars + playback progress bar
     let vu_y = wave_y + wave_h + 18.0;
     let vu_w = spec_w - 60.0;
-    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y, w: vu_w, h: 10.0, uv: full_uv, color: [0.08, 0.12, 0.16, 0.92] });
-    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y, w: vu_w * meters.peak_l.clamp(0.0, 1.0), h: 10.0, uv: full_uv, color: [0.22, 0.92, 0.44, 0.95] });
-    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y + 18.0, w: vu_w, h: 10.0, uv: full_uv, color: [0.08, 0.12, 0.16, 0.92] });
-    bg.push(UiQuad { x: spec_x + 48.0, y: vu_y + 18.0, w: vu_w * meters.peak_r.clamp(0.0, 1.0), h: 10.0, uv: full_uv, color: [0.22, 0.92, 0.44, 0.95] });
+    bg.push(UiQuad {
+        x: spec_x + 48.0,
+        y: vu_y,
+        w: vu_w,
+        h: 10.0,
+        uv: full_uv,
+        color: [0.08, 0.12, 0.16, 0.92],
+    });
+    bg.push(UiQuad {
+        x: spec_x + 48.0,
+        y: vu_y,
+        w: vu_w * meters.peak_l.clamp(0.0, 1.0),
+        h: 10.0,
+        uv: full_uv,
+        color: [0.22, 0.92, 0.44, 0.95],
+    });
+    bg.push(UiQuad {
+        x: spec_x + 48.0,
+        y: vu_y + 18.0,
+        w: vu_w,
+        h: 10.0,
+        uv: full_uv,
+        color: [0.08, 0.12, 0.16, 0.92],
+    });
+    bg.push(UiQuad {
+        x: spec_x + 48.0,
+        y: vu_y + 18.0,
+        w: vu_w * meters.peak_r.clamp(0.0, 1.0),
+        h: 10.0,
+        uv: full_uv,
+        color: [0.22, 0.92, 0.44, 0.95],
+    });
 
-    let prog = if dur_sec > 0.01 { (pos_sec / dur_sec).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    bg.push(UiQuad { x: spec_x, y: vu_y + 42.0, w: spec_w, h: 8.0, uv: full_uv, color: [0.08, 0.14, 0.20, 0.92] });
-    bg.push(UiQuad { x: spec_x, y: vu_y + 42.0, w: spec_w * prog, h: 8.0, uv: full_uv, color: gold });
+    let prog = if dur_sec > 0.01 {
+        (pos_sec / dur_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    bg.push(UiQuad {
+        x: spec_x,
+        y: vu_y + 42.0,
+        w: spec_w,
+        h: 8.0,
+        uv: full_uv,
+        color: [0.08, 0.14, 0.20, 0.92],
+    });
+    bg.push(UiQuad {
+        x: spec_x,
+        y: vu_y + 42.0,
+        w: spec_w * prog,
+        h: 8.0,
+        uv: full_uv,
+        color: gold,
+    });
 
-    batches.push(UiBatch { texture: LoadedTexture::white_1x1(), quads: bg });
+    batches.push(UiBatch {
+        texture: LoadedTexture::white_1x1(),
+        quads: bg,
+    });
 
     if let Some(fatty) = hud.float_icons.first() {
         batches.push(UiBatch {
             texture: fatty.clone(),
-            quads: vec![UiQuad { x: mx + 14.0, y: my + 11.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+            quads: vec![UiQuad {
+                x: mx + 14.0,
+                y: my + 11.0,
+                w: 48.0,
+                h: 48.0,
+                uv: full_uv,
+                color: [1.0; 4],
+            }],
         });
     }
 
@@ -6452,9 +8938,31 @@ pub fn build_audio_hud_ui(
             "BACKEND: {}   VOICES: {voices}   CORPUS: 1106 MP3  |  1935 WAV  |  943 SCN  |  682 LIP",
             backend.to_ascii_uppercase()
         );
-        tq.extend(build_text_quads(&sub, mx + 74.0, my + 42.0, 14.5, 14.5, 10.0, 16.0, mw - 100.0, [0.82, 0.92, 0.98, 0.94], grid));
+        tq.extend(build_text_quads(
+            &sub,
+            mx + 74.0,
+            my + 42.0,
+            14.5,
+            14.5,
+            10.0,
+            16.0,
+            mw - 100.0,
+            [0.82, 0.92, 0.98, 0.94],
+            grid,
+        ));
 
-        tq.extend(build_text_quads("RETAIL MUSIC & SFX", mx + 24.0, content_y + 12.0, 15.5, 15.5, 11.0, 18.0, left_w - 24.0, gold, grid));
+        tq.extend(build_text_quads(
+            "RETAIL MUSIC & SFX",
+            mx + 24.0,
+            content_y + 12.0,
+            15.5,
+            15.5,
+            11.0,
+            18.0,
+            left_w - 24.0,
+            gold,
+            grid,
+        ));
         for (i, (label, _)) in tracks.iter().take(10).enumerate() {
             let ry = content_y + 46.0 + i as f32 * 38.0;
             let prefix = if i == selected_idx { "> " } else { "  " };
@@ -6462,11 +8970,29 @@ pub fn build_audio_hud_ui(
             if text.len() > 26 {
                 text.truncate(26);
             }
-            let col = if i == selected_idx { [1.0, 0.98, 0.84, 1.0] } else { [0.80, 0.90, 0.96, 0.92] };
-            tq.extend(build_text_quads(&text, mx + 22.0, ry, 15.0, 15.0, 10.6, 18.0, left_w - 22.0, col, grid));
+            let col = if i == selected_idx {
+                [1.0, 0.98, 0.84, 1.0]
+            } else {
+                [0.80, 0.90, 0.96, 0.92]
+            };
+            tq.extend(build_text_quads(
+                &text,
+                mx + 22.0,
+                ry,
+                15.0,
+                15.0,
+                10.6,
+                18.0,
+                left_w - 22.0,
+                col,
+                grid,
+            ));
         }
 
-        let now_title = tracks.get(selected_idx).map(|(l, _)| l.as_str()).unwrap_or("NONE");
+        let now_title = tracks
+            .get(selected_idx)
+            .map(|(l, _)| l.as_str())
+            .unwrap_or("NONE");
         tq.extend(build_text_quads(
             &format!("NOW MIXING: {now_title}"),
             right_x + 22.0,
@@ -6483,7 +9009,18 @@ pub fn build_audio_hud_ui(
             "FORMAT: MP3 {sample_rate} HZ {}CH   T = {pos_sec:05.1} / {dur_sec:05.1}S   RMS {:.2}/{:.2}",
             channels, meters.rms_l, meters.rms_r
         );
-        tq.extend(build_text_quads(&meta, right_x + 22.0, content_y + 44.0, 14.5, 14.5, 10.0, 16.0, right_w - 44.0, gold, grid));
+        tq.extend(build_text_quads(
+            &meta,
+            right_x + 22.0,
+            content_y + 44.0,
+            14.5,
+            14.5,
+            10.0,
+            16.0,
+            right_w - 44.0,
+            gold,
+            grid,
+        ));
         tq.extend(build_text_quads(
             &format!("ACTIVE VOICE: {voice_label}"),
             right_x + 22.0,
@@ -6497,12 +9034,49 @@ pub fn build_audio_hud_ui(
             grid,
         ));
 
-        tq.extend(build_text_quads("VU L", spec_x, vu_y - 2.0, 13.5, 13.5, 9.6, 16.0, 46.0, [0.85, 0.95, 1.0, 1.0], grid));
-        tq.extend(build_text_quads("VU R", spec_x, vu_y + 16.0, 13.5, 13.5, 9.6, 16.0, 46.0, [0.85, 0.95, 1.0, 1.0], grid));
+        tq.extend(build_text_quads(
+            "VU L",
+            spec_x,
+            vu_y - 2.0,
+            13.5,
+            13.5,
+            9.6,
+            16.0,
+            46.0,
+            [0.85, 0.95, 1.0, 1.0],
+            grid,
+        ));
+        tq.extend(build_text_quads(
+            "VU R",
+            spec_x,
+            vu_y + 16.0,
+            13.5,
+            13.5,
+            9.6,
+            16.0,
+            46.0,
+            [0.85, 0.95, 1.0, 1.0],
+            grid,
+        ));
 
-        let footer = "[UP/DOWN] TRACK   [ENTER] PLAY   [SPACE] TRIGGER VOICE   [F9] MUTE   [ESC] EXIT";
-        tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.0, 15.0, 10.6, 18.0, mw - 40.0, gold, grid));
-        batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
+        let footer =
+            "[UP/DOWN] TRACK   [ENTER] PLAY   [SPACE] TRIGGER VOICE   [F9] MUTE   [ESC] EXIT";
+        tq.extend(build_text_quads(
+            footer,
+            mx + 20.0,
+            my + mh - 28.0,
+            15.0,
+            15.0,
+            10.6,
+            18.0,
+            mw - 40.0,
+            gold,
+            grid,
+        ));
+        batches.push(UiBatch {
+            texture: font_tex.clone(),
+            quads: tq,
+        });
     }
 
     batches
@@ -6519,7 +9093,8 @@ fn run_audio_demo(
 ) {
     let out_dir = out_dir.to_string();
     let mut tracks: Vec<(String, String)> = Vec::new();
-    if let Some(music_dir) = find_case_insensitive_path(std::path::Path::new(data_dir), "MUSIC/MP3") {
+    if let Some(music_dir) = find_case_insensitive_path(std::path::Path::new(data_dir), "MUSIC/MP3")
+    {
         if let Ok(rd) = std::fs::read_dir(&music_dir) {
             let mut names: Vec<String> = rd
                 .flatten()
@@ -6530,7 +9105,11 @@ fn run_audio_demo(
                 .collect();
             names.sort();
             for n in names {
-                let stem = n.strip_suffix(".mp3").or_else(|| n.strip_suffix(".MP3")).unwrap_or(&n).to_ascii_uppercase();
+                let stem = n
+                    .strip_suffix(".mp3")
+                    .or_else(|| n.strip_suffix(".MP3"))
+                    .unwrap_or(&n)
+                    .to_ascii_uppercase();
                 tracks.push((stem, format!("MUSIC/MP3/{n}")));
             }
         }
@@ -6576,7 +9155,12 @@ fn run_audio_demo(
     }
 
     let waypoints = pick_waypoints(&scene.bsp, 2);
-    let eye = drop_to_floor(&scene.bsp, &scene.solids, &scene.doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let eye = drop_to_floor(
+        &scene.bsp,
+        &scene.solids,
+        &scene.doors,
+        waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+    );
     let look_target = if waypoints.len() > 1 {
         waypoints[1] + Vec3::new(0.0, 0.0, 40.0)
     } else {
