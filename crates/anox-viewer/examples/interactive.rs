@@ -946,6 +946,11 @@ struct Scene {
     /// (Milestone 25), the same way `monster_triggers`/`battle_encounters`
     /// auto-trigger combat (Milestone 22).
     intro_script: Option<String>,
+    /// This map's real quest-state script commands (`quest_commands_for_map`),
+    /// if its `GAMEFLOW.dat :: <map>.ape` exists - `QuestLog::on_map_entered`
+    /// prefers a real `add_quest` name found here over its generic
+    /// file-order fallback (Milestone 26 follow-up).
+    quest_commands: Vec<anox_ape::QuestCommand>,
 }
 
 /// A walking-map BSP entity whose `classname` starts with `monster_`
@@ -1019,6 +1024,44 @@ fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
         .map(|e| e.name.clone())
 }
 
+/// Finds a map's real quest-state script commands (`anox_ape::QuestCommand`,
+/// see that crate's docs for how `add_quest`/`complete_quest`/
+/// `cancel_quest`/`is_quest_done` calls were found embedded as plain
+/// strings in `.ape` scripts), by the real retail naming convention
+/// confirmed across the full 137-file `GAMEFLOW.dat` corpus: 96/137 (70%)
+/// of real `.ape` files share their base name with a real `.bsp` map
+/// exactly (e.g. `bricksd.bsp` <-> `bricksd.ape`, `greattree.bsp` <->
+/// `greattree.ape`) - not a coincidence, confirmed by hand-inspecting
+/// several matched files (`greattree.ape` is a linear level-enter event
+/// script: `applylevelconfiguration greattree`, `playlevelmusic ...`,
+/// `complete_quest "Kill the Waugees"`, `add_quest "Doren Report Back"`,
+/// `map doren`). `QuestLog::on_map_entered` prefers a real `add_quest`
+/// name found here over its generic file-order fallback, so maps with a
+/// real matching `.ape` (like `bricksd.bsp`) grant the real quest actually
+/// associated with that map instead of an arbitrary one from the global
+/// catalog - though which exact in-game event/dialogue choice fires a
+/// given command within a large multi-NPC `.ape` (the real *trigger
+/// condition*, as opposed to which quest *name* is real for this map)
+/// remains undecoded (see `MEMORY.md`).
+fn quest_commands_for_map(data_dir: &str, map_base: &str) -> Vec<anox_ape::QuestCommand> {
+    let wanted = format!("{}.ape", map_base.to_ascii_lowercase());
+    let Ok(mut archive) = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat")) else {
+        return Vec::new();
+    };
+    let Some(entry) = archive
+        .entries()
+        .iter()
+        .find(|e| e.name.split(['\\', '/']).next_back().is_some_and(|base| base.eq_ignore_ascii_case(&wanted)))
+        .map(|e| e.name.clone())
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = archive.extract(&entry) else {
+        return Vec::new();
+    };
+    anox_ape::ApeFile::parse(&bytes).map(|ape| ape.quest_commands()).unwrap_or_default()
+}
+
 fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
     let raw = maps.extract(map_name).unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
@@ -1052,8 +1095,9 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let map_base = map_name.trim_end_matches(".bsp").trim_end_matches(".BSP");
     let battle_encounters = battle_encounters_for_map(data_dir, map_base);
     let intro_script = cine_intro_for_map(data_dir, map_base);
+    let quest_commands = quest_commands_for_map(data_dir, map_base);
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}, quest commands={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -1067,6 +1111,7 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         monster_triggers.len(),
         battle_encounters.len(),
         intro_script.as_deref().unwrap_or("none"),
+        quest_commands.len(),
     );
 
     Scene {
@@ -1085,6 +1130,7 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         npcs,
         monster_triggers,
         intro_script,
+        quest_commands,
         battle_encounters,
     }
 }
@@ -1139,18 +1185,27 @@ fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
 /// 26), layered over the real 73 root `#quest` entries (`type == "quest"`,
 /// excluding the 137 `sub_quest` children) from `OBJECTS.dat :: quest.gdb`.
 /// Real retail quest activation/completion is driven by `add_quest`/
-/// `complete_quest` calls embedded in `.ape` dialogue scripts - binary data
-/// `anox-ape` investigated and was never able to decode (see `MEMORY.md`'s
-/// "Open / unverified" entry on its undecoded ~48-byte sub-record) - so
-/// there is no reverse-engineered trigger linking a specific NPC
-/// conversation or map to a specific quest. This tracker instead advances
-/// through the real quest catalog, in its real file order, using concrete
-/// actions this codebase already observes directly: entering a map, or
-/// winning a battle, grants the next quest in catalog order whenever
-/// nothing is currently active, and winning a battle also completes
-/// whichever quest was active beforehand. A documented reimplementation
-/// choice, not reverse-engineered retail behavior - the same way Milestone
-/// 22 documented its monster-to-`.bed` assignment.
+/// `complete_quest` calls embedded in `.ape` scripts - `anox_ape::
+/// QuestCommand` now decodes these as real data (they turned out to be
+/// complete, already-decodable plain strings, not inside the still-
+/// undecoded ~48-byte sub-record originally suspected - see `MEMORY.md`),
+/// and `quest_commands_for_map` resolves a map's own `<map>.ape` (96/137
+/// real `.ape` files share their base name with a real `.bsp` exactly).
+/// `on_map_entered` prefers a real `add_quest` name from the *current
+/// map's own* script over the generic fallback, so e.g. `bricksd.bsp`
+/// grants a quest genuinely associated with `bricksd.bsp` in the real
+/// retail data. What's still not reverse-engineered is the exact
+/// *trigger condition* - which specific dialogue line/player choice fires
+/// a given command within a large multi-NPC `.ape` file (the surrounding
+/// control-flow/jump structure remains undecoded) - so this still can't
+/// branch on real player choices; it just grants the map's first real
+/// `add_quest` name (if any) the moment nothing is already active, and
+/// completes whichever quest was active on a battle win. Maps with no
+/// matching `.ape` (or no quest commands in it, like `zordos.bsp`) fall
+/// back to advancing through the real quest catalog in file order
+/// instead - a documented reimplementation choice, not reverse-engineered
+/// retail behavior, the same way Milestone 22 documented its
+/// monster-to-`.bed` assignment.
 #[derive(Default, Clone)]
 struct QuestLog {
     current: Option<String>,
@@ -1159,20 +1214,33 @@ struct QuestLog {
 }
 
 impl QuestLog {
-    fn on_map_entered(&mut self, roots: &[String]) {
-        if self.current.is_none() {
-            if let Some(q) = roots.get(self.cursor) {
-                self.current = Some(q.clone());
-                self.cursor += 1;
-            }
+    fn on_map_entered(&mut self, map_commands: &[anox_ape::QuestCommand], roots: &[String]) {
+        if self.current.is_some() {
+            return;
+        }
+        // Prefer a real add_quest name from this map's own .ape script over
+        // the generic file-order fallback - skipping any already completed
+        // this session, since a map's own command list doesn't shrink as
+        // its quests get granted/completed (unlike the file-order cursor).
+        let real_add = map_commands.iter().find_map(|c| match c {
+            anox_ape::QuestCommand::AddQuest(name) if !self.completed.contains(name) => Some(name.clone()),
+            _ => None,
+        });
+        if let Some(name) = real_add {
+            self.current = Some(name);
+            return;
+        }
+        if let Some(q) = roots.get(self.cursor) {
+            self.current = Some(q.clone());
+            self.cursor += 1;
         }
     }
 
-    fn on_battle_victory(&mut self, roots: &[String]) {
+    fn on_battle_victory(&mut self, map_commands: &[anox_ape::QuestCommand], roots: &[String]) {
         if let Some(q) = self.current.take() {
             self.completed.push(q);
         }
-        self.on_map_entered(roots);
+        self.on_map_entered(map_commands, roots);
     }
 }
 
@@ -2371,7 +2439,7 @@ fn run_walking(
     println!("audio: started live mixer backend={}", audio.backend_name());
 
     let menu_data = load_fatima_menu(&data_dir);
-    quest_log.on_map_entered(&menu_data.root_quest_names);
+    quest_log.on_map_entered(&scene.quest_commands, &menu_data.root_quest_names);
     let mut menu_open = false;
     let mut menu_state = FatimaMenuState::default();
     type UiStateKey = (Option<usize>, Option<(usize, usize)>, Option<(usize, usize)>, (u32, u32));
@@ -2633,7 +2701,7 @@ fn run_walking(
                                     );
                                 }
                                 let prev_quest = quest_log.current.clone();
-                                quest_log.on_battle_victory(&menu_data.root_quest_names);
+                                quest_log.on_battle_victory(&scene.quest_commands, &menu_data.root_quest_names);
                                 if let Some(done) = prev_quest {
                                     println!("quest: completed {done:?}, now active: {:?}", quest_log.current);
                                 }
@@ -2741,7 +2809,7 @@ fn run_walking(
                                 .expect("create live renderer for new map"),
                             );
                             scene = new_scene;
-                            quest_log.on_map_entered(&menu_data.root_quest_names);
+                            quest_log.on_map_entered(&scene.quest_commands, &menu_data.root_quest_names);
                             if let Some(script_name) = scene.intro_script.clone() {
                                 let (state, voices, pre_count) =
                                     start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
@@ -4901,9 +4969,13 @@ fn run_progress_demo(
     println!("progress-demo: swapped party to {:?}", inventory.active_party);
 
     let mut quest_log = QuestLog::default();
-    quest_log.on_map_entered(&menu_data.root_quest_names);
+    quest_log.on_map_entered(&scene.quest_commands, &menu_data.root_quest_names);
     let first_quest = quest_log.current.clone().expect("entering a map should grant the first root quest");
     println!("progress-demo: entering a map granted quest {first_quest:?}");
+    assert!(
+        scene.quest_commands.contains(&anox_ape::QuestCommand::AddQuest(first_quest.clone())),
+        "bricksd.bsp has real quest commands, so the granted quest should be one of them, got {first_quest:?}"
+    );
 
     let mut menu_state = FatimaMenuState::default();
     menu_state.set_tab(0);
@@ -5002,10 +5074,14 @@ fn run_progress_demo(
                                     .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                                 println!("progress-demo: wrote {path}");
 
-                                quest_log.on_battle_victory(&menu_data.root_quest_names);
+                                quest_log.on_battle_victory(&scene.quest_commands, &menu_data.root_quest_names);
                                 assert!(quest_log.completed.contains(&first_quest), "winning a battle should complete the previously-active quest");
                                 let second_quest = quest_log.current.clone().expect("a new quest should be granted right after completing one");
                                 assert_ne!(second_quest, first_quest, "the newly active quest should differ from the completed one");
+                                assert!(
+                                    scene.quest_commands.contains(&anox_ape::QuestCommand::AddQuest(second_quest.clone())),
+                                    "bricksd.bsp has real quest commands, so the next granted quest should be one of them too, got {second_quest:?}"
+                                );
                                 println!("progress-demo: battle victory completed {first_quest:?}, now active: {second_quest:?}");
                                 phase = 2;
                             }
@@ -5013,6 +5089,9 @@ fn run_progress_demo(
                     }
                     2 => {
                         menu_state.set_tab(1);
+                        if let Some(idx) = menu_data.tabs[1].iter().position(|e| quest_log.current.as_deref() == Some(e.title.as_str())) {
+                            menu_state.move_sel(idx as isize, menu_data.tabs[1].len());
+                        }
                         let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, WIDTH, HEIGHT);
                         let eye = bstate.cam_base_eye;
                         let view_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0)
