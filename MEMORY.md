@@ -611,10 +611,18 @@ entries once they're no longer relevant.
      random GPU buffers/textures between runs (sometimes dropping the map
      mesh, sometimes turning random armor props pure black). Both Mesa
      Intel ANV (`VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json`)
-     and Mesa Lavapipe (`lvp_icd.x86_64.json`) render the exact same scene
-     identically and 100% deterministically. Use `intel_icd.x86_64.json`
-     (or `lvp_icd.x86_64.json`) when rendering multi-entity screenshots on
-     this host.
+      and Mesa Lavapipe (`lvp_icd.x86_64.json`) render the exact same scene
+      identically and 100% deterministically. Use `intel_icd.x86_64.json`
+      (or `lvp_icd.x86_64.json`) when rendering multi-entity screenshots on
+      this host.
+  - **`nix develop`'s shellHook overwrites an inherited `VK_ICD_FILENAMES`**:
+    exporting `VK_ICD_FILENAMES=...intel_icd...` *before* `nix develop`
+    has no effect (the devShell hook re-exports the NVIDIA ICD), which
+    silently reproduces the NVIDIA texture-drop flake above even though
+    the command looks correct - bit twice during Milestone 28 cine
+    verification (`--cine-demo` actors rendered as black silhouettes on
+    both "attempts"). Export *inside* the shell instead:
+    `nix develop --command bash -c 'export VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/intel_icd.x86_64.json; cargo run ...'`.
 - **Hit an account-level session usage limit mid-subagent-run once**
   (the first "models in scene" attempt) - the background worker was cut off
   mid-debugging with a real, not-yet-understood discrepancy between a
@@ -810,14 +818,51 @@ entries once they're no longer relevant.
   save/load round trip. A retail Zordo window/choice-flow unit test and a live
   `--dialogue-demo` screenshot verify the dialogue HUD.
 
+  **Engine-effect execution (Milestone 28):** the walking runtime no longer
+  discards dialogue-step effects. `classify_ape_effects` (quoted-arg
+  tokenizing, `;`-segmented console commands) + `process_ape_effects` in
+  `anox-game` execute: retail shops (`shop_create`/`shop_set_active`/
+  `shop_add_object <name> <qty>`/`shop_picture`/`shop_slogan`/`shop_start
+  <flow|sell>` - surveyed across all 175 retail `.ape` files; buy/sell at
+  real `OBJECTS.dat` `buy_value`/`sell_value`, half-buy fallback when a
+  retail object omits `sell_value` (documented choice); `shop_start`'s flow
+  e.g. Zordo's `6:0110` is a switch routing to post-shop dialogue windows,
+  resumed on shop close); Console `map <name> [spawn]` via the shared
+  `walking_load_map` (same path as `trigger_changelevel`); `battlestart <n>`
+  (numbering verified NOT a clean bed index - 0-based on some maps,
+  `basement` reaches 15 against 10 beds, `kraptonmaze` 36 against 12 - so
+  filename-suffix match first, then modulo, a documented reimplementation
+  choice like Milestone 22's); Extern `playscene`/`chainscripts` queued as
+  Cinemachronox cutscenes after dialogue closes; `playambient`/
+  `loopambient`/`stopambient` as background ambient scripts (actors posed
+  via the extracted `cine_sample_actors` under the player's camera;
+  looping wraps at script duration, one-shot stops zero-scaled);
+  `playsound`/`loopsound`/`stopsound`/`playlevelmusic`/`pauselevelmusic`/
+  `resumelevelmusic` (new named looping voices + music pause in
+  `anox-sound`'s mixer); party verbs `add_npc_to_party`/
+  `remove_npc_from_party`/`set_party_leader` (fixed 3-slot party backfills
+  on remove - documented) and `equip_item` for owned MysTech;
+  `Target` door firing (`DoorState.targetname` + `fire_door_target` toggle
+  latch in `anox-render`, OR-ed with proximity in `update_doors`); anchored
+  `np`/`npsimple` particle emitters at BSP entity origins until `npkill`.
+  Map-entry switches keep their existing quest-only semantics (full
+  effect execution is dialogue/tick-originated only), avoiding battles/
+  shops firing from the wholesale entry scan.
+
   **Remaining limitations:** entities with no resolvable BSP `sequence` still
   use speaker-name fallback because no exact entity-to-window mapping is
-  present in their fields. Literal inventory/money commands work, but
-  gamevar-indirect inventory commands and shop/audio/console APE effects are
-  not generally executed by the runtime. The Tours validation seeds the
-  `briefcase_follow_mode`/`handoff` game-engine preconditions for switch
-  `182001`; implementing every non-APE engine event that sets such inputs is
-  still separate work.
+  present in their fields. Gamevar-indirect inventory commands don't work
+  (literal `addnew_to_inventory`/`remove_from_inventory`/`add_money`/
+  `remove_money` do). Deferred with counted logs in
+  `ApeEffectRuntime::ignored_counts`: `PathTarget` NPC pathing, `LoadApe`
+  mini-game `.ape` files (sendernet/countdown-clock etc. - their 2D
+  control effects are likewise unexecuted), `SetFocus` dialogue camera
+  framing, multi-party `create_party`/`set_party_members`/
+  `activate_party` scripting, Miles `playmusicseg` segments, and console
+  cvar/bind chatter (`bind`, `gl_fog`, `fov`, ...). The Tours validation
+  seeds the `briefcase_follow_mode`/`handoff` game-engine preconditions
+  for switch `182001`; implementing every non-APE engine event that sets
+  such inputs is still separate work.
   No-dialogue map-transition handling evaluates switch trees against the
   live `ApeState` and only applies quest changes from a switch branch that
   emits an actual `Console("map ...")` effect. The map-entry switch is still
@@ -936,7 +981,10 @@ entries once they're no longer relevant.
   v15 `.md2` multi-skin surface groups & tagged-surface weapon attachment
   (`newface\grumpos\grumpos.mda`, `newface\stiletto\stiletto.mda`, and combat
   `newface\boots\model\boots_com.md2` holding `boots\gun_a.md2` via
-  `Weap_A` <-> `glue_a` inside populated `zordos.bsp`))
+  `Weap_A` <-> `glue_a` inside populated `zordos.bsp`, `28-` retail shop
+  overlay (Zordo's Gun Palace built by executing real switch `6:0105`
+  effects, real `shop_picture` portrait/prices, buy/sell round-trip via
+  `--shop-demo`))
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
