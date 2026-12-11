@@ -18,11 +18,11 @@ crates/anox-atd/tests/fixtures/*.atd
 crates/anox-ctc/tests/fixtures/*.ctc
 crates/anox-ctc/tests/fixtures/*.ctc_new
 crates/anox-ape/tests/fixtures/*.ape
-crates/anox-viewer/tests/fixtures/textures/*.tga
-crates/anox-viewer/tests/fixtures/textures/*.png
-crates/anox-viewer/tests/fixtures/textures/*.bmp
-crates/anox-viewer/tests/fixtures/models/*.md2
-crates/anox-viewer/tests/fixtures/models/*.tga
+crates/anox-render/tests/fixtures/textures/*.tga
+crates/anox-render/tests/fixtures/textures/*.png
+crates/anox-render/tests/fixtures/textures/*.bmp
+crates/anox-render/tests/fixtures/models/*.md2
+crates/anox-render/tests/fixtures/models/*.tga
 
 # Local AI agent overrides / machine-specific settings
 CLAUDE.local.md
@@ -33,5 +33,5 @@ GEMINI.local.md
 # Local environment overrides (machine-specific paths such as ANOXDATA_PATH)
 .env
 
-# anox-viewer runtime player save state (examples/interactive.rs F5/F7/--load)
+# anox-game runtime player save state (F5/F7/--load)
 savegame.txt

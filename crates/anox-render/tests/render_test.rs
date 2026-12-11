@@ -6,7 +6,7 @@ use anox_bsp::BspFile;
 use anox_ctc::CtcModel;
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
-use anox_viewer::{
+use anox_render::{
     bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_particle_batches, build_text_quads,
     build_textured_mesh, camera_view_proj, decode_texture, entity_transform, try_render_headless,
     try_render_headless_models, try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors,
@@ -24,7 +24,7 @@ fn fixture_path() -> PathBuf {
 /// Maps each of `zordos.bsp`'s 30 unique `texinfo.texture` names to the
 /// flattened fixture filename it was dumped to under
 /// `tests/fixtures/textures/` (original backslash path with `\` -> `_`).
-/// Mirrors what [`anox_viewer::resolve_texture_name`] + `TEXTURES.dat`
+/// Mirrors what [`anox_render::resolve_texture_name`] + `TEXTURES.dat`
 /// would resolve live, without needing a live game data directory.
 fn zordos_texture_fixtures() -> HashMap<String, LoadedTexture> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/textures");
@@ -724,8 +724,8 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
         tags: Vec::new(),
     };
 
-    let neutral = anox_viewer::build_model_mesh(&md2, 0);
-    let morphed = anox_viewer::build_model_mesh_with_mda_morphs(&md2, &mda, 0, &[("mp08", 1.0)]);
+    let neutral = anox_render::build_model_mesh(&md2, 0);
+    let morphed = anox_render::build_model_mesh_with_mda_morphs(&md2, &mda, 0, &[("mp08", 1.0)]);
     assert_eq!(neutral.vertices.len(), morphed.vertices.len());
     let max_delta = neutral
         .vertices
@@ -788,7 +788,7 @@ fn md2_multi_skin_surface_groups_and_tag_attach() {
         tags: vec![anox_md2::TaggedSurface { name: "Weap_A".into(), tri_index: 0 }],
     };
 
-    let parts = anox_viewer::build_model_meshes(&parent, 0);
+    let parts = anox_render::build_model_meshes(&parent, 0);
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].0, 0);
     assert_eq!(parts[1].0, 1);
@@ -828,7 +828,7 @@ fn md2_multi_skin_surface_groups_and_tag_attach() {
         tags: vec![anox_md2::TaggedSurface { name: "glue_a".into(), tri_index: 0 }],
     };
 
-    let mat = anox_viewer::tag_attach_mat4(&parent, 0, "weap_a", &child, 0, "glue_a")
+    let mat = anox_render::tag_attach_mat4(&parent, 0, "weap_a", &child, 0, "glue_a")
         .expect("expected valid tag attach matrix");
     let c_origin = Vec3::from(child.tag_frame(0, "glue_a").unwrap().origin);
     let p_origin = Vec3::from(parent.tag_frame(0, "weap_a").unwrap().origin);

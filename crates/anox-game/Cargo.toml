@@ -1,0 +1,27 @@
+[package]
+name = "anox-game"
+version = "0.1.0"
+edition = "2021"
+description = "Playable Anachronox engine runtime: walking physics, doors, NPC dialogue, tactical combat, Cinemachronox director, Fatima menu, audio mixer, and save/load"
+
+[dependencies]
+anox-adat = { path = "../anox-adat" }
+anox-apd = { path = "../anox-apd" }
+anox-ape = { path = "../anox-ape" }
+anox-battle = { path = "../anox-battle" }
+anox-bsp = { path = "../anox-bsp" }
+anox-ctc = { path = "../anox-ctc" }
+anox-entity = { path = "../anox-entity" }
+anox-gdb = { path = "../anox-gdb" }
+anox-gfx = { path = "../anox-gfx" }
+anox-md2 = { path = "../anox-md2" }
+anox-mda = { path = "../anox-mda" }
+anox-render = { path = "../anox-render" }
+anox-script = { path = "../anox-script" }
+anox-sound = { path = "../anox-sound" }
+env_logger = "0.11"
+glam = { version = "0.25", features = ["bytemuck"] }
+image = { version = "0.24", default-features = false, features = ["png", "tga", "bmp"] }
+pollster = "0.3"
+wgpu = "0.19"
+winit = "0.29"

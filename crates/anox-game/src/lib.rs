@@ -3,7 +3,7 @@
 //! enabled - unlike every `render_headless*` path (offscreen, one frame,
 //! culling disabled for an outside-looking-in camera), this opens a real
 //! `winit` window and presents live frames to its `wgpu::Surface` via
-//! [`anox_viewer::LiveRenderer`].
+//! [`anox_render::LiveRenderer`].
 //!
 //! Usage: cargo run --example interactive -- --data-dir <path-to-anoxdata> [--map zordos.bsp] [--populate]
 //!
@@ -21,7 +21,7 @@
 //! `func_door`/`func_door_rotating` doors blocks movement the same as world
 //! geometry. Approaching within 64 units of a door triggers it (and any
 //! linked `"team"` partner doors) to smoothly slide or rotate open via
-//! [`anox_viewer::update_doors`], sliding its collision hull along with it
+//! [`anox_render::update_doors`], sliding its collision hull along with it
 //! (`func_door`) or clearing collision once swung open (`func_door_rotating`),
 //! then automatically closing after its `wait` timer once the player moves
 //! clear. Touching a `trigger_changelevel` volume (tested as a simple
@@ -105,13 +105,13 @@ use anox_md2::Md2Model;
 use anox_mda::MdaFile;
 use anox_script::{CineScript, ScriptFile};
 use anox_sound::{AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio};
-use anox_viewer::{
+pub use anox_render::{parse_doors, update_doors, DoorKind, DoorPhase, DoorState};
+use anox_render::{
     build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes, build_particle_batches,
     build_text_quads, build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins,
     load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
-    parse_doors, render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui,
-    update_doors, DoorPhase, DoorState, LiveRenderer, LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh,
-    UiBatch, UiQuad,
+    render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer,
+    LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
@@ -119,30 +119,30 @@ use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowBuilder};
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
+pub const WIDTH: u32 = 1280;
+pub const HEIGHT: u32 = 720;
 
 // Player collision box, relative to the tracked "eye" point (head height,
 // `floor_origin + 40` per this project's existing eye-height convention -
 // see `pick_waypoints`/the old free-fly camera below): extends 40 units
 // down to the floor and 16 up for headroom. Matches `anox-bsp`'s own
 // `trace_box` tests/validation (`examples/validate.rs`, `tests/bsp_test.rs`).
-const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -40.0);
-const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
-const GRAVITY: f32 = 800.0; // units/sec^2, roughly Quake II's
-const WALK_SPEED: f32 = 250.0;
-const JUMP_SPEED: f32 = 270.0;
-const STEP_HEIGHT: f32 = 18.0; // Quake II PM_StepSlideMove step-up height (stairs, curbs, door sills)
-const MIN_STEP_NORMAL: f32 = 0.7; // max slope we will step up onto
-const MAX_SLIDE_ITERATIONS: usize = 4;
+pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -40.0);
+pub const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
+pub const GRAVITY: f32 = 800.0; // units/sec^2, roughly Quake II's
+pub const WALK_SPEED: f32 = 250.0;
+pub const JUMP_SPEED: f32 = 270.0;
+pub const STEP_HEIGHT: f32 = 18.0; // Quake II PM_StepSlideMove step-up height (stairs, curbs, door sills)
+pub const MIN_STEP_NORMAL: f32 = 0.7; // max slope we will step up onto
+pub const MAX_SLIDE_ITERATIONS: usize = 4;
 // No retail data gives a monster encounter's trigger radius (that lived in
 // the original executable); 160 units is a reimplementation choice,
 // consistent with this file's other proximity thresholds (NPC dialogue
 // uses 155, `find_demo_door`'s doorway proximity uses 64).
-const MONSTER_TRIGGER_RADIUS: f32 = 160.0;
+pub const MONSTER_TRIGGER_RADIUS: f32 = 160.0;
 // How long to keep showing the "VICTORY!"/"PARTY DEFEATED" banner in an
 // auto-triggered battle before resolving back to exploration.
-const BATTLE_END_DELAY: f32 = 2.5;
+pub const BATTLE_END_DELAY: f32 = 2.5;
 // Cap fall speed well short of the per-tick distance that could tunnel
 // through typical brush wall/floor thickness at the ~1/20s tick rate used
 // by both `run_walking` and `run_flythrough` - confirmed necessary: an
@@ -153,7 +153,7 @@ const BATTLE_END_DELAY: f32 = 2.5;
 // solid floor into the always-solid outer void, getting the player
 // permanently stuck there (`start_solid` from then on, identical
 // symptom to the player's position never changing again).
-const MAX_FALL_SPEED: f32 = 700.0;
+pub const MAX_FALL_SPEED: f32 = 700.0;
 // How far below the current position to probe for standing ground - NOT
 // a tiny "am I touching the floor" epsilon (Quake II's real
 // `PM_CatagorizePosition` can get away with ~0.25 units because it's only
@@ -165,7 +165,7 @@ const MAX_FALL_SPEED: f32 = 700.0;
 // adjacent - the raw entity "origin" is a floor-contact reference for
 // *placement* purposes elsewhere in this project, but isn't guaranteed to
 // be flush against this specific player hull's exact collision geometry.
-const GROUND_PROBE_DISTANCE: f32 = 48.0;
+pub const GROUND_PROBE_DISTANCE: f32 = 48.0;
 
 fn to_bsp_vec(v: Vec3) -> anox_bsp::Vec3 {
     anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z }
@@ -185,7 +185,7 @@ fn parse_vec3_field(s: &str) -> Option<Vec3> {
 /// face appear in more than one leaf's list), but a safe one: it never
 /// causes a hole, only (rarely) a slightly less aggressive cull, since
 /// `visible_faces_for` below also keeps any face with NO recorded leaf.
-fn build_face_clusters(bsp: &BspFile) -> HashMap<usize, i16> {
+pub fn build_face_clusters(bsp: &BspFile) -> HashMap<usize, i16> {
     let mut map = HashMap::new();
     for leaf in &bsp.leafs {
         let start = leaf.first_leaf_face as usize;
@@ -201,7 +201,7 @@ fn build_face_clusters(bsp: &BspFile) -> HashMap<usize, i16> {
 /// `BspFile::pvs()` and the precomputed face->cluster map. Fails open: a
 /// face with no recorded cluster (shouldn't normally happen for real
 /// static-world faces, but cheap to guard) is always included.
-fn visible_faces_for(bsp: &BspFile, pvs: Option<&anox_bsp::Pvs>, face_clusters: &HashMap<usize, i16>, all_faces: &[usize], eye: Vec3) -> HashSet<usize> {
+pub fn visible_faces_for(bsp: &BspFile, pvs: Option<&anox_bsp::Pvs>, face_clusters: &HashMap<usize, i16>, all_faces: &[usize], eye: Vec3) -> HashSet<usize> {
     let Some(pvs) = pvs else {
         return all_faces.iter().copied().collect();
     };
@@ -220,7 +220,7 @@ fn visible_faces_for(bsp: &BspFile, pvs: Option<&anox_bsp::Pvs>, face_clusters: 
 /// chosen waypoints spread out across the map (and, in practice, land in
 /// different rooms) without any manual per-map knowledge. Skips origins
 /// embedded in solid geometry.
-fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
+pub fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
     // Check the actual EYE position (origin + 40, the height every caller
     // of this function places the camera at) for overlap with the real
     // PLAYER BOX (via `trace_box`'s `start_solid`, a zero-length trace),
@@ -274,13 +274,14 @@ fn pick_waypoints(bsp: &BspFile, count: usize) -> Vec<Vec3> {
 /// relative to `models[0]`), and `offset` is the entity's `"origin"` key
 /// (submodel geometry is stored in untranslated local coordinates, same
 /// convention already established for rendering - see
-/// `anox_viewer::visible_brush_submodels`).
-struct SolidSubmodel {
-    head_node: i32,
-    offset: Vec3,
+/// `anox_render::visible_brush_submodels`).
+#[derive(Debug, Clone, Copy)]
+pub struct SolidSubmodel {
+    pub head_node: i32,
+    pub offset: Vec3,
 }
 
-fn solid_submodels(bsp: &BspFile) -> Vec<SolidSubmodel> {
+pub fn solid_submodels(bsp: &BspFile) -> Vec<SolidSubmodel> {
     parse_entities(&bsp.entities)
         .iter()
         .filter_map(|ent| {
@@ -309,18 +310,19 @@ fn solid_submodels(bsp: &BspFile) -> Vec<SolidSubmodel> {
 /// trigger's own tiny sub-tree. An honest simplification, not a limitation
 /// hit by accident - see `MEMORY.md` for what a more precise version would
 /// need.
-struct ChangeLevel {
-    mins: Vec3,
-    maxs: Vec3,
+#[derive(Debug, Clone)]
+pub struct ChangeLevel {
+    pub mins: Vec3,
+    pub maxs: Vec3,
     /// `MAPS.dat` entry base name (no extension) to load, from the
     /// trigger's `"map"` key.
-    target_map: String,
+    pub target_map: String,
     /// `targetname` to look for on an `info_player_start` in the
     /// destination map, from the trigger's `"target"` key.
-    target_name: String,
+    pub target_name: String,
 }
 
-fn changelevel_volumes(bsp: &BspFile) -> Vec<ChangeLevel> {
+pub fn changelevel_volumes(bsp: &BspFile) -> Vec<ChangeLevel> {
     parse_entities(&bsp.entities)
         .iter()
         .filter_map(|ent| {
@@ -341,22 +343,23 @@ fn changelevel_volumes(bsp: &BspFile) -> Vec<ChangeLevel> {
         .collect()
 }
 
-fn point_in_aabb(p: Vec3, mins: Vec3, maxs: Vec3) -> bool {
+pub fn point_in_aabb(p: Vec3, mins: Vec3, maxs: Vec3) -> bool {
     p.x >= mins.x && p.x <= maxs.x && p.y >= mins.y && p.y <= maxs.y && p.z >= mins.z && p.z <= maxs.z
 }
 
-struct Trace {
-    fraction: f32,
-    end_pos: Vec3,
-    normal: Option<Vec3>,
-    start_solid: bool,
+#[derive(Debug, Clone, Copy)]
+pub struct Trace {
+    pub fraction: f32,
+    pub end_pos: Vec3,
+    pub normal: Option<Vec3>,
+    pub start_solid: bool,
 }
 
 /// Traces against the static world, every static [`SolidSubmodel`], AND every
 /// currently-solid [`DoorState`] (sliding doors at their live animated offset;
 /// rotating doors while less than 45% open), taking whichever hit blocks
 /// earliest (the smallest `fraction`).
-fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, end: Vec3) -> Trace {
+pub fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, end: Vec3) -> Trace {
     let (bmins, bmaxs) = (to_bsp_vec(PLAYER_MINS), to_bsp_vec(PLAYER_MAXS));
     let world = bsp.trace_box(bsp.models[0].head_node, to_bsp_vec(start), to_bsp_vec(end), bmins, bmaxs);
     let mut best_fraction = world.fraction;
@@ -389,11 +392,11 @@ fn trace_combined(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], 
     Trace { fraction: best_fraction, end_pos: start.lerp(end, best_fraction), normal: best_normal, start_solid: any_start_solid }
 }
 
-fn door_transforms(doors: &[DoorState]) -> Vec<(usize, Mat4)> {
+pub fn door_transforms(doors: &[DoorState]) -> Vec<(usize, Mat4)> {
     doors.iter().map(|d| (d.model_idx, d.transform())).collect()
 }
 
-fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
+pub fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
     vel - normal * vel.dot(normal)
 }
 
@@ -403,7 +406,7 @@ fn clip_velocity(vel: Vec3, normal: Vec3) -> Vec3 {
 /// into-the-wall component) and retries with whatever time/distance is
 /// left - so walking into a wall at an angle slides along it instead of
 /// stopping dead or (with no clipping at all) tunneling through.
-fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
+pub fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], start: Vec3, mut velocity: Vec3, dt: f32) -> (Vec3, Vec3) {
     let mut origin = start;
     let mut time_left = dt;
     for _ in 0..MAX_SLIDE_ITERATIONS {
@@ -433,7 +436,7 @@ fn slide_move(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], star
 /// (and, so callers can snap exactly onto it rather than leaving residual
 /// clearance, the exact point reached) if one is found within
 /// [`GROUND_PROBE_DISTANCE`] below `pos`.
-fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Option<(Vec3, Vec3)> {
+pub fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Option<(Vec3, Vec3)> {
     let down = pos - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE);
     let t = trace_combined(bsp, solids, doors, pos, down);
     if t.fraction < 1.0 {
@@ -449,7 +452,7 @@ fn ground_probe(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], po
 /// guaranteed flush against this exact player hull - see
 /// [`GROUND_PROBE_DISTANCE`]'s docs). Leaves `pos` unchanged if no floor
 /// is found in range.
-fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Vec3 {
+pub fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], pos: Vec3) -> Vec3 {
     ground_probe(bsp, solids, doors, pos).map(|(p, _)| p).unwrap_or(pos)
 }
 
@@ -459,7 +462,7 @@ fn drop_to_floor(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState], p
 /// units/second, `Vec3::ZERO` if no input), returns the new eye position,
 /// new vertical velocity, and whether the player is grounded afterward.
 #[allow(clippy::too_many_arguments)]
-fn step_physics(
+pub fn step_physics(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
@@ -524,7 +527,7 @@ fn step_physics(
 /// using forward whisker traces so `--flythrough` routes around railings and
 /// corners instead of freezing at straight-line local minima, and pauses while
 /// a nearby door is actively opening.
-fn steer_with_avoidance(
+pub fn steer_with_avoidance(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
@@ -588,20 +591,21 @@ fn steer_with_avoidance(
     (best_dir * WALK_SPEED, jump)
 }
 
-struct NpcTrigger {
-    classname: String,
-    display_name: String,
-    origin: Vec3,
-    facing_yaw_deg: f32,
-    lines: Vec<(String, String)>,
+#[derive(Debug, Clone)]
+pub struct NpcTrigger {
+    pub classname: String,
+    pub display_name: String,
+    pub origin: Vec3,
+    pub facing_yaw_deg: f32,
+    pub lines: Vec<(String, String)>,
 }
 
-struct HudAssets {
-    party_names: Vec<String>,
-    party_plaques: Vec<Option<LoadedTexture>>,
-    party_pcx_icons: Vec<Option<LoadedTexture>>,
-    float_icons: Vec<LoadedTexture>,
-    font: Option<LoadedTexture>,
+pub struct HudAssets {
+    pub party_names: Vec<String>,
+    pub party_plaques: Vec<Option<LoadedTexture>>,
+    pub party_pcx_icons: Vec<Option<LoadedTexture>>,
+    pub float_icons: Vec<LoadedTexture>,
+    pub font: Option<LoadedTexture>,
 }
 
 fn load_archive_tex(archive: &mut AdatArchive, wanted: &str, pcx_key: Option<u8>) -> Option<LoadedTexture> {
@@ -624,7 +628,7 @@ fn load_archive_tex(archive: &mut AdatArchive, wanted: &str, pcx_key: Option<u8>
 }
 
 impl HudAssets {
-    fn load(data_dir: &str) -> Self {
+    pub fn load(data_dir: &str) -> Self {
         // Pull party member names from real OBJECTS.dat :: playerparty.gdb via anox-gdb.
         let party_names = AdatArchive::open(format!("{data_dir}/OBJECTS.dat"))
             .ok()
@@ -692,7 +696,7 @@ impl HudAssets {
         Self { party_names, party_plaques, party_pcx_icons, float_icons, font }
     }
 
-    fn build_ui(
+    pub fn build_ui(
         &self,
         width: u32,
         height: u32,
@@ -842,7 +846,7 @@ impl HudAssets {
     }
 }
 
-fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTrigger> {
+pub fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTrigger> {
     let stem = map_name.strip_suffix(".bsp").unwrap_or(map_name);
     let ape_lines: Vec<(String, String)> = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat"))
         .ok()
@@ -913,7 +917,7 @@ fn load_map_npcs(data_dir: &str, map_name: &str, bsp: &BspFile) -> Vec<NpcTrigge
     out
 }
 
-fn nearest_npc(npcs: &[NpcTrigger], eye: Vec3, max_dist: f32) -> Option<usize> {
+pub fn nearest_npc(npcs: &[NpcTrigger], eye: Vec3, max_dist: f32) -> Option<usize> {
     npcs.iter()
         .enumerate()
         .filter_map(|(i, n)| {
@@ -925,31 +929,31 @@ fn nearest_npc(npcs: &[NpcTrigger], eye: Vec3, max_dist: f32) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-struct Scene {
-    map_name: String,
-    bsp: BspFile,
-    map_mesh: TexturedMesh,
-    map_textures: HashMap<String, anox_viewer::LoadedTexture>,
-    models: Vec<anox_viewer::SceneModel>,
-    skybox: Option<Skybox>,
-    all_face_indices: Vec<usize>,
-    face_clusters: HashMap<usize, i16>,
-    pvs: Option<anox_bsp::Pvs>,
-    solids: Vec<SolidSubmodel>,
-    doors: Vec<DoorState>,
-    changelevels: Vec<ChangeLevel>,
-    npcs: Vec<NpcTrigger>,
-    monster_triggers: Vec<MonsterTrigger>,
-    battle_encounters: Vec<String>,
+pub struct Scene {
+    pub map_name: String,
+    pub bsp: BspFile,
+    pub map_mesh: TexturedMesh,
+    pub map_textures: HashMap<String, anox_render::LoadedTexture>,
+    pub models: Vec<anox_render::SceneModel>,
+    pub skybox: Option<Skybox>,
+    pub all_face_indices: Vec<usize>,
+    pub face_clusters: HashMap<usize, i16>,
+    pub pvs: Option<anox_bsp::Pvs>,
+    pub solids: Vec<SolidSubmodel>,
+    pub doors: Vec<DoorState>,
+    pub changelevels: Vec<ChangeLevel>,
+    pub npcs: Vec<NpcTrigger>,
+    pub monster_triggers: Vec<MonsterTrigger>,
+    pub battle_encounters: Vec<String>,
     /// This map's real Cinemachronox intro cutscene (`cine_intro_for_map`),
     /// if one exists - `run_walking` auto-plays it once per map entry
     /// (Milestone 25), the same way `monster_triggers`/`battle_encounters`
     /// auto-trigger combat (Milestone 22).
-    intro_script: Option<String>,
+    pub intro_script: Option<String>,
     /// Only commands from a no-dialogue `.ape` that explicitly transitions
     /// to another map are applied on map entry. Other commands wait for their
     /// decoded switch/choice trigger rather than being guessed from file order.
-    quest_entry_commands: Vec<anox_ape::QuestCommand>,
+    pub quest_entry_commands: Vec<anox_ape::QuestCommand>,
 }
 
 /// A walking-map BSP entity whose `classname` starts with `monster_`
@@ -958,13 +962,13 @@ struct Scene {
 /// populated-mode props. `run_walking` treats proximity to one as a combat
 /// encounter trigger, closing the loop between exploration and
 /// `--battle`/`--battle-demo`'s tactical combat.
-#[derive(Clone)]
-struct MonsterTrigger {
-    origin: Vec3,
-    classname: String,
+#[derive(Debug, Clone)]
+pub struct MonsterTrigger {
+    pub origin: Vec3,
+    pub classname: String,
 }
 
-fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
+pub fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
     parse_entities(&bsp.entities)
         .iter()
         .filter_map(|e| {
@@ -988,7 +992,7 @@ fn load_monster_triggers(bsp: &BspFile) -> Vec<MonsterTrigger> {
 /// not any asset format reverse-engineered here) - `run_walking` picks one
 /// of these deterministically per trigger as a reasonable reimplementation
 /// choice, documented in `MEMORY.md`, not a reverse-engineered fact.
-fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> {
+pub fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> {
     let Ok(archive) = AdatArchive::open(format!("{data_dir}/BATTLE.dat")) else {
         return Vec::new();
     };
@@ -1013,7 +1017,7 @@ fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> {
 /// Matches the entry's basename (after the last `\`/`/`) case-insensitively
 /// against `<map_base>_intro.s`, so a script under any `SCRIPTS.dat`
 /// subdirectory is found regardless of its folder.
-fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
+pub fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
     let wanted = format!("{}_intro.s", map_base.to_ascii_lowercase());
     let archive = AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).ok()?;
     archive
@@ -1027,22 +1031,19 @@ fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
 /// basename). Keeping its full switch/flow metadata lets callers apply only
 /// commands whose trigger they actually observed, rather than treating
 /// every command in a multi-NPC script as a map-entry event.
-fn ape_for_map(data_dir: &str, map_base: &str) -> Option<anox_ape::ApeFile> {
+pub fn ape_for_map(data_dir: &str, map_base: &str) -> Option<anox_ape::ApeFile> {
     let wanted = format!("{}.ape", map_base.to_ascii_lowercase());
     let mut archive = AdatArchive::open(format!("{data_dir}/GAMEFLOW.dat")).ok()?;
-    let Some(entry) = archive
+    let entry = archive
         .entries()
         .iter()
         .find(|e| e.name.split(['\\', '/']).next_back().is_some_and(|base| base.eq_ignore_ascii_case(&wanted)))
-        .map(|e| e.name.clone())
-    else {
-        return None;
-    };
+        .map(|e| e.name.clone())?;
     let bytes = archive.extract(&entry).ok()?;
     anox_ape::ApeFile::parse(&bytes).ok()
 }
 
-fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
+pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
     let raw = maps.extract(map_name).unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
     let bsp = BspFile::parse(&raw).unwrap_or_else(|e| panic!("parsing {map_name}: {e}"));
@@ -1132,12 +1133,12 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
 /// playerparty.gdb` members (`PARTY_ROSTER`) currently fielded in battle,
 /// swappable live via the Fatima **Party** tab's `[ENTER]` instead of being
 /// hardcoded to Boots/Stiletto/Grumpos.
-#[derive(Clone)]
-struct PartyInventory {
-    credits: u32,
-    items: std::collections::BTreeMap<String, u32>,
-    equipped_mystech: Option<String>,
-    active_party: [String; 3],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartyInventory {
+    pub credits: u32,
+    pub items: std::collections::BTreeMap<String, u32>,
+    pub equipped_mystech: Option<String>,
+    pub active_party: [String; 3],
 }
 
 impl Default for PartyInventory {
@@ -1156,7 +1157,7 @@ impl Default for PartyInventory {
 /// active. Returns whether a swap actually happened. Shared between the
 /// Fatima **Party** tab's `[ENTER]` interaction and `--progress-demo`'s
 /// scripted verification, rather than two parallel implementations.
-fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
+pub fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     if inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
         return false;
@@ -1172,14 +1173,14 @@ fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
 /// decoded with their flow IDs by `anox-ape`; nested switch/condition
 /// execution remains unsupported, so those commands are not guessed from
 /// map entry or battle victory.
-#[derive(Default, Clone)]
-struct QuestLog {
-    current: Option<String>,
-    completed: Vec<String>,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct QuestLog {
+    pub current: Option<String>,
+    pub completed: Vec<String>,
 }
 
 impl QuestLog {
-    fn apply_commands(&mut self, commands: &[anox_ape::QuestCommand]) {
+    pub fn apply_commands(&mut self, commands: &[anox_ape::QuestCommand]) {
         for command in commands {
             match command {
                 anox_ape::QuestCommand::AddQuest(name) => {
@@ -1212,15 +1213,15 @@ impl QuestLog {
 /// to that crate (seeded for deterministic particle sampling, not live
 /// gameplay randomness anyway). Same splitmix64 mixing step as anox-apd's,
 /// just seeded from wall-clock time instead of a fixed seed.
-struct LootRng(u64);
+pub struct LootRng(pub u64);
 
 impl LootRng {
-    fn seeded() -> Self {
+    pub fn seeded() -> Self {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
         LootRng(nanos ^ 0x9E37_79B9_7F4A_7C15)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1228,11 +1229,11 @@ impl LootRng {
         z ^ (z >> 31)
     }
 
-    fn roll_percent(&mut self) -> u8 {
+    pub fn roll_percent(&mut self) -> u8 {
         (self.next_u64() % 100) as u8
     }
 
-    fn range_u32(&mut self, min: u32, max: u32) -> u32 {
+    pub fn range_u32(&mut self, min: u32, max: u32) -> u32 {
         if max <= min {
             return min;
         }
@@ -1244,7 +1245,7 @@ impl LootRng {
 /// (`BattleCombatant::battle_drop`, resolved once at `load_battle_state`
 /// time) into `inventory`, returning `(credits_gained, item_descriptions)`
 /// for a combat-log-style summary.
-fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[BattleCombatant], rng: &mut LootRng) -> (u32, Vec<String>) {
+pub fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[BattleCombatant], rng: &mut LootRng) -> (u32, Vec<String>) {
     let mut credits_gained = 0u32;
     let mut items_gained = Vec::new();
     for c in combatants.iter().filter(|c| !c.is_party) {
@@ -1274,18 +1275,19 @@ fn apply_battle_rewards(inventory: &mut PartyInventory, combatants: &[BattleComb
 /// item list - matches the hand-rolled `key=value` parsers already used for
 /// the real game's own `.atd`/`.gdb` text formats elsewhere in this
 /// codebase.
-struct SaveGame {
-    map_name: String,
-    eye: Vec3,
-    yaw: f32,
-    pitch: f32,
-    vertical_vel: f32,
-    populate: bool,
-    inventory: PartyInventory,
-    quest_log: QuestLog,
+#[derive(Debug, Clone)]
+pub struct SaveGame {
+    pub map_name: String,
+    pub eye: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub vertical_vel: f32,
+    pub populate: bool,
+    pub inventory: PartyInventory,
+    pub quest_log: QuestLog,
 }
 
-fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
+pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     let mut contents = format!(
         "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\ncredits={}\nparty={}\n",
         save.map_name,
@@ -1314,7 +1316,7 @@ fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     std::fs::write(path, contents)
 }
 
-fn load_game(path: &str) -> Option<SaveGame> {
+pub fn load_game(path: &str) -> Option<SaveGame> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut map_name = None;
     let (mut x, mut y, mut z) = (None, None, None);
@@ -1360,7 +1362,7 @@ fn load_game(path: &str) -> Option<SaveGame> {
 /// side of a `trigger_changelevel`'s `target` key), returning its
 /// `"origin"` and (if present) `"angle"` (standard Quake yaw-only facing,
 /// degrees).
-fn find_spawn_point(bsp: &BspFile, targetname: &str) -> Option<(Vec3, f32)> {
+pub fn find_spawn_point(bsp: &BspFile, targetname: &str) -> Option<(Vec3, f32)> {
     let blocks = parse_entities(&bsp.entities);
     let ent = blocks.iter().find(|e| {
         e.get("classname").map(String::as_str) == Some("info_player_start") && e.get("targetname").map(String::as_str) == Some(targetname)
@@ -1370,8 +1372,8 @@ fn find_spawn_point(bsp: &BspFile, targetname: &str) -> Option<(Vec3, f32)> {
     Some((origin, angle))
 }
 
-fn main() {
-    env_logger::init();
+pub fn run_from_args() {
+    let _ = env_logger::try_init();
     let mut data_dir: Option<String> = None;
     let mut map_name: Option<String> = None;
     let mut populate = false;
@@ -1471,7 +1473,7 @@ fn main() {
     let event_loop = EventLoop::new().expect("create event loop");
     let window = Arc::new(
         WindowBuilder::new()
-            .with_title(format!("anox-viewer - {map_name}"))
+            .with_title(format!("anox-game - {map_name}"))
             .with_inner_size(winit::dpi::PhysicalSize::new(WIDTH, HEIGHT))
             .build(&event_loop)
             .expect("create window"),
@@ -1523,7 +1525,7 @@ fn main() {
 /// Finds a closed door with a clear walkable floor position ~120 units in front
 /// of it (outside the 64-unit proximity trigger) and open space on the far side,
 /// returning `(door_index, approach_eye, door_center, normal_toward_approach)`.
-fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState]) -> Option<(usize, Vec3, Vec3, Vec3)> {
+pub fn find_demo_door(bsp: &BspFile, solids: &[SolidSubmodel], doors: &[DoorState]) -> Option<(usize, Vec3, Vec3, Vec3)> {
     let mut best: Option<(usize, Vec3, Vec3, Vec3)> = None;
     for (i, d) in doors.iter().enumerate() {
         if d.phase != DoorPhase::Closed {
@@ -2878,39 +2880,39 @@ fn run_walking(
 // Milestone 16: Live Tactical Turn-Based Battle Engine (`--battle` / `--battle-demo`)
 // ---------------------------------------------------------------------
 
-struct BattleCombatant {
-    name: String,
-    is_party: bool,
-    hp: i32,
-    max_hp: i32,
-    energy: i32,
-    max_energy: i32,
-    atb: f32,       // 0.0..=1.0
-    atb_speed: f32, // units/sec
-    melee_dmg: i32,
-    range_dmg: i32,
-    pos_uid: Option<u32>,
-    origin: Vec3,
-    yaw_deg: f32,
-    model_yaw_offset: f32,
-    base_z_offset: f32,
-    model_indices: Vec<usize>,
-    ai: Option<AiScript>,
-    hit_flash: f32,
-    lunge_timer: f32,
-    lunge_dir: Vec3,
+pub struct BattleCombatant {
+    pub name: String,
+    pub is_party: bool,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub energy: i32,
+    pub max_energy: i32,
+    pub atb: f32,       // 0.0..=1.0
+    pub atb_speed: f32, // units/sec
+    pub melee_dmg: i32,
+    pub range_dmg: i32,
+    pub pos_uid: Option<u32>,
+    pub origin: Vec3,
+    pub yaw_deg: f32,
+    pub model_yaw_offset: f32,
+    pub base_z_offset: f32,
+    pub model_indices: Vec<usize>,
+    pub ai: Option<AiScript>,
+    pub hit_flash: f32,
+    pub lunge_timer: f32,
+    pub lunge_dir: Vec3,
     /// This enemy's `#monster` `battle_drop` reward table (empty for party
     /// members), resolved once at spawn time and rolled via
     /// `apply_battle_rewards` once the battle is won.
-    battle_drop: Vec<anox_gdb::DropEntry>,
+    pub battle_drop: Vec<anox_gdb::DropEntry>,
 }
 
 impl BattleCombatant {
-    fn alive(&self) -> bool {
+    pub fn alive(&self) -> bool {
         self.hp > 0
     }
 
-    fn world_transform(&self) -> Mat4 {
+    pub fn world_transform(&self) -> Mat4 {
         let lunge = if self.lunge_timer > 0.0 {
             let phase = (self.lunge_timer / 0.35).clamp(0.0, 1.0);
             let amt = (phase * std::f32::consts::PI).sin() * 28.0;
@@ -2928,7 +2930,7 @@ impl BattleCombatant {
         }
     }
 
-    fn current_tint(&self) -> [f32; 4] {
+    pub fn current_tint(&self) -> [f32; 4] {
         if !self.alive() {
             [0.35, 0.35, 0.40, 1.0]
         } else if self.hit_flash > 0.0 {
@@ -2940,26 +2942,26 @@ impl BattleCombatant {
     }
 }
 
-struct ActiveParticleEffect {
-    apd_index: usize,
-    origin: Vec3,
-    elapsed: f32,
-    duration: f32,
+pub struct ActiveParticleEffect {
+    pub apd_index: usize,
+    pub origin: Vec3,
+    pub elapsed: f32,
+    pub duration: f32,
 }
 
-struct BattleState {
-    encounter: BattleEncounter,
-    combatants: Vec<BattleCombatant>,
-    selected_enemy: usize,
-    active_hero: Option<usize>,
-    combat_log: String,
-    turn_banner: String,
-    apd_effects: Vec<ApdFile>,
-    active_fx: Vec<ActiveParticleEffect>,
-    particles_archive: Option<AdatArchive>,
-    cam_base_eye: Vec3,
-    cam_target: Vec3,
-    cam_orbit_speed: f32,
+pub struct BattleState {
+    pub encounter: BattleEncounter,
+    pub combatants: Vec<BattleCombatant>,
+    pub selected_enemy: usize,
+    pub active_hero: Option<usize>,
+    pub combat_log: String,
+    pub turn_banner: String,
+    pub apd_effects: Vec<ApdFile>,
+    pub active_fx: Vec<ActiveParticleEffect>,
+    pub particles_archive: Option<AdatArchive>,
+    pub cam_base_eye: Vec3,
+    pub cam_target: Vec3,
+    pub cam_orbit_speed: f32,
     /// The real owned `#mystech` device (if any) backing the `[2] MYSTECH`
     /// command (Milestone 24), resolved from `PartyInventory::equipped_mystech`
     /// by `resolve_equipped_mystech` - `None` for every caller that doesn't
@@ -2967,7 +2969,7 @@ struct BattleState {
     /// `--battle-demo`, `--encounter-demo`, `--loot-demo`), which keeps the
     /// original hardcoded Blue MysTech behavior those already-verified
     /// milestones rely on.
-    equipped_mystech: Option<EquippedMystech>,
+    pub equipped_mystech: Option<EquippedMystech>,
 }
 
 /// A real `#mystech` attack device currently equipped by the party
@@ -2976,21 +2978,21 @@ struct BattleState {
 /// are reimplementation formulas (no retail field gives either number
 /// directly) derived from the device's real `buy_value`/tier, documented in
 /// `MEMORY.md` rather than presented as reverse-engineered.
-#[derive(Clone)]
-struct EquippedMystech {
-    name: String,
-    element: anox_gdb::MystechElement,
-    tier: u8,
-    buy_value: i64,
-    desc: String,
+#[derive(Debug, Clone)]
+pub struct EquippedMystech {
+    pub name: String,
+    pub element: anox_gdb::MystechElement,
+    pub tier: u8,
+    pub buy_value: i64,
+    pub desc: String,
 }
 
 impl EquippedMystech {
-    fn energy_cost(&self) -> i32 {
+    pub fn energy_cost(&self) -> i32 {
         10 * self.tier as i32
     }
 
-    fn damage(&self) -> i32 {
+    pub fn damage(&self) -> i32 {
         (self.buy_value / 10) as i32
     }
 }
@@ -3003,7 +3005,7 @@ impl EquippedMystech {
 /// real attack device (shouldn't happen in practice since only entries
 /// with both `mystech_element`/`mystech_tier` are ever offered for
 /// equipping - see the Fatima MysTech tab's `[ENTER] EQUIP` handling).
-fn resolve_equipped_mystech(data_dir: &str, inventory: &PartyInventory) -> Option<EquippedMystech> {
+pub fn resolve_equipped_mystech(data_dir: &str, inventory: &PartyInventory) -> Option<EquippedMystech> {
     let name = inventory.equipped_mystech.as_ref()?;
     let mut gdb = GdbDatabase::new();
     if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
@@ -3169,7 +3171,7 @@ fn append_entity_combatant(
 /// Finds a clean elevated 3/4 tactical battle camera looking across BOTH teams
 /// (perpendicular to the party-vs-enemy line so neither team blocks the other)
 /// while verifying open BSP space and clear eye-level LOS to the arena center.
-fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, manager_origin: Option<Vec3>) -> (Vec3, Vec3) {
+pub fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, manager_origin: Option<Vec3>) -> (Vec3, Vec3) {
     let arena_center = (party_center + enemy_center) * 0.5 + Vec3::new(0.0, 0.0, 36.0);
     let axis = Vec3::new(enemy_center.x - party_center.x, enemy_center.y - party_center.y, 0.0);
     let base_yaw = if axis.length_squared() > 1.0 {
@@ -3230,14 +3232,15 @@ fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, man
     (fallback_eye, arena_center)
 }
 
-struct PartyMemberSpec {
-    name: &'static str,
-    classname: &'static str,
-    ctc_path: Option<&'static str>,
-    max_hp: i32,
-    max_energy: i32,
-    speed: f32,
-    melee_dmg: i32,
+#[derive(Debug, Clone, Copy)]
+pub struct PartyMemberSpec {
+    pub name: &'static str,
+    pub classname: &'static str,
+    pub ctc_path: Option<&'static str>,
+    pub max_hp: i32,
+    pub max_energy: i32,
+    pub speed: f32,
+    pub melee_dmg: i32,
 }
 
 /// All 7 real playable party members from `OBJECTS.dat :: playerparty.gdb`
@@ -3256,7 +3259,7 @@ struct PartyMemberSpec {
 /// was - no real retail combat formula was ever reverse-engineered for
 /// party members (only `#monster` stats come from real `OBJECTS.dat`
 /// fields).
-const PARTY_ROSTER: [PartyMemberSpec; 7] = [
+pub const PARTY_ROSTER: [PartyMemberSpec; 7] = [
     PartyMemberSpec { name: "BOOTS", classname: "character_boots", ctc_path: Some("grumpos\\boots.ctc"), max_hp: 130, max_energy: 80, speed: 0.34, melee_dmg: 24 },
     PartyMemberSpec { name: "STILETTO", classname: "character_stiletto", ctc_path: Some("stiletto\\stiletto.ctc"), max_hp: 115, max_energy: 95, speed: 0.38, melee_dmg: 28 },
     PartyMemberSpec { name: "GRUMPOS", classname: "character_grumpos", ctc_path: Some("grumpos\\grumpos.ctc"), max_hp: 145, max_energy: 70, speed: 0.29, melee_dmg: 22 },
@@ -3266,11 +3269,11 @@ const PARTY_ROSTER: [PartyMemberSpec; 7] = [
     PartyMemberSpec { name: "DEMOCRATUS", classname: "character_democratus", ctc_path: None, max_hp: 160, max_energy: 50, speed: 0.25, melee_dmg: 26 },
 ];
 
-fn party_member_spec(name: &str) -> &'static PartyMemberSpec {
+pub fn party_member_spec(name: &str) -> &'static PartyMemberSpec {
     PARTY_ROSTER.iter().find(|p| p.name.eq_ignore_ascii_case(name)).unwrap_or(&PARTY_ROSTER[0])
 }
 
-fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, active_party: &[String; 3]) -> BattleState {
+pub fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, active_party: &[String; 3]) -> BattleState {
     let mut battle_archive =
         AdatArchive::open(format!("{data_dir}/BATTLE.dat")).unwrap_or_else(|e| panic!("opening BATTLE.dat: {e}"));
     let bed_entry = battle_archive
@@ -3504,7 +3507,7 @@ fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, active_p
 
 /// Evaluates a monster's real parsed `anox-battle::AiScript` against live battle
 /// state (`sl.hp < 50%`, `sl.naden > 0`, `default`), returning `(verb, target_idx, dmg, use_vfx)`.
-fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, usize, i32, bool) {
+pub fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, usize, i32, bool) {
     let enemy = &state.combatants[enemy_idx];
     let alive_heroes: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| c.is_party && c.alive()).map(|(i, _)| i).collect();
     if alive_heroes.is_empty() {
@@ -3584,7 +3587,7 @@ fn evaluate_monster_ai(state: &BattleState, enemy_idx: usize) -> (String, usize,
     (chosen_verb, target_idx, dmg, is_range)
 }
 
-fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height: u32) -> Vec<UiBatch> {
+pub fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height: u32) -> Vec<UiBatch> {
     let mut batches = Vec::new();
     let full_uv = [0.0, 0.0, 1.0, 1.0];
     let panel_bg = [0.04, 0.09, 0.14, 0.80];
@@ -3713,7 +3716,7 @@ fn build_battle_ui(hud: &HudAssets, state: &BattleState, width: u32, height: u32
     batches
 }
 
-fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
+pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
     let enemies_alive: Vec<usize> = state.combatants.iter().enumerate().filter(|(_, c)| !c.is_party && c.alive()).map(|(i, _)| i).collect();
     if enemies_alive.is_empty() {
         return;
@@ -3847,7 +3850,7 @@ fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8) {
 /// banner forever, while `run_walking` uses this to resolve back to
 /// exploration after a short delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BattleOutcome {
+pub enum BattleOutcome {
     Ongoing,
     Victory,
     Defeat,
@@ -3860,7 +3863,7 @@ enum BattleOutcome {
 /// `ui_dirty` flag should be set. Movement/camera keys and `Escape` are left
 /// to each caller since their meaning differs (standalone demo quits on
 /// `Escape`; auto-triggered battles don't support fleeing).
-fn battle_handle_key(state: &mut BattleState, code: KeyCode) -> bool {
+pub fn battle_handle_key(state: &mut BattleState, code: KeyCode) -> bool {
     match code {
         KeyCode::Tab => {
             let enemies: Vec<usize> =
@@ -3891,11 +3894,11 @@ fn battle_handle_key(state: &mut BattleState, code: KeyCode) -> bool {
 /// actually draw the frame (`render_with_doors` plus, for `--battle-demo`'s
 /// one special screenshot, a headless re-render), and whether the fight
 /// has been won or lost.
-struct BattleFrameResult {
-    eye: Vec3,
-    d_xforms: Vec<(usize, Mat4)>,
-    particle_batches: Vec<ParticleBatch>,
-    live_particle_count: usize,
+pub struct BattleFrameResult {
+    pub eye: Vec3,
+    pub d_xforms: Vec<(usize, Mat4)>,
+    pub particle_batches: Vec<ParticleBatch>,
+    pub live_particle_count: usize,
 }
 
 /// Advances one tick of battle simulation only (no rendering): hit-flash/
@@ -3904,7 +3907,7 @@ struct BattleFrameResult {
 /// out from rendering (`battle_render`) so a caller like `--battle-demo`'s
 /// scripted auto-cast can act on a just-readied hero (`state.active_hero`)
 /// *between* turn resolution and rendering, in the same frame.
-fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32, ui_dirty: &mut bool) -> BattleOutcome {
+pub fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32, ui_dirty: &mut bool) -> BattleOutcome {
     *elapsed_total += dt;
 
     let party_alive = state.combatants.iter().any(|c| c.is_party && c.alive());
@@ -3979,7 +3982,7 @@ fn battle_advance(state: &mut BattleState, dt: f32, elapsed_total: &mut f32, ui_
 /// battle HUD when dirty, and renders the frame. Call `battle_advance`
 /// first each tick to update combat state.
 #[allow(clippy::too_many_arguments)]
-fn battle_render(
+pub fn battle_render(
     scene: &mut Scene,
     state: &mut BattleState,
     renderer: &mut LiveRenderer,
@@ -5035,35 +5038,35 @@ fn run_progress_demo(
 // Milestone 17: Live Cinemachronox Cutscene Director (`--cine` / `--cine-demo`)
 // ---------------------------------------------------------------------
 
-struct CineParticleEvent {
-    start_t: f32,
-    end_t: Option<f32>,
-    apd_index: usize,
-    offset: Vec3,
+pub struct CineParticleEvent {
+    pub start_t: f32,
+    pub end_t: Option<f32>,
+    pub apd_index: usize,
+    pub offset: Vec3,
 }
 
-struct CineDialogueEvent {
-    start_t: f32,
-    actor_group: usize,
-    scn_name: String,
-    soundfile: String,
-    lip: Option<LipTrack>,
+pub struct CineDialogueEvent {
+    pub start_t: f32,
+    pub actor_group: usize,
+    pub scn_name: String,
+    pub soundfile: String,
+    pub lip: Option<LipTrack>,
 }
 
-struct CineActor {
-    group_index: usize,
-    model_indices: Vec<usize>,
-    ctc_model: Option<CtcModel>,
-    last_morph: Option<String>,
-    is_ctc: bool,
-    floor_align: bool,
-    base_z_offset: f32,
-    hidden_events: Vec<(f32, bool)>,
-    particle_events: Vec<CineParticleEvent>,
+pub struct CineActor {
+    pub group_index: usize,
+    pub model_indices: Vec<usize>,
+    pub ctc_model: Option<CtcModel>,
+    pub last_morph: Option<String>,
+    pub is_ctc: bool,
+    pub floor_align: bool,
+    pub base_z_offset: f32,
+    pub hidden_events: Vec<(f32, bool)>,
+    pub particle_events: Vec<CineParticleEvent>,
 }
 
 impl CineActor {
-    fn is_hidden_at(&self, t: f32) -> bool {
+    pub fn is_hidden_at(&self, t: f32) -> bool {
         let mut hidden = false;
         for &(ev_t, h) in &self.hidden_events {
             if t >= ev_t {
@@ -5076,17 +5079,17 @@ impl CineActor {
     }
 }
 
-struct CineState {
-    script_name: String,
-    script: CineScript,
-    duration: f32,
-    actors: Vec<CineActor>,
-    apd_effects: Vec<ApdFile>,
-    dialogue_events: Vec<CineDialogueEvent>,
-    particles_archive: Option<AdatArchive>,
+pub struct CineState {
+    pub script_name: String,
+    pub script: CineScript,
+    pub duration: f32,
+    pub actors: Vec<CineActor>,
+    pub apd_effects: Vec<ApdFile>,
+    pub dialogue_events: Vec<CineDialogueEvent>,
+    pub particles_archive: Option<AdatArchive>,
 }
 
-fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> CineState {
+pub fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> CineState {
     let mut scripts_archive =
         AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).unwrap_or_else(|e| panic!("opening SCRIPTS.dat: {e}"));
     let entry = scripts_archive
@@ -5307,7 +5310,7 @@ fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> Cine
 /// `--cine`/`--cine-demo` do via `cine_voices` in `run_cine`. Returns the new
 /// `CineState`, its voice-clip start-time cues, and the model count to
 /// truncate `scene.models` back to once the cutscene ends.
-fn start_intro_cutscene(
+pub fn start_intro_cutscene(
     data_dir: &str,
     script_name: &str,
     scene: &mut Scene,
@@ -5334,7 +5337,7 @@ fn start_intro_cutscene(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_cine_ui(
+pub fn build_cine_ui(
     hud: &HudAssets,
     state: &CineState,
     t: f32,
@@ -5425,7 +5428,7 @@ fn build_cine_ui(
 /// `cine_voices`) the first tick `t` crosses its `start_t`. Shared between
 /// standalone `run_cine` and `run_walking`'s auto-triggered intro
 /// cutscenes (Milestone 25).
-fn cine_trigger_voices(cine_voices: &[(f32, Arc<AudioClip>)], t: f32, triggered: &mut HashSet<usize>, audio: &AudioOutput) {
+pub fn cine_trigger_voices(cine_voices: &[(f32, Arc<AudioClip>)], t: f32, triggered: &mut HashSet<usize>, audio: &AudioOutput) {
     for (vi, (start_t, clip)) in cine_voices.iter().enumerate() {
         if t >= *start_t && triggered.insert(vi) {
             audio.mixer().lock().unwrap().play_sfx(Arc::clone(clip), 0.9, 0.0);
@@ -5437,13 +5440,13 @@ fn cine_trigger_voices(cine_voices: &[(f32, Arc<AudioClip>)], t: f32, triggered:
 /// own purposes afterward (e.g. `--cine-demo`'s headless screenshot
 /// capture, or `run_walking` checking the camera didn't need anything
 /// extra) - the live frame itself is already rendered by `cine_render`.
-struct CineFrameResult {
-    eye: Vec3,
-    focus_target: Vec3,
-    hfov_deg: f32,
-    d_xforms: Vec<(usize, Mat4)>,
-    particle_batches: Vec<ParticleBatch>,
-    live_particle_count: usize,
+pub struct CineFrameResult {
+    pub eye: Vec3,
+    pub focus_target: Vec3,
+    pub hfov_deg: f32,
+    pub d_xforms: Vec<(usize, Mat4)>,
+    pub particle_batches: Vec<ParticleBatch>,
+    pub live_particle_count: usize,
 }
 
 /// One frame of live Cinemachronox cutscene simulation + rendering, shared
@@ -5452,7 +5455,7 @@ struct CineFrameResult {
 /// FOV splines, updates every actor's pose (+ live 3D `.lip` lip-sync
 /// morphing) and `.apd` particle emitters along their own splines, builds
 /// the cutscene HUD (letterbox + timeline), and renders the frame.
-fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut LiveRenderer, hud: &HudAssets, window: &Window, t: f32, paused: bool) -> CineFrameResult {
+pub fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut LiveRenderer, hud: &HudAssets, window: &Window, t: f32, paused: bool) -> CineFrameResult {
     let block = &state.script.blocks[0];
 
     // 1) Evaluate Director camera, Focus target, and dynamic FOV
@@ -5728,42 +5731,43 @@ fn run_cine(
 // Milestone 19: Interactive Fatima Life Cursor Menu (`[Tab]` / `--menu-demo`)
 // ---------------------------------------------------------------------
 
-struct FatimaEntry {
-    title: String,
-    subtitle: String,
-    body: String,
+#[derive(Debug, Clone)]
+pub struct FatimaEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
 }
 
-struct FatimaMenuData {
-    tabs: [Vec<FatimaEntry>; 5],
+pub struct FatimaMenuData {
+    pub tabs: [Vec<FatimaEntry>; 5],
     /// The 73 real root `#quest` entries (`type == "quest"`, excluding the
     /// 137 `sub_quest` children), in real `quest.gdb` file order.
-    root_quest_names: Vec<String>,
+    pub root_quest_names: Vec<String>,
 }
 
 impl FatimaMenuData {
-    const TAB_NAMES: [&'static str; 5] = ["1:PARTY", "2:QUESTS", "3:MYSTECH", "4:ITEMS", "5:GLOSSARY"];
+    pub const TAB_NAMES: [&'static str; 5] = ["1:PARTY", "2:QUESTS", "3:MYSTECH", "4:ITEMS", "5:GLOSSARY"];
 
-    fn tab_len(&self, tab: usize) -> usize {
+    pub fn tab_len(&self, tab: usize) -> usize {
         self.tabs.get(tab).map(|v| v.len()).unwrap_or(0)
     }
 }
 
-#[derive(Default)]
-struct FatimaMenuState {
-    tab: usize,
-    selected: usize,
-    scroll: usize,
+#[derive(Debug, Default, Clone)]
+pub struct FatimaMenuState {
+    pub tab: usize,
+    pub selected: usize,
+    pub scroll: usize,
 }
 
 impl FatimaMenuState {
-    fn set_tab(&mut self, tab: usize) {
+    pub fn set_tab(&mut self, tab: usize) {
         self.tab = tab.min(4);
         self.selected = 0;
         self.scroll = 0;
     }
 
-    fn move_sel(&mut self, delta: isize, len: usize) {
+    pub fn move_sel(&mut self, delta: isize, len: usize) {
         if len == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -5780,7 +5784,7 @@ impl FatimaMenuState {
     }
 }
 
-fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
+pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     let mut party = Vec::new();
     let mut quests = Vec::new();
     let mut mystech = Vec::new();
@@ -5895,7 +5899,7 @@ fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
 /// `OBJECTS.dat` item catalog that tab showed before Milestone 23 - picking
 /// up real battle loot now changes what this tab shows, not just the
 /// catalog of everything that exists in the game.
-fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
+pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
     if inventory.items.is_empty() {
         return vec![FatimaEntry {
             title: "No items yet".to_string(),
@@ -5918,7 +5922,7 @@ fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
 /// `build_fatima_menu_ui` actually renders for that tab - tab 3 (Items)
 /// renders live owned items (`build_owned_items_tab`), not the static
 /// `FatimaMenuData` catalog `FatimaMenuData::tab_len` reports.
-fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize) -> usize {
+pub fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize) -> usize {
     if tab == 3 {
         build_owned_items_tab(inventory).len()
     } else {
@@ -5927,7 +5931,7 @@ fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_fatima_menu_ui(
+pub fn build_fatima_menu_ui(
     hud: &HudAssets,
     data: &FatimaMenuData,
     inventory: &PartyInventory,
@@ -6286,7 +6290,7 @@ fn find_case_insensitive_path(root: &std::path::Path, rel: &str) -> Option<std::
     Some(cur)
 }
 
-fn load_loose_audio(data_dir: &str, rel: &str) -> Option<Arc<AudioClip>> {
+pub fn load_loose_audio(data_dir: &str, rel: &str) -> Option<Arc<AudioClip>> {
     let path = find_case_insensitive_path(std::path::Path::new(data_dir), rel)?;
     let bytes = std::fs::read(&path).ok()?;
     let lc = path.to_string_lossy().to_ascii_lowercase();
@@ -6299,7 +6303,7 @@ fn load_loose_audio(data_dir: &str, rel: &str) -> Option<Arc<AudioClip>> {
     }
 }
 
-fn load_sound_dat_wav(data_dir: &str, entry_name: &str) -> Option<Arc<AudioClip>> {
+pub fn load_sound_dat_wav(data_dir: &str, entry_name: &str) -> Option<Arc<AudioClip>> {
     let mut sa = AdatArchive::open(format!("{data_dir}/SOUND.dat")).ok()?;
     let found = sa
         .entries()
@@ -6311,7 +6315,7 @@ fn load_sound_dat_wav(data_dir: &str, entry_name: &str) -> Option<Arc<AudioClip>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_audio_hud_ui(
+pub fn build_audio_hud_ui(
     hud: &HudAssets,
     tracks: &[(String, String)],
     selected_idx: usize,

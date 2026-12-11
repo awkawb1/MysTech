@@ -147,6 +147,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-game"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+ "anox-apd",
+ "anox-ape",
+ "anox-battle",
+ "anox-bsp",
+ "anox-ctc",
+ "anox-entity",
+ "anox-gdb",
+ "anox-gfx",
+ "anox-md2",
+ "anox-mda",
+ "anox-render",
+ "anox-script",
+ "anox-sound",
+ "env_logger",
+ "glam",
+ "image",
+ "pollster",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "anox-gdb"
 version = "0.1.0"
 dependencies = [
@@ -175,6 +201,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "anox-render"
+version = "0.1.0"
+dependencies = [
+ "anox-adat",
+ "anox-apd",
+ "anox-ape",
+ "anox-atd",
+ "anox-bsp",
+ "anox-ctc",
+ "anox-entity",
+ "anox-gfx",
+ "anox-md2",
+ "anox-mda",
+ "bytemuck",
+ "env_logger",
+ "glam",
+ "image",
+ "pollster",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "anox-script"
 version = "0.1.0"
 dependencies = [
@@ -187,33 +236,6 @@ version = "0.1.0"
 dependencies = [
  "anox-adat",
  "symphonia",
-]
-
-[[package]]
-name = "anox-viewer"
-version = "0.1.0"
-dependencies = [
- "anox-adat",
- "anox-apd",
- "anox-ape",
- "anox-atd",
- "anox-battle",
- "anox-bsp",
- "anox-ctc",
- "anox-entity",
- "anox-gdb",
- "anox-gfx",
- "anox-md2",
- "anox-mda",
- "anox-script",
- "anox-sound",
- "bytemuck",
- "env_logger",
- "glam",
- "image",
- "pollster",
- "wgpu",
- "winit",
 ]
 
 [[package]]

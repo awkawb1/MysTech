@@ -43,7 +43,7 @@ use anox_entity::EntityTable;
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_mda::MdaFile;
-use anox_viewer::{
+use anox_render::{
     bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh,
     build_model_mesh, build_model_meshes, build_model_meshes_with_mda_morphs, build_particle_batches,
     build_text_quads, build_textured_mesh, camera_view_proj, decode_pcx_texture, decode_texture, entity_transform,

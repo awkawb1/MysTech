@@ -1,8 +1,8 @@
 [package]
-name = "anox-viewer"
+name = "anox-render"
 version = "0.1.0"
 edition = "2021"
-description = "wgpu-based renderer for Anachronox BSP map geometry"
+description = "wgpu-based headless and live renderer for Anachronox maps, models, particles, and 2D overlays"
 
 [dependencies]
 anox-bsp = { path = "../anox-bsp" }
@@ -23,8 +23,4 @@ winit = "0.29"
 
 [dev-dependencies]
 anox-ape = { path = "../anox-ape" }
-anox-battle = { path = "../anox-battle" }
-anox-gdb = { path = "../anox-gdb" }
-anox-script = { path = "../anox-script" }
-anox-sound = { path = "../anox-sound" }
 env_logger = "0.11"

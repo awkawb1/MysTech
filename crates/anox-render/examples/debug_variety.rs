@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use anox_bsp::BspFile;
-use anox_viewer::{bounding_box, build_textured_mesh, camera_view_proj, decode_texture, try_render_headless_textured, LoadedTexture};
+use anox_render::{bounding_box, build_textured_mesh, camera_view_proj, decode_texture, try_render_headless_textured, LoadedTexture};
 
 fn zordos_texture_fixtures() -> HashMap<String, LoadedTexture> {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/textures");
