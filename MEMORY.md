@@ -721,8 +721,26 @@ entries once they're no longer relevant.
   rather than tracked across the whole game) - a reimplementation choice
   for simplicity, not reverse-engineered retail behavior, since there's
   no save-state concept for "story cutscenes already watched" anywhere
-  else in this codebase either (see the still-open Long-Term gap on
-  deeper party/quest state tracking in `GOALS.md`).
+  else in this codebase either.
+- **PAL and Democratus have no dedicated battle `.ctc` model** (Milestone
+  26): searched all 140 real `.ctc` files in `MODELS.dat` - Boots,
+  Stiletto, Grumpos, Rho, and Paco each have one (`grumpos\boots.ctc`,
+  `stiletto\stiletto.ctc`, `grumpos\grumpos.ctc`, `rho\rho.ctc`,
+  `paco\paco.ctc`), confirmed absent for the other two. `PARTY_ROSTER`
+  falls back to their `entity.dat`-resolved `.md2` (via
+  `append_entity_combatant`, the same path `#monster` enemies already
+  use) when either is fielded in battle, rendering as a static pose
+  rather than a fabricated skeletal one.
+- **`QuestLog` (Milestone 26) has no reverse-engineered retail quest
+  triggers to drive it from**: real quest activation/completion is driven
+  by `add_quest`/`complete_quest` calls embedded in `.ape` dialogue
+  scripts, and `anox-ape`'s binary command encoding for those calls was
+  never decoded (see the `.ape` entry above on its undecoded ~48-byte
+  sub-record). `QuestLog` instead advances through the real 73 root
+  `#quest` catalog in file order on map entry/battle victory - a
+  documented reimplementation choice extending the same precedent as
+  Milestone 22's monster-to-`.bed` assignment, not reverse-engineered
+  retail behavior.
 
 ## Workflow conventions
 
@@ -826,7 +844,11 @@ entries once they're no longer relevant.
   derived damage, `25-` auto-triggered Cinemachronox intro cutscenes
   (`--intro-demo`) playing `SCRIPTS.dat :: bricksd_intro.s` automatically on
   entering `bricksd.bsp` with zero explicit `--cine` script name, then
-  resuming exploration with the real party HUD back once it ends)
+  resuming exploration with the real party HUD back once it ends, `26-`
+  active-party swapping and live quest tracking (`--progress-demo`): the
+  Fatima Party tab swapping Dr. Rho Bowman into real battle with his own
+  `rho\rho.ctc` model, and the Fatima Quests tab showing `QuestLog`'s live
+  `[DONE]`/`[ACTIVE]` state over the real 73-entry root quest catalog)
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
