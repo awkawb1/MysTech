@@ -849,17 +849,49 @@ entries once they're no longer relevant.
   effect execution is dialogue/tick-originated only), avoiding battles/
   shops firing from the wholesale entry scan.
 
+  **Milestone 29 (deferred effects executed):** a full-corpus survey
+  (175 `.ape` files) pinned the real shapes: `PathTarget` (144 nodes, 102
+  distinct names) is NOT NPC pathing - it names the `path_corner` the next
+  fired `func_train` travels to, always paired with a following `Target`
+  firing a `trigger_elevator` (e.g. `bricksb.ape`: `PathTarget corner4` +
+  `Target docktrigger` -> `dockelevator` train). Train stop deltas are
+  `corner.origin - (model.mins + base_offset)` (confirmed: `dockelevator`
+  model mins == `corner1` origin exactly). `SetFocus` opcode has **0**
+  retail call sites; the real dialogue-camera verbs are the
+  `cam_from`/`cam_to`/`cam_zip`/`cam_restore`/`cam_set`/`cam_lift`
+  externs (235 executions) plus each window's `'M'` cam fragment
+  (`[side, from, to, ...]`, from/to being world points, entity names, or
+  flow ids). `LoadApe` (29 sites, 11 basenames: sendernet, bugaboo,
+  countdownClock, ox, pooper, levpanel, biggun, zong2, ac, rndgame)
+  is always followed by a `Goto` into the loaded file (e.g. global98:
+  `loadape pooper` + `goto 50000:1` = window 500000001), which motivated
+  `ApeExecResult::goto_target` + multi-file session routing keyed by
+  owning window id (arcade files reuse 500000001, so most-recently-loaded
+  wins). Map-entry switches are named by the **worldspawn `"sequence"`**
+  key (e.g. `40:0001`), now executed at map load through a whitelist
+  (trains/`LoadApe`/ambient/music/cam only). Multi-party verbs follow
+  `pcreate.ape`/`global09.ape` switch 259965 (`create_party 1 pal`,
+  `create_party 2 stiletto @Party2_Char1$ @Party2_Char2$`,
+  `set_party_members 0 boots ...`, `move_party_to_point`,
+  `operate_on_party 0`).
+
   **Remaining limitations:** entities with no resolvable BSP `sequence` still
   use speaker-name fallback because no exact entity-to-window mapping is
   present in their fields. Gamevar-indirect inventory commands don't work
   (literal `addnew_to_inventory`/`remove_from_inventory`/`add_money`/
-  `remove_money` do). Deferred with counted logs in
-  `ApeEffectRuntime::ignored_counts`: `PathTarget` NPC pathing, `LoadApe`
-  mini-game `.ape` files (sendernet/countdown-clock etc. - their 2D
-  control effects are likewise unexecuted), `SetFocus` dialogue camera
-  framing, multi-party `create_party`/`set_party_members`/
-  `activate_party` scripting, Miles `playmusicseg` segments, and console
-  cvar/bind chatter (`bind`, `gl_fog`, `fov`, ...). The Tours validation
+  `remove_money` do - survey confirmed 0 of 207 executed
+  `addnew_to_inventory` commands use `@var` indirection, so this is
+  theoretical only). Deferred with counted logs in
+  `ApeEffectRuntime::ignored_counts`: Miles `playmusicseg`/
+  `loadmusicseg`/`stopmusicseg`/`setmusicdir` (`.sgt` segments can't play
+  through the mp3/wav mixer), mini-game 2D control rendering
+  (`createape2dcontrol`/`registerpic`/`drawpic` screens inside
+  bugaboo/pooper/ox/zong2 - the files now load and their
+  windows/switches/logic run, the arcade screens don't draw), per-member
+  weapon `equip_item` (only owned MysTech equips), train player-carrying
+  (trains collide at their animated offset but a standing player isn't
+  carried - same limit as sliding doors), and console cvar/bind chatter
+  (`bind`, `gl_fog`, `fov`, ...). The Tours validation
   seeds the `briefcase_follow_mode`/`handoff` game-engine preconditions
   for switch `182001`; implementing every non-APE engine event that sets
   such inputs is still separate work.
