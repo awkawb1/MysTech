@@ -106,12 +106,12 @@ use anox_mda::MdaFile;
 use anox_script::{CineScript, ScriptFile};
 use anox_sound::{AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio};
 use anox_viewer::{
-    build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_mesh, build_particle_batches, build_text_quads,
-    build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins, load_map_entities,
-    load_md2_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, parse_doors,
-    render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui, update_doors,
-    DoorPhase, DoorState, LiveRenderer, LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch,
-    UiQuad,
+    build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes, build_particle_batches,
+    build_text_quads, build_textured_mesh, decode_pcx_texture, decode_texture, entity_transform, load_ctc_skins,
+    load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
+    parse_doors, render_headless_models_with_sky_and_doors, render_headless_models_with_sky_doors_particles_and_ui,
+    update_doors, DoorPhase, DoorState, LiveRenderer, LoadedTexture, ParticleBatch, SceneModel, Skybox, TexturedMesh,
+    UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
@@ -3148,45 +3148,12 @@ fn append_entity_combatant(
         .find(|e| e.name.eq_ignore_ascii_case(&rel))
         .map(|e| e.name.clone())?;
 
-    let mut mda_skin_map: Option<String> = None;
+    let mut mda_skins: Vec<Option<LoadedTexture>> = Vec::new();
     let entry = if entry.to_ascii_lowercase().ends_with(".mda") {
         let mda_bytes = models_archive.extract(&entry).ok()?;
         let mda_text = String::from_utf8_lossy(&mda_bytes);
         let mda = MdaFile::parse(&mda_text).ok()?;
-        let find_map_in_profile = |prof: &anox_mda::Statement| -> Option<String> {
-            for skin in &prof.body {
-                if !skin.name.eq_ignore_ascii_case("skin") {
-                    continue;
-                }
-                for pass in &skin.body {
-                    if !pass.name.eq_ignore_ascii_case("pass") {
-                        continue;
-                    }
-                    for dir in &pass.body {
-                        if dir.name.eq_ignore_ascii_case("map") {
-                            if let Some(m) = dir.args.first() {
-                                return Some(m.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            None
-        };
-        if let Some(wp) = wanted_profile {
-            mda_skin_map = mda
-                .statements
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case("profile") && s.args.first().is_some_and(|a| a.eq_ignore_ascii_case(wp)))
-                .and_then(find_map_in_profile);
-        }
-        if mda_skin_map.is_none() {
-            mda_skin_map = mda
-                .statements
-                .iter()
-                .filter(|s| s.name.eq_ignore_ascii_case("profile"))
-                .find_map(find_map_in_profile);
-        }
+        mda_skins = load_mda_skins(&mda, wanted_profile, models_archive, None);
         let base = mda.basemodel.as_deref()?;
         let norm = base.replace('/', "\\");
         let base_rel = norm.strip_prefix("models\\").unwrap_or(&norm);
@@ -3205,44 +3172,42 @@ fn append_entity_combatant(
 
     let bytes = models_archive.extract(&entry).ok()?;
     let model = Md2Model::parse(&bytes).ok()?;
-    let skin = mda_skin_map
-        .as_deref()
-        .and_then(|mp| {
-            let norm = mp.replace('/', "\\");
-            let stripped = norm.strip_prefix("models\\").unwrap_or(&norm);
-            let stem = stripped.rsplit_once('.').map(|(b, _)| b).unwrap_or(stripped);
-            let candidates = [
-                stripped.to_string(),
-                format!("{stem}.png"),
-                format!("{stem}.tga"),
-                format!("{stem}.bmp"),
-            ];
-            let found = candidates.iter().find_map(|c| {
-                models_archive
-                    .entries()
-                    .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case(c))
-                    .map(|e| e.name.clone())
-            })?;
-            load_archive_tex(models_archive, &found, None)
-        })
-        .or_else(|| load_md2_skin(&entry, &model, models_archive))
-        .unwrap_or_else(LoadedTexture::white_1x1);
-    let mesh = build_model_mesh(&model, 0);
-    if mesh.indices.is_empty() {
+    let parts = build_model_meshes(&model, 0);
+    if parts.is_empty() {
         return None;
     }
-    let min_z = mesh.vertices.iter().map(|v| v.position[2]).fold(f32::MAX, f32::min);
+    let md2_skins = load_md2_skins(&entry, &model, models_archive);
+    let min_z = parts
+        .iter()
+        .flat_map(|(_, m)| m.vertices.iter())
+        .map(|v| v.position[2])
+        .fold(f32::MAX, f32::min);
     let xform = entity_transform(origin - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, yaw_deg, 0.0), Vec3::ONE);
-    let idx = scene_models.len();
-    scene_models.push(SceneModel {
-        mesh,
-        texture: skin,
-        transform: xform,
-        tint: [1.0, 1.0, 1.0, 1.0],
-        light_bias: [0.24, 0.20, 0.20],
-    });
-    Some((vec![idx], min_z))
+    let mut indices = Vec::with_capacity(parts.len());
+    for (skin_idx, mesh) in parts {
+        let texture = mda_skins
+            .get(skin_idx)
+            .and_then(|t| t.clone())
+            .or_else(|| {
+                if mda_skins.len() == 1 {
+                    mda_skins[0].clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| md2_skins.get(&skin_idx).cloned())
+            .or_else(|| md2_skins.get(&0).cloned())
+            .unwrap_or_else(LoadedTexture::white_1x1);
+        indices.push(scene_models.len());
+        scene_models.push(SceneModel {
+            mesh,
+            texture,
+            transform: xform,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            light_bias: [0.24, 0.20, 0.20],
+        });
+    }
+    Some((indices, min_z))
 }
 
 /// Finds a clean elevated 3/4 tactical battle camera looking across BOTH teams

@@ -45,7 +45,7 @@ use anox_bsp::{parse_entities, BspFile};
 use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
 use anox_gfx::{FontGrid, PcxImage};
-use anox_md2::Md2Model;
+use anox_md2::{Md2Model, TagFrame};
 use anox_mda::{MdaFile, Statement};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
@@ -1162,6 +1162,33 @@ pub fn load_md2_skin(model_entry_name: &str, model: &Md2Model, archive: &mut Ada
     decode_texture(&bytes, format).ok()
 }
 
+/// Loads and decodes all resolvable skins referenced by an `.md2` model out of
+/// `MODELS.dat`, keyed by skin index (`0..model.skins.len()`). Tries the
+/// model's sibling directory first ([`resolve_md2_skin_name`]), then falls back
+/// to the shortest matching basename in `MODELS.dat` ([`resolve_ctc_skin_name`]).
+pub fn load_md2_skins(
+    model_entry_name: &str,
+    model: &Md2Model,
+    archive: &mut AdatArchive,
+) -> HashMap<usize, LoadedTexture> {
+    let lookup = texture_lookup(archive.entries().iter().map(|e| e.name.as_str()));
+    let mut out = HashMap::new();
+    let mut decoded_cache: HashMap<String, LoadedTexture> = HashMap::new();
+    for (i, skin) in model.skins.iter().enumerate() {
+        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else { continue };
+        if let Some(cached) = decoded_cache.get(&resolved) {
+            out.insert(i, cached.clone());
+            continue;
+        }
+        let Some(format) = image_format_for(&resolved) else { continue };
+        let Ok(bytes) = archive.extract(&resolved) else { continue };
+        let Ok(tex) = decode_texture(&bytes, format) else { continue };
+        decoded_cache.insert(resolved, tex.clone());
+        out.insert(i, tex);
+    }
+    out
+}
+
 /// Resolves a `.ctc` model's skin filename (e.g. `"stiletto3.bmp"`,
 /// `"Boots1.tga"`) to a real `MODELS.dat` entry. Tries the `.ctc`'s own
 /// sibling directory first (same rule as [`resolve_md2_skin_name`]), then
@@ -1441,26 +1468,33 @@ fn strip_archive_prefix(path: &str, prefix: &str) -> String {
     }
 }
 
-fn find_mda_profile_map(mda: &MdaFile, profile_name: Option<&str>) -> Option<String> {
-    let find_map_in_profile = |stmt: &Statement| -> Option<String> {
-        for skin in &stmt.body {
-            if !skin.name.eq_ignore_ascii_case("skin") {
-                continue;
-            }
-            for pass in &skin.body {
-                if !pass.name.eq_ignore_ascii_case("pass") {
-                    continue;
-                }
-                for dir in &pass.body {
-                    if dir.name.eq_ignore_ascii_case("map") || dir.name.eq_ignore_ascii_case("clampmap") {
-                        if let Some(path) = dir.args.first() {
-                            return Some(path.clone());
+/// Returns the primary `map`/`clampmap` path for each `skin { ... }` block in
+/// the matching `.mda` profile (matching optional `profile_name`, falling back
+/// to the first `profile` block). Multi-skin `.md2` characters such as
+/// `newface\stiletto\stiletto.mda` (skin 0 = hair, skin 1 = body/face) and
+/// `newface\boots\boots.mda` (skin 0 = head/coat, skin 1 = inner shirt) map
+/// 1-to-1 by index to `Md2Model::surface_groups()`.
+fn find_mda_profile_maps(mda: &MdaFile, profile_name: Option<&str>) -> Vec<Option<String>> {
+    let extract_maps = |stmt: &Statement| -> Vec<Option<String>> {
+        stmt.body
+            .iter()
+            .filter(|s| s.name.eq_ignore_ascii_case("skin"))
+            .map(|skin| {
+                for pass in &skin.body {
+                    if !pass.name.eq_ignore_ascii_case("pass") {
+                        continue;
+                    }
+                    for dir in &pass.body {
+                        if dir.name.eq_ignore_ascii_case("map") || dir.name.eq_ignore_ascii_case("clampmap") {
+                            if let Some(path) = dir.args.first() {
+                                return Some(path.clone());
+                            }
                         }
                     }
                 }
-            }
-        }
-        None
+                None
+            })
+            .collect()
     };
 
     if let Some(wanted) = profile_name {
@@ -1468,20 +1502,26 @@ fn find_mda_profile_map(mda: &MdaFile, profile_name: Option<&str>) -> Option<Str
             if stmt.name.eq_ignore_ascii_case("profile")
                 && stmt.args.first().is_some_and(|a| a.eq_ignore_ascii_case(wanted))
             {
-                if let Some(m) = find_map_in_profile(stmt) {
-                    return Some(m);
+                let maps = extract_maps(stmt);
+                if maps.iter().any(Option::is_some) {
+                    return maps;
                 }
             }
         }
     }
     for stmt in &mda.statements {
         if stmt.name.eq_ignore_ascii_case("profile") {
-            if let Some(m) = find_map_in_profile(stmt) {
-                return Some(m);
+            let maps = extract_maps(stmt);
+            if maps.iter().any(Option::is_some) {
+                return maps;
             }
         }
     }
-    None
+    Vec::new()
+}
+
+fn find_mda_profile_map(mda: &MdaFile, profile_name: Option<&str>) -> Option<String> {
+    find_mda_profile_maps(mda, profile_name).into_iter().flatten().next()
 }
 
 fn resolve_mda_map_texture(
@@ -1523,18 +1563,25 @@ fn resolve_mda_map_texture(
     try_archive(&rel_tex, textures_lookup, textures_archive)
 }
 
-/// Resolves and decodes the primary skin texture for an `.mda` file (matching
-/// optional `profile`, falling back to the first `profile`, supporting static
-/// `.tga`/`.png`/`.bmp` as well as `.atd` animated face skins like `boots1.atd`).
-pub fn load_mda_skin(
+/// Resolves and decodes all per-skin textures for an `.mda` profile (matching
+/// optional `profile`, falling back to the first `profile`), indexed by skin
+/// slot (`0..num_skins`). Supports static `.tga`/`.png`/`.bmp` as well as `.atd`
+/// animated face skins (e.g. `boots1.atd`, `stiletto_skin.atd`).
+pub fn load_mda_skins(
     mda: &MdaFile,
     profile: Option<&str>,
     models_archive: &mut AdatArchive,
-    textures_archive: Option<&mut AdatArchive>,
-) -> Option<LoadedTexture> {
-    let map_path = find_mda_profile_map(mda, profile)?;
+    mut textures_archive: Option<&mut AdatArchive>,
+) -> Vec<Option<LoadedTexture>> {
+    let map_paths = find_mda_profile_maps(mda, profile);
+    if map_paths.is_empty() {
+        return Vec::new();
+    }
     let models_lookup = texture_lookup(models_archive.entries().iter().map(|e| e.name.as_str()));
-    let rel_model = strip_archive_prefix(&map_path, "models\\");
+    let tex_lookup = textures_archive
+        .as_deref()
+        .map(|ta| texture_lookup(ta.entries().iter().map(|e| e.name.as_str())));
+
     let try_one = |rel: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive| -> Option<LoadedTexture> {
         let lower = rel.to_lowercase();
         let resolved = lookup.get(&lower).cloned().or_else(|| {
@@ -1557,15 +1604,35 @@ pub fn load_mda_skin(
         let atd = AtdFile::parse(&text).ok()?;
         evaluate_atd_texture(&atd, lookup, archive)
     };
-    if let Some(tex) = try_one(&rel_model, &models_lookup, models_archive) {
-        return Some(tex);
-    }
-    if let Some(ta) = textures_archive {
-        let tex_lookup = texture_lookup(ta.entries().iter().map(|e| e.name.as_str()));
-        let rel_tex = strip_archive_prefix(&map_path, "textures\\");
-        return try_one(&rel_tex, &tex_lookup, ta);
-    }
-    None
+
+    map_paths
+        .into_iter()
+        .map(|opt_path| {
+            let map_path = opt_path?;
+            let rel_model = strip_archive_prefix(&map_path, "models\\");
+            if let Some(tex) = try_one(&rel_model, &models_lookup, models_archive) {
+                return Some(tex);
+            }
+            if let (Some(ta), Some(tl)) = (textures_archive.as_deref_mut(), tex_lookup.as_ref()) {
+                let rel_tex = strip_archive_prefix(&map_path, "textures\\");
+                return try_one(&rel_tex, tl, ta);
+            }
+            None
+        })
+        .collect()
+}
+
+/// Resolves and decodes the primary skin texture for an `.mda` file (matching
+/// optional `profile`, falling back to the first `profile`, supporting static
+/// `.tga`/`.png`/`.bmp` as well as `.atd` animated face skins like `boots1.atd`).
+pub fn load_mda_skin(
+    mda: &MdaFile,
+    profile: Option<&str>,
+    models_archive: &mut AdatArchive,
+    textures_archive: Option<&mut AdatArchive>,
+) -> Option<LoadedTexture> {
+    let _ = find_mda_profile_map;
+    load_mda_skins(mda, profile, models_archive, textures_archive).into_iter().flatten().next()
 }
 
 /// Resolves and loads every renderable `.md2` and `.mda`-backed entity listed
@@ -1585,7 +1652,9 @@ pub fn load_map_entities(
     let models_lookup = texture_lookup(models_archive.entries().iter().map(|e| e.name.as_str()));
     let textures_lookup = texture_lookup(textures_archive.entries().iter().map(|e| e.name.as_str()));
 
-    let mut mesh_cache: HashMap<String, Option<(ModelMesh, LoadedTexture)>> = HashMap::new();
+    // Per-skin cached meshes and default `.md2` skins.
+    type CachedMd2Parts = Vec<(usize, ModelMesh, LoadedTexture)>;
+    let mut mesh_cache: HashMap<String, Option<CachedMd2Parts>> = HashMap::new();
     let mut ctc_cache: HashMap<String, Option<Vec<(ModelMesh, LoadedTexture)>>> = HashMap::new();
     let mut profile_tex_cache: HashMap<String, Option<LoadedTexture>> = HashMap::new();
 
@@ -1620,8 +1689,8 @@ pub fn load_map_entities(
         let archive_rel = def.archive_model_path();
         let ext = archive_rel.rsplit('.').next().unwrap_or("").to_lowercase();
 
-        let (md2_rel, mda_profile_map) = if ext == "md2" {
-            (archive_rel, None)
+        let (md2_rel, mda_profile_maps) = if ext == "md2" {
+            (archive_rel, Vec::new())
         } else if ext == "ctc" {
             let ctc_key = archive_rel.to_lowercase();
             let cached_parts = ctc_cache.entry(ctc_key.clone()).or_insert_with(|| {
@@ -1669,8 +1738,8 @@ pub fn load_map_entities(
             let Ok(mda) = MdaFile::parse(mda_text) else { continue };
             let Some(base) = mda.basemodel.as_deref() else { continue };
             let base_rel = strip_archive_prefix(base, "models\\");
-            let profile_map = find_mda_profile_map(&mda, profile);
-            (base_rel, profile_map)
+            let profile_maps = find_mda_profile_maps(&mda, profile);
+            (base_rel, profile_maps)
         } else {
             continue;
         };
@@ -1683,37 +1752,143 @@ pub fn load_map_entities(
             if model.frames.is_empty() || model.triangles.is_empty() {
                 return None;
             }
-            let mesh = build_model_mesh(&model, 0);
-            let skin = model
-                .skins
-                .first()
-                .and_then(|s| resolve_md2_skin_name(&entry_name, s, &models_lookup))
-                .and_then(|resolved| {
-                    let fmt = image_format_for(&resolved)?;
-                    let tex_bytes = models_archive.extract(&resolved).ok()?;
-                    decode_texture(&tex_bytes, fmt).ok()
+            let parts = build_model_meshes(&model, 0);
+            if parts.is_empty() {
+                return None;
+            }
+            let mut decoded_skins: HashMap<String, LoadedTexture> = HashMap::new();
+            let out_parts = parts
+                .into_iter()
+                .map(|(skin_idx, mesh)| {
+                    let skin = model
+                        .skins
+                        .get(skin_idx)
+                        .or_else(|| model.skins.first())
+                        .and_then(|s| resolve_ctc_skin_name(&entry_name, s, &models_lookup))
+                        .and_then(|resolved| {
+                            if let Some(c) = decoded_skins.get(&resolved) {
+                                return Some(c.clone());
+                            }
+                            let fmt = image_format_for(&resolved)?;
+                            let tex_bytes = models_archive.extract(&resolved).ok()?;
+                            let tex = decode_texture(&tex_bytes, fmt).ok()?;
+                            decoded_skins.insert(resolved, tex.clone());
+                            Some(tex)
+                        })
+                        .unwrap_or_else(LoadedTexture::white_1x1);
+                    (skin_idx, mesh, skin)
                 })
-                .unwrap_or_else(LoadedTexture::white_1x1);
-            Some((mesh, skin))
+                .collect();
+            Some(out_parts)
         });
 
-        let Some((mesh, default_skin)) = cached.clone() else { continue };
-
-        let texture = if let Some(map_path) = mda_profile_map {
-            let pkey = map_path.to_lowercase();
-            let ptex = profile_tex_cache.entry(pkey).or_insert_with(|| {
-                resolve_mda_map_texture(&map_path, &models_lookup, models_archive, &textures_lookup, textures_archive)
-            });
-            ptex.clone().unwrap_or(default_skin)
-        } else {
-            default_skin
-        };
-
+        let Some(parts) = cached.clone() else { continue };
         let transform = entity_transform(origin, angles, scale);
-        out.push(SceneModel { mesh, texture, transform, tint, light_bias });
+
+        for (skin_idx, mesh, default_skin) in parts {
+            // If an `.mda` profile specifies per-skin maps, match by `skin_idx`
+            // (falling back to slot 0 if the `.mda` provides a single shared skin,
+            // e.g. `newface\rictus\rictus.mda`).
+            let mda_map = mda_profile_maps
+                .get(skin_idx)
+                .and_then(|m| m.as_deref())
+                .or_else(|| {
+                    if mda_profile_maps.len() == 1 {
+                        mda_profile_maps[0].as_deref()
+                    } else {
+                        None
+                    }
+                });
+            let texture = if let Some(map_path) = mda_map {
+                let pkey = map_path.to_lowercase();
+                let ptex = profile_tex_cache.entry(pkey).or_insert_with(|| {
+                    resolve_mda_map_texture(map_path, &models_lookup, models_archive, &textures_lookup, textures_archive)
+                });
+                ptex.clone().unwrap_or(default_skin)
+            } else {
+                default_skin
+            };
+            out.push(SceneModel { mesh, texture, transform, tint, light_bias });
+        }
     }
 
     out
+}
+
+/// Builds one [`ModelMesh`] per v15 skin [`anox_md2::SurfaceGroup`] from
+/// caller-supplied frame vertex positions, using exact floating-point `glcmds`
+/// UVs (avoiding coarse `i16` `texcoords` quantization on small `skinwidth`/
+/// `skinheight` models such as `stiletto.md2`).
+fn build_model_meshes_from_positions(model: &Md2Model, positions: &[[f32; 3]], light_dir: Vec3, ambient: f32) -> Vec<(usize, ModelMesh)> {
+    let groups = model.surface_groups();
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.triangles.is_empty() {
+            continue;
+        }
+        let mut vertices = Vec::with_capacity(group.triangles.len() * 3);
+        let mut indices = Vec::with_capacity(group.triangles.len() * 3);
+        for tri in &group.triangles {
+            let tri_pos: [Vec3; 3] =
+                std::array::from_fn(|i| Vec3::from(positions[tri.corners[i].vertex_index as usize]));
+            let normal = (tri_pos[1] - tri_pos[0]).cross(tri_pos[2] - tri_pos[0]).normalize_or_zero();
+            let intensity = (ambient + (1.0 - ambient) * normal.dot(light_dir).max(0.0)).min(1.0);
+            for (i, position) in tri_pos.iter().enumerate() {
+                indices.push(vertices.len() as u32);
+                vertices.push(TexturedVertex {
+                    position: position.to_array(),
+                    uv: tri.corners[i].uv,
+                    lm_uv: [0.5, 0.5],
+                    lighting: intensity,
+                });
+            }
+        }
+        out.push((group.skin_index, ModelMesh { vertices, indices }));
+    }
+    out
+}
+
+/// Builds per-skin-group meshes (`Vec<(skin_index, ModelMesh)>`) from one frame
+/// of an `.md2` model using [`Md2Model::surface_groups`].
+pub fn build_model_meshes(model: &Md2Model, frame_index: usize) -> Vec<(usize, ModelMesh)> {
+    let frame = &model.frames[frame_index.min(model.frames.len().saturating_sub(1))];
+    let positions: Vec<[f32; 3]> = frame.vertices.iter().map(|v| v.position).collect();
+    build_model_meshes_from_positions(model, &positions, LIGHT_DIR.normalize(), AMBIENT)
+}
+
+/// Builds per-skin-group meshes (`Vec<(skin_index, ModelMesh)>`) from frame
+/// `frame_index` of an `.md2` model after applying `.mda` `$MRPH` facial/lip-sync
+/// morphs transformed through `$BONE`'s per-frame `HEAD` coordinate frame.
+pub fn build_model_meshes_with_mda_morphs(
+    model: &Md2Model,
+    mda: &MdaFile,
+    frame_index: usize,
+    morphs: &[(&str, f32)],
+) -> Vec<(usize, ModelMesh)> {
+    let frame = &model.frames[frame_index.min(model.frames.len().saturating_sub(1))];
+    let mut positions: Vec<[f32; 3]> = frame.vertices.iter().map(|v| v.position).collect();
+    for &(tag, weight) in morphs {
+        let _ = mda.apply_morph(frame_index, tag, weight, &mut positions);
+    }
+    build_model_meshes_from_positions(model, &positions, Vec3::new(0.4, 0.7, 0.9).normalize(), 0.35)
+}
+
+/// Computes the local-to-parent rigid transform [`Mat4`] aligning `child`'s
+/// `child_tag` (e.g. `"glue_a"`) onto `parent`'s `parent_tag` (e.g. `"Weap_A"`).
+/// Multiply by the parent's world transform (`parent_world * attach_local`) to
+/// place the child model in world space. Returns `None` if either tag is missing
+/// or degenerate on its respective frame.
+pub fn tag_attach_mat4(
+    parent: &Md2Model,
+    parent_frame: usize,
+    parent_tag: &str,
+    child: &Md2Model,
+    child_frame: usize,
+    child_tag: &str,
+) -> Option<Mat4> {
+    let p_frame = parent.tag_frame(parent_frame, parent_tag)?;
+    let c_frame = child.tag_frame(child_frame, child_tag)?;
+    Some(Mat4::from_cols_array_2d(&TagFrame::attach_transform(p_frame, c_frame)))
 }
 
 /// Builds a flat-shaded mesh from one frame of a `.md2` model. Each

@@ -704,6 +704,9 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
             num_tris: 1,
             num_glcmds: 0,
             num_frames: 1,
+            num_surfaces: 0,
+            resolution: [1.0, 1.0, 1.0],
+            num_tags: 0,
         },
         skins: Vec::new(),
         texcoords: vec![
@@ -717,6 +720,8 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
             vertices: vec![anox_md2::Vertex { position: [0.0; 3], extra: vec![0, 0] }; 366],
         }],
         glcmds: Vec::new(),
+        skin_strip_counts: Vec::new(),
+        tags: Vec::new(),
     };
 
     let neutral = anox_viewer::build_model_mesh(&md2, 0);
@@ -729,4 +734,103 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
         .map(|(a, b)| (Vec3::from(b.position) - Vec3::from(a.position)).length())
         .fold(0.0f32, f32::max);
     assert!(max_delta > 0.05, "expected $BONE+$MRPH morph to move face vertices, max_delta={max_delta}");
+}
+
+#[test]
+fn md2_multi_skin_surface_groups_and_tag_attach() {
+    let make_glcmd_v = |s: f32, t: f32, v: i32| [s.to_bits() as i32, t.to_bits() as i32, v];
+    let mut glcmds = Vec::new();
+    glcmds.push(3);
+    glcmds.extend(make_glcmd_v(0.1, 0.2, 0));
+    glcmds.extend(make_glcmd_v(0.9, 0.2, 1));
+    glcmds.extend(make_glcmd_v(0.5, 0.8, 2));
+    glcmds.push(3);
+    glcmds.extend(make_glcmd_v(0.0, 0.0, 0));
+    glcmds.extend(make_glcmd_v(1.0, 0.0, 2));
+    glcmds.extend(make_glcmd_v(0.5, 1.0, 3));
+    glcmds.push(0);
+
+    let parent = anox_md2::Md2Model {
+        header: anox_md2::Md2Header {
+            version: 15,
+            base_version: 15,
+            flags: 0,
+            skinwidth: 32,
+            skinheight: 32,
+            framesize: 60,
+            num_skins: 2,
+            num_xyz: 4,
+            num_st: 4,
+            num_tris: 2,
+            num_glcmds: glcmds.len() as i32,
+            num_frames: 1,
+            num_surfaces: 2,
+            resolution: [1.3, 1.3, 1.3],
+            num_tags: 1,
+        },
+        skins: vec!["hair.bmp".into(), "body.bmp".into()],
+        texcoords: vec![anox_md2::TexCoord { s: 0, t: 0 }; 4],
+        triangles: vec![
+            anox_md2::Triangle { vertex_indices: [0, 1, 2], st_indices: [0, 1, 2] },
+            anox_md2::Triangle { vertex_indices: [0, 2, 3], st_indices: [0, 2, 3] },
+        ],
+        frames: vec![anox_md2::Frame {
+            name: "idle".into(),
+            vertices: vec![
+                anox_md2::Vertex { position: [10.0, 0.0, 20.0], extra: vec![0, 0] },
+                anox_md2::Vertex { position: [14.0, 0.0, 20.0], extra: vec![0, 0] },
+                anox_md2::Vertex { position: [10.0, 4.0, 20.0], extra: vec![0, 0] },
+                anox_md2::Vertex { position: [10.0, 0.0, 24.0], extra: vec![0, 0] },
+            ],
+        }],
+        glcmds,
+        skin_strip_counts: vec![1, 1],
+        tags: vec![anox_md2::TaggedSurface { name: "Weap_A".into(), tri_index: 0 }],
+    };
+
+    let parts = anox_viewer::build_model_meshes(&parent, 0);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].0, 0);
+    assert_eq!(parts[1].0, 1);
+    assert!((parts[0].1.vertices[1].uv[0] - 0.9).abs() < 1e-6);
+
+    let child = anox_md2::Md2Model {
+        header: anox_md2::Md2Header {
+            version: 15,
+            base_version: 15,
+            flags: 0,
+            skinwidth: 32,
+            skinheight: 32,
+            framesize: 55,
+            num_skins: 1,
+            num_xyz: 3,
+            num_st: 3,
+            num_tris: 1,
+            num_glcmds: 0,
+            num_frames: 1,
+            num_surfaces: 0,
+            resolution: [1.0, 1.0, 1.0],
+            num_tags: 1,
+        },
+        skins: vec!["gun.bmp".into()],
+        texcoords: vec![anox_md2::TexCoord { s: 0, t: 0 }; 3],
+        triangles: vec![anox_md2::Triangle { vertex_indices: [0, 1, 2], st_indices: [0, 1, 2] }],
+        frames: vec![anox_md2::Frame {
+            name: "gun".into(),
+            vertices: vec![
+                anox_md2::Vertex { position: [0.0, 0.0, 0.0], extra: vec![0, 0] },
+                anox_md2::Vertex { position: [0.0, 2.0, 0.0], extra: vec![0, 0] },
+                anox_md2::Vertex { position: [0.0, 0.0, 2.0], extra: vec![0, 0] },
+            ],
+        }],
+        glcmds: Vec::new(),
+        skin_strip_counts: Vec::new(),
+        tags: vec![anox_md2::TaggedSurface { name: "glue_a".into(), tri_index: 0 }],
+    };
+
+    let mat = anox_viewer::tag_attach_mat4(&parent, 0, "weap_a", &child, 0, "glue_a")
+        .expect("expected valid tag attach matrix");
+    let c_origin = Vec3::from(child.tag_frame(0, "glue_a").unwrap().origin);
+    let p_origin = Vec3::from(parent.tag_frame(0, "weap_a").unwrap().origin);
+    assert!((mat.transform_point3(c_origin) - p_origin).length() < 1e-4);
 }

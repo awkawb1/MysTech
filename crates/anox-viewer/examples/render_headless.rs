@@ -45,12 +45,13 @@ use anox_md2::Md2Model;
 use anox_mda::MdaFile;
 use anox_viewer::{
     bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh,
-    build_model_mesh, build_model_mesh_with_mda_morphs, build_particle_batches, build_text_quads, build_textured_mesh,
-    camera_view_proj, decode_pcx_texture, decode_texture, entity_transform, find_vantage, load_ctc_skins,
-    load_map_entities, load_md2_skin, load_mda_skin, load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds,
-    place_on_floor, render_headless, render_headless_models_with_sky,
-    render_headless_models_with_sky_doors_particles_and_ui, render_headless_scene, render_headless_textured,
-    DrawGroup, LoadedTexture, ModelMesh, SceneModel, TexturedMesh, UiBatch, UiQuad,
+    build_model_mesh, build_model_meshes, build_model_meshes_with_mda_morphs, build_particle_batches,
+    build_text_quads, build_textured_mesh, camera_view_proj, decode_pcx_texture, decode_texture, entity_transform,
+    find_vantage, load_ctc_skins, load_map_entities, load_md2_skin, load_md2_skins, load_mda_skins,
+    load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
+    render_headless_models_with_sky, render_headless_models_with_sky_doors_particles_and_ui, render_headless_scene,
+    render_headless_textured, tag_attach_mat4, DrawGroup, LoadedTexture, ModelMesh, SceneModel, TexturedMesh, UiBatch,
+    UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -111,7 +112,7 @@ fn parse_place_spec(s: &str) -> (String, Vec3, f32, Option<String>, Option<usize
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_mda_mesh_and_skin(
+fn load_mda_parts(
     mda_name: &str,
     models_archive: &mut AdatArchive,
     textures_archive: Option<&mut AdatArchive>,
@@ -120,7 +121,7 @@ fn load_mda_mesh_and_skin(
     anim_t: f32,
     morph_name: Option<&str>,
     morph_weight: f32,
-) -> (ModelMesh, LoadedTexture) {
+) -> (Vec<(ModelMesh, LoadedTexture)>, Md2Model, usize) {
     let mda_bytes = models_archive
         .extract(mda_name)
         .unwrap_or_else(|e| panic!("extracting {mda_name} from MODELS.dat: {e}"));
@@ -174,16 +175,46 @@ fn load_mda_mesh_and_skin(
         })
         .unwrap_or_default();
 
-    let mesh = build_model_mesh_with_mda_morphs(&md2, &mda, resolved_frame, &morph_list);
-    let skin = load_mda_skin(&mda, None, models_archive, textures_archive)
-        .or_else(|| load_md2_skin(&md2_entry, &md2, models_archive))
-        .unwrap_or_else(LoadedTexture::white_1x1);
+    let meshes = build_model_meshes_with_mda_morphs(&md2, &mda, resolved_frame, &morph_list);
+    let mda_skins = load_mda_skins(&mda, None, models_archive, textures_archive);
+    let md2_skins = load_md2_skins(&md2_entry, &md2, models_archive);
+    let parts: Vec<(ModelMesh, LoadedTexture)> = meshes
+        .into_iter()
+        .map(|(skin_idx, mesh)| {
+            let tex = mda_skins
+                .get(skin_idx)
+                .and_then(|t| t.clone())
+                .or_else(|| {
+                    if mda_skins.len() == 1 {
+                        mda_skins[0].clone()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| md2_skins.get(&skin_idx).cloned())
+                .or_else(|| md2_skins.get(&0).cloned())
+                .unwrap_or_else(LoadedTexture::white_1x1);
+            (mesh, tex)
+        })
+        .collect();
     println!(
-        "loaded MDA {mda_name} -> {md2_entry} (frame={resolved_frame}/{}, headtri={:?}, morphs={morph_list:?})",
+        "loaded MDA {mda_name} -> {md2_entry} (frame={resolved_frame}/{}, {} skin groups, {} tags, headtri={:?}, morphs={morph_list:?})",
         md2.frames.len(),
+        parts.len(),
+        md2.tags.len(),
         mda.headtri
     );
-    (mesh, skin)
+    (parts, md2, resolved_frame)
+}
+
+fn parse_attach_spec(s: &str) -> (String, usize, String, String) {
+    let (child, rest) = s
+        .rsplit_once('@')
+        .unwrap_or_else(|| panic!("--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}"));
+    let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+    assert_eq!(parts.len(), 3, "--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}");
+    let parent_idx: usize = parts[0].parse().unwrap_or_else(|e| panic!("invalid parent_idx in {s:?}: {e}"));
+    (child.to_string(), parent_idx, parts[1].to_string(), parts[2].to_string())
 }
 
 fn parse_particle_spec(s: &str) -> (String, Vec3, f32) {
@@ -222,6 +253,7 @@ fn main() {
     let mut custom_look_at: Option<Vec3> = None;
     type PlaceSpec = (String, Vec3, f32, Option<String>, Option<usize>);
     let mut placements: Vec<PlaceSpec> = Vec::new();
+    let mut attach_specs: Vec<(String, usize, String, String)> = Vec::new();
     let mut particle_specs: Vec<(String, Vec3, f32)> = Vec::new();
     let mut hud_demo = false;
     let mut anim_name: Option<String> = None;
@@ -245,6 +277,7 @@ fn main() {
             "--eye" => custom_eye = Some(parse_csv_vec3(&args.next().expect("--eye needs x,y,z"))),
             "--look-at" => custom_look_at = Some(parse_csv_vec3(&args.next().expect("--look-at needs x,y,z"))),
             "--place" => placements.push(parse_place_spec(&args.next().expect("--place needs model@x,y,z[,yaw]"))),
+            "--attach" => attach_specs.push(parse_attach_spec(&args.next().expect("--attach needs child@parent_idx:parent_tag:child_tag"))),
             "--particle" => particle_specs.push(parse_particle_spec(&args.next().expect("--particle needs apd@x,y,z[,t]"))),
             "--hud-demo" => hud_demo = true,
             "--anim" => anim_name = Some(args.next().expect("--anim needs a sequence name")),
@@ -311,7 +344,7 @@ fn main() {
             }
         } else if model_name.to_lowercase().ends_with(".mda") {
             let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).ok();
-            let (model_mesh, skin) = load_mda_mesh_and_skin(
+            let (parts, _, _) = load_mda_parts(
                 &model_name,
                 &mut models_archive,
                 textures_archive.as_mut(),
@@ -321,41 +354,61 @@ fn main() {
                 morph_name.as_deref(),
                 morph_weight,
             );
-            let mesh = TexturedMesh {
-                vertices: model_mesh.vertices,
-                indices: model_mesh.indices.clone(),
-                groups: vec![DrawGroup {
-                    texture: Some("model".to_string()),
-                    alpha: 1.0,
-                    index_start: 0,
-                    index_count: model_mesh.indices.len() as u32,
-                }],
-                lightmap: LoadedTexture::white_1x1(),
-                face_ranges: Vec::new(),
-                doors: Vec::new(),
-            };
-            let textures = [("model".to_string(), skin)].into_iter().collect();
-            (mesh, textures)
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            let mut groups = Vec::new();
+            let mut textures = std::collections::HashMap::new();
+            for (si, (part, skin)) in parts.into_iter().enumerate() {
+                let base_v = vertices.len() as u32;
+                let index_start = indices.len() as u32;
+                vertices.extend(part.vertices);
+                indices.extend(part.indices.into_iter().map(|i| base_v + i));
+                let index_count = indices.len() as u32 - index_start;
+                let key = format!("skin_{si}");
+                textures.insert(key.clone(), skin);
+                groups.push(DrawGroup { texture: Some(key), alpha: 1.0, index_start, index_count });
+            }
+            (
+                TexturedMesh {
+                    vertices,
+                    indices,
+                    groups,
+                    lightmap: LoadedTexture::white_1x1(),
+                    face_ranges: Vec::new(),
+                    doors: Vec::new(),
+                },
+                textures,
+            )
         } else {
             let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
-            let skin = load_md2_skin(&model_name, &model, &mut models_archive)
-                .unwrap_or_else(|| panic!("{model_name}: no resolvable/decodable skin"));
-            let model_mesh = build_model_mesh(&model, frame_index.min(model.frames.len().saturating_sub(1)));
-            let mesh = TexturedMesh {
-                vertices: model_mesh.vertices,
-                indices: model_mesh.indices.clone(),
-                groups: vec![DrawGroup {
-                    texture: Some("model".to_string()),
-                    alpha: 1.0,
-                    index_start: 0,
-                    index_count: model_mesh.indices.len() as u32,
-                }],
-                lightmap: LoadedTexture::white_1x1(),
-                face_ranges: Vec::new(),
-                doors: Vec::new(),
-            };
-            let textures = [("model".to_string(), skin)].into_iter().collect();
-            (mesh, textures)
+            let skins = load_md2_skins(&model_name, &model, &mut models_archive);
+            let parts = build_model_meshes(&model, frame_index.min(model.frames.len().saturating_sub(1)));
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            let mut groups = Vec::new();
+            let mut textures = std::collections::HashMap::new();
+            for (skin_idx, part) in parts {
+                let base_v = vertices.len() as u32;
+                let index_start = indices.len() as u32;
+                vertices.extend(part.vertices);
+                indices.extend(part.indices.into_iter().map(|i| base_v + i));
+                let index_count = indices.len() as u32 - index_start;
+                let key = format!("skin_{skin_idx}");
+                let tex = skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1);
+                textures.insert(key.clone(), tex);
+                groups.push(DrawGroup { texture: Some(key), alpha: 1.0, index_start, index_count });
+            }
+            (
+                TexturedMesh {
+                    vertices,
+                    indices,
+                    groups,
+                    lightmap: LoadedTexture::white_1x1(),
+                    face_ranges: Vec::new(),
+                    doors: Vec::new(),
+                },
+                textures,
+            )
         };
 
         println!(
@@ -439,11 +492,13 @@ fn main() {
             let mut scene_models = load_map_entities(&bsp, &table, &mut models_archive, &mut textures_archive);
             println!("populated {} entity models from entity.dat ({} defs)", scene_models.len(), table.len());
 
+            // Track placed MD2/MDA models by placement index so `--attach` can glue weapons/props onto tags.
+            let mut placed_md2s: Vec<Option<(Md2Model, usize, Mat4)>> = Vec::new();
             for (pm_name, pm_pos, pm_yaw, pm_morph, pm_frame) in &placements {
                 if pm_name.to_lowercase().ends_with(".mda") {
                     let eff_morph = pm_morph.as_deref().or(morph_name.as_deref());
                     let eff_frame = pm_frame.unwrap_or(frame_index);
-                    let (part_mesh, skin) = load_mda_mesh_and_skin(
+                    let (parts, md2, resolved_frame) = load_mda_parts(
                         pm_name,
                         &mut models_archive,
                         Some(&mut textures_archive),
@@ -454,17 +509,22 @@ fn main() {
                         morph_weight,
                     );
                     let mut min_z = f32::MAX;
-                    for v in &part_mesh.vertices {
-                        min_z = min_z.min(v.position[2]);
+                    for (part_mesh, _) in &parts {
+                        for v in &part_mesh.vertices {
+                            min_z = min_z.min(v.position[2]);
+                        }
                     }
                     let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
-                    scene_models.push(SceneModel {
-                        mesh: part_mesh,
-                        texture: skin,
-                        transform: xform,
-                        tint: [1.0, 1.0, 1.0, 1.0],
-                        light_bias: [0.22, 0.22, 0.22],
-                    });
+                    for (part_mesh, skin) in parts {
+                        scene_models.push(SceneModel {
+                            mesh: part_mesh,
+                            texture: skin,
+                            transform: xform,
+                            tint: [1.0, 1.0, 1.0, 1.0],
+                            light_bias: [0.22, 0.22, 0.22],
+                        });
+                    }
+                    placed_md2s.push(Some((md2, resolved_frame, xform)));
                     println!("placed {pm_name} at {pm_pos:?} yaw={pm_yaw} morph={eff_morph:?}");
                     continue;
                 }
@@ -486,24 +546,57 @@ fn main() {
                             light_bias: [0.0; 3],
                         });
                     }
+                    placed_md2s.push(None);
                 } else {
                     let model = Md2Model::parse(&bytes).unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
-                    let skin = load_md2_skin(pm_name, &model, &mut models_archive).unwrap_or_else(LoadedTexture::white_1x1);
-                    let part_mesh = build_model_mesh(&model, frame_index.min(model.frames.len().saturating_sub(1)));
+                    let skins = load_md2_skins(pm_name, &model, &mut models_archive);
+                    let eff_frame = pm_frame.unwrap_or(frame_index).min(model.frames.len().saturating_sub(1));
+                    let parts = build_model_meshes(&model, eff_frame);
                     let mut min_z = f32::MAX;
-                    for v in &part_mesh.vertices {
-                        min_z = min_z.min(v.position[2]);
+                    for (_, part_mesh) in &parts {
+                        for v in &part_mesh.vertices {
+                            min_z = min_z.min(v.position[2]);
+                        }
                     }
                     let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
-                    scene_models.push(SceneModel {
-                        mesh: part_mesh,
-                        texture: skin,
-                        transform: xform,
-                        tint: [1.0, 1.0, 1.0, 1.0],
-                        light_bias: [0.0; 3],
-                    });
+                    for (skin_idx, part_mesh) in parts {
+                        scene_models.push(SceneModel {
+                            mesh: part_mesh,
+                            texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                            transform: xform,
+                            tint: [1.0, 1.0, 1.0, 1.0],
+                            light_bias: [0.22, 0.22, 0.22],
+                        });
+                    }
+                    placed_md2s.push(Some((model, eff_frame, xform)));
                 }
                 println!("placed {pm_name} at {pm_pos:?} yaw={pm_yaw}");
+            }
+
+            for (child_name, parent_idx, parent_tag, child_tag) in &attach_specs {
+                let (parent_md2, parent_frame, parent_xform) = placed_md2s
+                    .get(*parent_idx)
+                    .and_then(|o| o.as_ref())
+                    .unwrap_or_else(|| panic!("--attach parent_idx {parent_idx} is not a placed .md2/.mda model"));
+                let child_bytes = models_archive
+                    .extract(child_name)
+                    .unwrap_or_else(|e| panic!("extracting attached {child_name}: {e}"));
+                let child_md2 = Md2Model::parse(&child_bytes).unwrap_or_else(|e| panic!("parsing {child_name}: {e}"));
+                let local_attach = tag_attach_mat4(parent_md2, *parent_frame, parent_tag, &child_md2, 0, child_tag)
+                    .unwrap_or_else(|| panic!("cannot attach {child_name}:{child_tag} onto parent#{parent_idx}:{parent_tag} (missing or degenerate tag on frame {parent_frame})"));
+                let child_xform = *parent_xform * local_attach;
+                let child_skins = load_md2_skins(child_name, &child_md2, &mut models_archive);
+                let child_parts = build_model_meshes(&child_md2, 0);
+                for (skin_idx, part_mesh) in child_parts {
+                    scene_models.push(SceneModel {
+                        mesh: part_mesh,
+                        texture: child_skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                        transform: child_xform,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                        light_bias: [0.25, 0.25, 0.25],
+                    });
+                }
+                println!("attached {child_name} ({child_tag}) -> parent#{parent_idx} ({parent_tag})");
             }
 
             let (scene_view_proj, scene_eye, scene_target) = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
