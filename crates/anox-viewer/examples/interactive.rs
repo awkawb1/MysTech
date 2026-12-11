@@ -1097,11 +1097,83 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
 /// equipped - some real monster `battle_drop` tables grant these directly
 /// (e.g. `Small Wimpa` drops `FreezeCubist`), so no separate acquisition
 /// mechanism was needed beyond what Milestone 23 already built.
-#[derive(Default, Clone)]
+/// `active_party` (Milestone 26) names the 3 of 7 real `OBJECTS.dat ::
+/// playerparty.gdb` members (`PARTY_ROSTER`) currently fielded in battle,
+/// swappable live via the Fatima **Party** tab's `[ENTER]` instead of being
+/// hardcoded to Boots/Stiletto/Grumpos.
+#[derive(Clone)]
 struct PartyInventory {
     credits: u32,
     items: std::collections::BTreeMap<String, u32>,
     equipped_mystech: Option<String>,
+    active_party: [String; 3],
+}
+
+impl Default for PartyInventory {
+    fn default() -> Self {
+        PartyInventory {
+            credits: 0,
+            items: Default::default(),
+            equipped_mystech: None,
+            active_party: ["BOOTS".to_string(), "STILETTO".to_string(), "GRUMPOS".to_string()],
+        }
+    }
+}
+
+/// Swaps `name` into `inventory.active_party` (Milestone 26), replacing the
+/// oldest of the 3 currently-fielded slots (FIFO), if `name` isn't already
+/// active. Returns whether a swap actually happened. Shared between the
+/// Fatima **Party** tab's `[ENTER]` interaction and `--progress-demo`'s
+/// scripted verification, rather than two parallel implementations.
+fn swap_in_party_member(inventory: &mut PartyInventory, name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+        return false;
+    }
+    let old = inventory.active_party.clone();
+    inventory.active_party = [name, old[0].clone(), old[1].clone()];
+    true
+}
+
+/// Live "what quest is the player actually working on" tracker (Milestone
+/// 26), layered over the real 73 root `#quest` entries (`type == "quest"`,
+/// excluding the 137 `sub_quest` children) from `OBJECTS.dat :: quest.gdb`.
+/// Real retail quest activation/completion is driven by `add_quest`/
+/// `complete_quest` calls embedded in `.ape` dialogue scripts - binary data
+/// `anox-ape` investigated and was never able to decode (see `MEMORY.md`'s
+/// "Open / unverified" entry on its undecoded ~48-byte sub-record) - so
+/// there is no reverse-engineered trigger linking a specific NPC
+/// conversation or map to a specific quest. This tracker instead advances
+/// through the real quest catalog, in its real file order, using concrete
+/// actions this codebase already observes directly: entering a map, or
+/// winning a battle, grants the next quest in catalog order whenever
+/// nothing is currently active, and winning a battle also completes
+/// whichever quest was active beforehand. A documented reimplementation
+/// choice, not reverse-engineered retail behavior - the same way Milestone
+/// 22 documented its monster-to-`.bed` assignment.
+#[derive(Default, Clone)]
+struct QuestLog {
+    current: Option<String>,
+    completed: Vec<String>,
+    cursor: usize,
+}
+
+impl QuestLog {
+    fn on_map_entered(&mut self, roots: &[String]) {
+        if self.current.is_none() {
+            if let Some(q) = roots.get(self.cursor) {
+                self.current = Some(q.clone());
+                self.cursor += 1;
+            }
+        }
+    }
+
+    fn on_battle_victory(&mut self, roots: &[String]) {
+        if let Some(q) = self.current.take() {
+            self.completed.push(q);
+        }
+        self.on_map_entered(roots);
+    }
 }
 
 /// Minimal seeded PRNG for battle loot rolls (`DropEntry::Money` ranges and
@@ -1180,11 +1252,12 @@ struct SaveGame {
     vertical_vel: f32,
     populate: bool,
     inventory: PartyInventory,
+    quest_log: QuestLog,
 }
 
 fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     let mut contents = format!(
-        "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\ncredits={}\n",
+        "map={}\nx={}\ny={}\nz={}\nyaw={}\npitch={}\nvz={}\npopulate={}\ncredits={}\nparty={}\n",
         save.map_name,
         save.eye.x,
         save.eye.y,
@@ -1194,12 +1267,19 @@ fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
         save.vertical_vel,
         save.populate as u8,
         save.inventory.credits,
+        save.inventory.active_party.join(";"),
     );
     for (name, qty) in &save.inventory.items {
         contents.push_str(&format!("item={name}|{qty}\n"));
     }
     if let Some(ref equipped) = save.inventory.equipped_mystech {
         contents.push_str(&format!("equipped={equipped}\n"));
+    }
+    if let Some(ref current) = save.quest_log.current {
+        contents.push_str(&format!("quest_current={current}\n"));
+    }
+    for name in &save.quest_log.completed {
+        contents.push_str(&format!("quest_done={name}\n"));
     }
     std::fs::write(path, contents)
 }
@@ -1211,6 +1291,7 @@ fn load_game(path: &str) -> Option<SaveGame> {
     let (mut yaw, mut pitch, mut vz) = (0f32, 0f32, 0f32);
     let mut populate = false;
     let mut inventory = PartyInventory::default();
+    let mut quest_log = QuestLog::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
@@ -1223,6 +1304,12 @@ fn load_game(path: &str) -> Option<SaveGame> {
             "vz" => vz = value.parse().unwrap_or(0.0),
             "populate" => populate = value.trim() == "1",
             "credits" => inventory.credits = value.parse().unwrap_or(0),
+            "party" => {
+                let names: Vec<String> = value.split(';').map(str::to_string).collect();
+                if let Ok(arr) = <[String; 3]>::try_from(names) {
+                    inventory.active_party = arr;
+                }
+            }
             "item" => {
                 if let Some((name, qty)) = value.rsplit_once('|') {
                     if let Ok(qty) = qty.parse::<u32>() {
@@ -1231,10 +1318,13 @@ fn load_game(path: &str) -> Option<SaveGame> {
                 }
             }
             "equipped" => inventory.equipped_mystech = Some(value.to_string()),
+            "quest_current" => quest_log.current = Some(value.to_string()),
+            "quest_done" => quest_log.completed.push(value.to_string()),
             _ => {}
         }
     }
-    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate, inventory })
+    quest_log.cursor = quest_log.completed.len() + quest_log.current.is_some() as usize;
+    Some(SaveGame { map_name: map_name?, eye: Vec3::new(x?, y?, z?), yaw, pitch, vertical_vel: vz, populate, inventory, quest_log })
 }
 
 /// Looks up a map's `info_player_start` by `targetname` (the destination
@@ -1263,6 +1353,7 @@ fn main() {
     let mut loot_demo = false;
     let mut mystech_demo = false;
     let mut intro_demo = false;
+    let mut progress_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1272,6 +1363,7 @@ fn main() {
     let mut audio_demo = false;
     let mut noclip = false;
     let mut load_path: Option<String> = None;
+    let mut party_override: Option<String> = None;
     let mut out_dir = ".".to_string();
 
     let mut args = std::env::args().skip(1);
@@ -1287,6 +1379,7 @@ fn main() {
             "--loot-demo" => loot_demo = true,
             "--mystech-demo" => mystech_demo = true,
             "--intro-demo" => intro_demo = true,
+            "--progress-demo" => progress_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1296,6 +1389,7 @@ fn main() {
             "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
             "--load" => load_path = Some(args.next().expect("--load needs a save file path")),
+            "--party" => party_override = Some(args.next().expect("--party needs Name1,Name2,Name3 from PARTY_ROSTER")),
             "--out-dir" => out_dir = args.next().expect("--out-dir needs a path"),
             other => panic!("unknown argument: {other}"),
         }
@@ -1304,8 +1398,8 @@ fn main() {
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
     let map_name =
-        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo || intro_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo || intro_demo {
+        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo || intro_demo || progress_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo || intro_demo || progress_demo {
         populate = true;
     }
 
@@ -1318,11 +1412,23 @@ fn main() {
         populate = sg.populate;
     }
 
+    // `--party Name1,Name2,Name3` (Milestone 26) overrides the default
+    // Boots/Stiletto/Grumpos trio for standalone `--battle` and fresh (non-
+    // `--load`) walking-mode sessions, letting any of the 7 real
+    // `PARTY_ROSTER` members be exercised without needing the live Fatima
+    // Party tab `[ENTER]` swap interaction.
+    let active_party: [String; 3] = party_override
+        .map(|s| {
+            let names: Vec<String> = s.split(',').map(|n| n.trim().to_ascii_uppercase()).collect();
+            <[String; 3]>::try_from(names).unwrap_or_else(|v| panic!("--party needs exactly 3 comma-separated names, got {}", v.len()))
+        })
+        .unwrap_or_else(|| PartyInventory::default().active_party);
+
     let mut scene = load_scene(&data_dir, &map_name, populate);
     let hud = HudAssets::load(&data_dir);
     let battle_state = if is_battle {
         let bed_name = battle_bed.unwrap_or_else(|| "bricksd\\bricksd1\\bricksd1.bed".to_string());
-        Some(load_battle_state(&data_dir, &bed_name, &mut scene))
+        Some(load_battle_state(&data_dir, &bed_name, &mut scene, &active_party))
     } else {
         None
     };
@@ -1374,12 +1480,14 @@ fn main() {
         run_mystech_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if intro_demo {
         run_intro_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+    } else if progress_demo {
+        run_progress_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
         run_noclip(scene, renderer, window, event_loop);
     } else {
-        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate, pending_load);
+        run_walking(scene, hud, renderer, window, event_loop, data_dir, populate, pending_load, active_party);
     }
 }
 
@@ -1677,6 +1785,7 @@ fn run_save_demo(
                             vertical_vel: 0.0,
                             populate,
                             inventory: PartyInventory::default(),
+                            quest_log: QuestLog::default(),
                         };
                         save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
                         println!("save-demo: wrote {SAVE_PATH}");
@@ -2233,6 +2342,7 @@ fn run_walking(
     data_dir: String,
     populate: bool,
     initial_load: Option<SaveGame>,
+    active_party: [String; 3],
 ) {
     let mut eye = if let Some(sg) = &initial_load {
         sg.eye
@@ -2243,7 +2353,8 @@ fn run_walking(
     let mut vertical_vel = initial_load.as_ref().map(|s| s.vertical_vel).unwrap_or(0.0);
     let mut yaw = initial_load.as_ref().map(|s| s.yaw).unwrap_or(0.0);
     let mut pitch = initial_load.as_ref().map(|s| s.pitch).unwrap_or(0.0);
-    let mut inventory = initial_load.as_ref().map(|s| s.inventory.clone()).unwrap_or_default();
+    let mut inventory = initial_load.as_ref().map(|s| s.inventory.clone()).unwrap_or_else(|| PartyInventory { active_party, ..Default::default() });
+    let mut quest_log = initial_load.as_ref().map(|s| s.quest_log.clone()).unwrap_or_default();
     let mut loot_rng = LootRng::seeded();
     if initial_load.is_some() {
         println!("loaded game from {SAVE_PATH}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
@@ -2260,6 +2371,7 @@ fn run_walking(
     println!("audio: started live mixer backend={}", audio.backend_name());
 
     let menu_data = load_fatima_menu(&data_dir);
+    quest_log.on_map_entered(&menu_data.root_quest_names);
     let mut menu_open = false;
     let mut menu_state = FatimaMenuState::default();
     type UiStateKey = (Option<usize>, Option<(usize, usize)>, Option<(usize, usize)>, (u32, u32));
@@ -2377,6 +2489,16 @@ fn run_walking(
                             KeyCode::ArrowRight | KeyCode::KeyD => menu_state.set_tab((menu_state.tab + 1) % 5),
                             KeyCode::ArrowUp | KeyCode::KeyW => menu_state.move_sel(-1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
                             KeyCode::ArrowDown | KeyCode::KeyS => menu_state.move_sel(1, fatima_tab_len(&menu_data, &inventory, menu_state.tab)),
+                            KeyCode::Enter if !repeat && menu_state.tab == 0 => {
+                                if let Some(entry) = menu_data.tabs[0].get(menu_state.selected) {
+                                    let name = entry.title.clone();
+                                    if swap_in_party_member(&mut inventory, &name) {
+                                        println!("party: swapped in {}, active party now {:?}", name.to_ascii_uppercase(), inventory.active_party);
+                                    } else {
+                                        println!("party: {} is already active", name.to_ascii_uppercase());
+                                    }
+                                }
+                            }
                             KeyCode::Enter if !repeat && menu_state.tab == 2 => {
                                 if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
                                     if inventory.items.contains_key(&entry.title) {
@@ -2422,8 +2544,16 @@ fn run_walking(
                         }
                     }
                     KeyCode::F5 if pressed && !repeat => {
-                        let save =
-                            SaveGame { map_name: scene.map_name.clone(), eye, yaw, pitch, vertical_vel, populate, inventory: inventory.clone() };
+                        let save = SaveGame {
+                            map_name: scene.map_name.clone(),
+                            eye,
+                            yaw,
+                            pitch,
+                            vertical_vel,
+                            populate,
+                            inventory: inventory.clone(),
+                            quest_log: quest_log.clone(),
+                        };
                         match save_game(SAVE_PATH, &save) {
                             Ok(()) => println!(
                                 "saved game to {SAVE_PATH}: map={}, eye={eye:?}, credits={}",
@@ -2455,6 +2585,7 @@ fn run_walking(
                             pitch = save.pitch;
                             vertical_vel = save.vertical_vel;
                             inventory = save.inventory;
+                            quest_log = save.quest_log;
                             active_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, (0, 0));
@@ -2500,6 +2631,11 @@ fn run_walking(
                                         "battle: rewards: {credits} credits ({} total), items: {items:?}",
                                         inventory.credits
                                     );
+                                }
+                                let prev_quest = quest_log.current.clone();
+                                quest_log.on_battle_victory(&menu_data.root_quest_names);
+                                if let Some(done) = prev_quest {
+                                    println!("quest: completed {done:?}, now active: {:?}", quest_log.current);
                                 }
                             }
                             let timer = battle_end_timer.get_or_insert(0.0);
@@ -2605,6 +2741,7 @@ fn run_walking(
                                 .expect("create live renderer for new map"),
                             );
                             scene = new_scene;
+                            quest_log.on_map_entered(&menu_data.root_quest_names);
                             if let Some(script_name) = scene.intro_script.clone() {
                                 let (state, voices, pre_count) =
                                     start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
@@ -2636,7 +2773,7 @@ fn run_walking(
                             println!("walking: encountered {} near {:?} -> battle {bed_name}", trig.classname, trig.origin);
                             monster_defeated.insert(i);
                             pre_battle_model_count = scene.models.len();
-                            let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                            let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
                             bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                             drop(renderer.take());
                             renderer = Some(
@@ -2671,7 +2808,7 @@ fn run_walking(
                         if ui_key != last_ui_key {
                             let (w, h) = renderer.as_ref().unwrap().size();
                             let ui = if menu_open {
-                                build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, w, h)
+                                build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, w, h)
                             } else if let Some((npc_i, line_i)) = active_dialogue {
                                 if let Some(npc) = scene.npcs.get(npc_i) {
                                     let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
@@ -3104,7 +3241,47 @@ fn find_battle_camera(bsp: &BspFile, party_center: Vec3, enemy_center: Vec3, man
     (fallback_eye, arena_center)
 }
 
-fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> BattleState {
+struct PartyMemberSpec {
+    name: &'static str,
+    classname: &'static str,
+    ctc_path: Option<&'static str>,
+    max_hp: i32,
+    max_energy: i32,
+    speed: f32,
+    melee_dmg: i32,
+}
+
+/// All 7 real playable party members from `OBJECTS.dat :: playerparty.gdb`
+/// (`anox-gdb`'s `#npc` kind - confirmed exactly 7: Boots, Stiletto,
+/// Grumpos, Rho, Paco, PAL, Democratus), used by `load_battle_state` to
+/// resolve whichever 3 are in `PartyInventory::active_party` (Milestone 26)
+/// instead of the original hardcoded Boots/Stiletto/Grumpos trio. `ctc_path`
+/// is a real dedicated skeletal battle model confirmed present in
+/// `MODELS.dat` for 5 of the 7 (Boots/Stiletto/Grumpos/Rho/Paco); PAL and
+/// Democratus have no such file (searched all 140 real `.ctc` entries), so
+/// they fall back to their `entity.dat`-resolved `.md2` via
+/// `append_entity_combatant` - the same path enemy monsters already use -
+/// rendering as a static (non-skeletally-posed) battle model rather than a
+/// fabricated one. Combat stats (hp/energy/speed/damage) are invented
+/// balance numbers, same as the original Boots/Stiletto/Grumpos trio always
+/// was - no real retail combat formula was ever reverse-engineered for
+/// party members (only `#monster` stats come from real `OBJECTS.dat`
+/// fields).
+const PARTY_ROSTER: [PartyMemberSpec; 7] = [
+    PartyMemberSpec { name: "BOOTS", classname: "character_boots", ctc_path: Some("grumpos\\boots.ctc"), max_hp: 130, max_energy: 80, speed: 0.34, melee_dmg: 24 },
+    PartyMemberSpec { name: "STILETTO", classname: "character_stiletto", ctc_path: Some("stiletto\\stiletto.ctc"), max_hp: 115, max_energy: 95, speed: 0.38, melee_dmg: 28 },
+    PartyMemberSpec { name: "GRUMPOS", classname: "character_grumpos", ctc_path: Some("grumpos\\grumpos.ctc"), max_hp: 145, max_energy: 70, speed: 0.29, melee_dmg: 22 },
+    PartyMemberSpec { name: "RHO", classname: "character_rho", ctc_path: Some("rho\\rho.ctc"), max_hp: 100, max_energy: 110, speed: 0.31, melee_dmg: 16 },
+    PartyMemberSpec { name: "PACO", classname: "character_paco", ctc_path: Some("paco\\paco.ctc"), max_hp: 150, max_energy: 60, speed: 0.33, melee_dmg: 30 },
+    PartyMemberSpec { name: "PAL", classname: "character_pal", ctc_path: None, max_hp: 90, max_energy: 120, speed: 0.36, melee_dmg: 18 },
+    PartyMemberSpec { name: "DEMOCRATUS", classname: "character_democratus", ctc_path: None, max_hp: 160, max_energy: 50, speed: 0.25, melee_dmg: 26 },
+];
+
+fn party_member_spec(name: &str) -> &'static PartyMemberSpec {
+    PARTY_ROSTER.iter().find(|p| p.name.eq_ignore_ascii_case(name)).unwrap_or(&PARTY_ROSTER[0])
+}
+
+fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene, active_party: &[String; 3]) -> BattleState {
     let mut battle_archive =
         AdatArchive::open(format!("{data_dir}/BATTLE.dat")).unwrap_or_else(|e| panic!("opening BATTLE.dat: {e}"));
     let bed_entry = battle_archive
@@ -3176,34 +3353,39 @@ fn load_battle_state(data_dir: &str, bed_name: &str, scene: &mut Scene) -> Battl
 
     let mut combatants = Vec::new();
 
-    // 1) Party members (skinned .ctc models on start1..start3 facing the enemies).
-    let party_specs = [
-        ("BOOTS", "grumpos\\boots.ctc", 130, 80, 0.34f32, 24),
-        ("STILETTO", "stiletto\\stiletto.ctc", 115, 95, 0.38, 28),
-        ("GRUMPOS", "grumpos\\grumpos.ctc", 145, 70, 0.29, 22),
-    ];
-    for (i, &(name, ctc_path, max_hp, max_energy, speed, melee_dmg)) in party_specs.iter().enumerate() {
+    // 1) Party members (Milestone 26: whichever 3 of the 7 real playerparty.gdb
+    // members are in `active_party`, not hardcoded Boots/Stiletto/Grumpos -
+    // skinned .ctc models where a dedicated battle model exists, static .md2
+    // fallback otherwise, on start1..start3 facing the enemies).
+    for (i, member_name) in active_party.iter().enumerate() {
         let Some(node) = start_nodes.get(i) else {
             continue;
         };
+        let spec = party_member_spec(member_name);
         let origin = Vec3::from(node.origin);
         let yaw_deg = yaw_toward(origin, enemy_center);
-        // Skinned `.ctc` meshes face +Y in local space (unlike Quake/MD2's +X), so
-        // subtract 90° so `yaw_deg` aims their front directly at the enemy team.
-        let model_yaw_offset = -90.0;
-        let (model_indices, base_z_offset) =
-            append_ctc_combatant(&mut models_archive, ctc_path, origin, yaw_deg + model_yaw_offset, &mut scene.models)
+        let (model_indices, base_z_offset, model_yaw_offset) = if let Some(ctc_path) = spec.ctc_path {
+            // Skinned `.ctc` meshes face +Y in local space (unlike Quake/MD2's
+            // +X), so subtract 90° so `yaw_deg` aims their front at the enemy team.
+            let model_yaw_offset = -90.0;
+            let (indices, z) = append_ctc_combatant(&mut models_archive, ctc_path, origin, yaw_deg + model_yaw_offset, &mut scene.models)
                 .unwrap_or((Vec::new(), 0.0));
+            (indices, z, model_yaw_offset)
+        } else {
+            let (indices, z) = append_entity_combatant(&mut models_archive, &entity_table, spec.classname, origin, yaw_deg, &mut scene.models)
+                .unwrap_or((Vec::new(), 0.0));
+            (indices, z, 0.0)
+        };
         combatants.push(BattleCombatant {
-            name: name.to_string(),
+            name: spec.name.to_string(),
             is_party: true,
-            hp: max_hp,
-            max_hp,
-            energy: max_energy,
-            max_energy,
-            atb: 0.45 + 0.25 * (2 - i) as f32, // Boots starts closest to ready!
-            atb_speed: speed,
-            melee_dmg,
+            hp: spec.max_hp,
+            max_hp: spec.max_hp,
+            energy: spec.max_energy,
+            max_energy: spec.max_energy,
+            atb: 0.45 + 0.25 * (2 - i) as f32, // Whoever's first starts closest to ready!
+            atb_speed: spec.speed,
+            melee_dmg: spec.melee_dmg,
             range_dmg: 40,
             pos_uid: node.uid,
             origin,
@@ -4187,7 +4369,8 @@ fn run_encounter_demo(
                             if dist < MONSTER_TRIGGER_RADIUS {
                                 println!("encounter-demo: crossed MONSTER_TRIGGER_RADIUS at distance={dist:.1}, starting battle");
                                 pre_battle_model_count = scene.models.len();
-                                let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+                                let default_party = PartyInventory::default().active_party;
+                                let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &default_party);
                                 for c in bstate.combatants.iter_mut().filter(|c| !c.is_party) {
                                     c.hp = 1;
                                 }
@@ -4420,7 +4603,8 @@ fn run_loot_demo(
     let menu_data = load_fatima_menu(&data_dir);
 
     let bed_name = "bricksd\\bricksd1\\bricksd1.bed".to_string();
-    let bstate = load_battle_state(&data_dir, &bed_name, &mut scene);
+    let default_party = PartyInventory::default().active_party;
+    let bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &default_party);
     assert!(
         bstate.combatants.iter().filter(|c| !c.is_party).all(|c| !c.battle_drop.is_empty()),
         "expected every enemy in {bed_name} to carry a real OBJECTS.dat battle_drop table"
@@ -4440,6 +4624,7 @@ fn run_loot_demo(
         vertical_vel: 0.0,
         populate: true,
         inventory: inventory.clone(),
+        quest_log: QuestLog::default(),
     };
     save_game(SAVE_PATH, &save).unwrap_or_else(|e| panic!("writing {SAVE_PATH}: {e}"));
     let loaded = load_game(SAVE_PATH).expect("save file should exist and parse right after writing it");
@@ -4473,7 +4658,7 @@ fn run_loot_demo(
                 renderer.as_mut().unwrap().resize(size.width, size.height);
             }
             if let Event::AboutToWait = event {
-                let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, WIDTH, HEIGHT);
+                let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &QuestLog::default(), &menu_state, WIDTH, HEIGHT);
                 renderer.as_mut().unwrap().set_ui(&ui);
                 let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
@@ -4559,7 +4744,8 @@ fn run_mystech_demo(
         menu_state.move_sel(idx as isize, menu_data.tabs[2].len());
     }
 
-    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene);
+    let default_party = PartyInventory::default().active_party;
+    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene, &default_party);
     bstate.equipped_mystech = Some(equipped);
 
     let mut renderer = Some(renderer);
@@ -4577,7 +4763,7 @@ fn run_mystech_demo(
             if let Event::AboutToWait = event {
                 match phase {
                     0 => {
-                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &menu_state, WIDTH, HEIGHT);
+                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &QuestLog::default(), &menu_state, WIDTH, HEIGHT);
                         renderer.as_mut().unwrap().set_ui(&ui);
                         let eye = bstate.cam_base_eye;
                         let view_proj =
@@ -4667,6 +4853,189 @@ fn run_mystech_demo(
                             return;
                         }
                         battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                    }
+                    _ => {}
+                }
+                window.request_redraw();
+            }
+        })
+        .expect("event loop");
+}
+
+// ---------------------------------------------------------------------
+// Milestone 26: Active-Party Swapping & Live Quest Tracking (`--progress-demo`)
+// ---------------------------------------------------------------------
+
+/// Scripted verification (`--progress-demo`) for Milestone 26's two real
+/// party/quest state-tracking additions: active-party swapping
+/// (`PartyInventory::active_party`, `swap_in_party_member`,
+/// `PARTY_ROSTER`/`party_member_spec`) and the live `QuestLog` tracker.
+/// Swaps Dr. Rho Bowman into the default Boots/Stiletto/Grumpos trio (real
+/// `OBJECTS.dat :: playerparty.gdb` data, dedicated `rho\rho.ctc` battle
+/// model) via the exact same `swap_in_party_member` helper the Fatima Party
+/// tab's `[ENTER]` uses, confirms he's actually rendered in battle (not
+/// just recorded in inventory state), and drives `QuestLog` through a real
+/// map entry + battle victory to confirm it advances the real 73-entry root
+/// quest catalog. Screenshots the Fatima Party tab mid-swap, the live
+/// battle with Rho fighting, and the Fatima Quests tab after the win
+/// (`26-*.png`).
+fn run_progress_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let menu_data = load_fatima_menu(&data_dir);
+    assert!(menu_data.root_quest_names.len() > 10, "expected a real root quest catalog, got {}", menu_data.root_quest_names.len());
+
+    let mut inventory = PartyInventory::default();
+    let swapped = swap_in_party_member(&mut inventory, "Rho");
+    assert!(swapped, "Rho should swap into the default Boots/Stiletto/Grumpos party");
+    assert!(inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case("RHO")), "Rho should now be active");
+    assert!(!inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case("GRUMPOS")), "Grumpos should have been dropped (oldest slot)");
+    println!("progress-demo: swapped party to {:?}", inventory.active_party);
+
+    let mut quest_log = QuestLog::default();
+    quest_log.on_map_entered(&menu_data.root_quest_names);
+    let first_quest = quest_log.current.clone().expect("entering a map should grant the first root quest");
+    println!("progress-demo: entering a map granted quest {first_quest:?}");
+
+    let mut menu_state = FatimaMenuState::default();
+    menu_state.set_tab(0);
+    if let Some(idx) = menu_data.tabs[0].iter().position(|e| e.title.eq_ignore_ascii_case("RHO")) {
+        menu_state.move_sel(idx as isize, menu_data.tabs[0].len());
+    }
+
+    let mut bstate = load_battle_state(&data_dir, "bricksd\\bricksd1\\bricksd1.bed", &mut scene, &inventory.active_party);
+    let rho = bstate.combatants.iter().find(|c| c.name.eq_ignore_ascii_case("RHO")).expect("RHO should be a real battle combatant");
+    assert!(!rho.model_indices.is_empty(), "RHO should render via his real rho\\rho.ctc battle model, not an empty fallback");
+    println!("progress-demo: RHO fielded in battle with {} model parts", rho.model_indices.len());
+    for c in bstate.combatants.iter_mut().filter(|c| !c.is_party) {
+        c.hp = 1;
+    }
+
+    let mut renderer = Some(renderer);
+    let mut phase = 0u32;
+    let mut battle_elapsed = 0.0f32;
+    let mut battle_ui_dirty = true;
+    let mut battle_last_size = (0u32, 0u32);
+    let mut battle_end_timer = 0.0f32;
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                match phase {
+                    0 => {
+                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, WIDTH, HEIGHT);
+                        renderer.as_mut().unwrap().set_ui(&ui);
+                        let eye = bstate.cam_base_eye;
+                        let view_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0)
+                            * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
+                        let d_xforms = door_transforms(&scene.doors);
+                        if let Err(e) = renderer.as_mut().unwrap().render_with_doors(view_proj, eye, None, &d_xforms) {
+                            eprintln!("render error: {e}");
+                        }
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d_xforms,
+                            &[],
+                            &ui,
+                            view_proj,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/26-party-swapped.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("progress-demo: wrote {path}");
+                        phase = 1;
+                    }
+                    1 => {
+                        let outcome = battle_advance(&mut bstate, VIRTUAL_DT, &mut battle_elapsed, &mut battle_ui_dirty);
+                        if let Some(hi) = bstate.active_hero {
+                            execute_hero_action(&mut bstate, hi, 2);
+                            battle_ui_dirty = true;
+                        }
+                        let frame = battle_render(
+                            &mut scene,
+                            &mut bstate,
+                            renderer.as_mut().unwrap(),
+                            &hud,
+                            &window,
+                            VIRTUAL_DT,
+                            battle_elapsed,
+                            &mut battle_ui_dirty,
+                            &mut battle_last_size,
+                        );
+                        if outcome == BattleOutcome::Victory {
+                            battle_end_timer += VIRTUAL_DT;
+                            if battle_end_timer >= 0.4 {
+                                let shot_ui = build_battle_ui(&hud, &bstate, WIDTH, HEIGHT);
+                                let shot_proj = Mat4::perspective_rh(62f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                                let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, bstate.cam_target, Vec3::Z);
+                                let img = render_headless_models_with_sky_doors_particles_and_ui(
+                                    &scene.map_mesh,
+                                    &scene.map_textures,
+                                    &scene.models,
+                                    scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                                    &frame.d_xforms,
+                                    &frame.particle_batches,
+                                    &shot_ui,
+                                    shot_vp,
+                                    WIDTH,
+                                    HEIGHT,
+                                );
+                                let path = format!("{out_dir}/26-party-battle.png");
+                                image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                                    .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                                println!("progress-demo: wrote {path}");
+
+                                quest_log.on_battle_victory(&menu_data.root_quest_names);
+                                assert!(quest_log.completed.contains(&first_quest), "winning a battle should complete the previously-active quest");
+                                let second_quest = quest_log.current.clone().expect("a new quest should be granted right after completing one");
+                                assert_ne!(second_quest, first_quest, "the newly active quest should differ from the completed one");
+                                println!("progress-demo: battle victory completed {first_quest:?}, now active: {second_quest:?}");
+                                phase = 2;
+                            }
+                        }
+                    }
+                    2 => {
+                        menu_state.set_tab(1);
+                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, WIDTH, HEIGHT);
+                        let eye = bstate.cam_base_eye;
+                        let view_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0)
+                            * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
+                        let d_xforms = door_transforms(&scene.doors);
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d_xforms,
+                            &[],
+                            &ui,
+                            view_proj,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/26-quest-progress.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!("progress-demo: wrote {path}; PASS");
+                        elwt.exit();
+                        return;
                     }
                     _ => {}
                 }
@@ -5381,6 +5750,11 @@ struct FatimaEntry {
 
 struct FatimaMenuData {
     tabs: [Vec<FatimaEntry>; 5],
+    /// The 73 real root `#quest` entries (`type == "quest"`, excluding the
+    /// 137 `sub_quest` children), in real `quest.gdb` file order - what
+    /// `QuestLog` (Milestone 26) advances through on map entry/battle
+    /// victory.
+    root_quest_names: Vec<String>,
 }
 
 impl FatimaMenuData {
@@ -5428,6 +5802,7 @@ fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     let mut mystech = Vec::new();
     let mut items = Vec::new();
     let mut glossary = Vec::new();
+    let mut root_quest_names = Vec::new();
 
     if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
         let mut gdb = GdbDatabase::new();
@@ -5463,6 +5838,7 @@ fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
                 body: desc.to_string(),
             });
         }
+        root_quest_names = gdb.by_type("quest").map(|o| o.name.clone()).collect();
 
         for o in gdb.mystech() {
             let ty = o.object_type().unwrap_or("mystech");
@@ -5527,7 +5903,7 @@ fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
         glossary.len()
     );
 
-    FatimaMenuData { tabs: [party, quests, mystech, items, glossary] }
+    FatimaMenuData { tabs: [party, quests, mystech, items, glossary], root_quest_names }
 }
 
 /// Builds the Fatima **Items** tab's live entry list from the player's
@@ -5566,10 +5942,12 @@ fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_fatima_menu_ui(
     hud: &HudAssets,
     data: &FatimaMenuData,
     inventory: &PartyInventory,
+    quest_log: &QuestLog,
     state: &FatimaMenuState,
     width: u32,
     height: u32,
@@ -5712,8 +6090,26 @@ fn build_fatima_menu_ui(
             let prefix = if abs_i == state.selected { "> " } else { "  " };
             // MysTech tab (Milestone 24): mark devices the player actually owns/
             // has equipped, distinguishing real player state from the full
-            // static 56-device catalog this tab still browses.
-            let suffix = if state.tab == 2 {
+            // static 56-device catalog this tab still browses. Party tab and
+            // Quests tab (Milestone 26) similarly overlay live player state -
+            // which 3 of 7 real members are actually fielded in battle, and
+            // which real root quest is active/done (`QuestLog`) - onto their
+            // own otherwise-static catalogs.
+            let suffix = if state.tab == 0 {
+                if inventory.active_party.iter().any(|p| p.eq_ignore_ascii_case(&entry.title)) {
+                    " [ACTIVE]"
+                } else {
+                    ""
+                }
+            } else if state.tab == 1 {
+                if quest_log.current.as_deref() == Some(entry.title.as_str()) {
+                    " [ACTIVE]"
+                } else if quest_log.completed.iter().any(|q| q == &entry.title) {
+                    " [DONE]"
+                } else {
+                    ""
+                }
+            } else if state.tab == 2 {
                 if inventory.equipped_mystech.as_deref() == Some(entry.title.as_str()) {
                     " [EQUIPPED]"
                 } else if inventory.items.contains_key(&entry.title) {
@@ -5771,10 +6167,10 @@ fn build_fatima_menu_ui(
             ));
         }
 
-        let footer = if state.tab == 2 {
-            "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] EQUIP OWNED    [TAB / ESC] RESUME"
-        } else {
-            "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME"
+        let footer = match state.tab {
+            0 => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] SWAP INTO PARTY    [TAB / ESC] RESUME",
+            2 => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] EQUIP OWNED    [TAB / ESC] RESUME",
+            _ => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME",
         };
         tq.extend(build_text_quads(footer, mx + 20.0, my + mh - 28.0, 15.5, 15.5, 11.0, 18.0, mw - 40.0, gold, grid));
         batches.push(UiBatch { texture: font_tex.clone(), quads: tq });
@@ -5824,7 +6220,7 @@ fn run_menu_demo(
                 ticks += 1;
                 let cur_size = renderer.size();
                 if cur_size != last_size {
-                    let ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &state, cur_size.0, cur_size.1);
+                    let ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &QuestLog::default(), &state, cur_size.0, cur_size.1);
                     renderer.set_ui(&ui);
                     last_size = cur_size;
                 }
@@ -5846,7 +6242,7 @@ fn run_menu_demo(
                 }
 
                 if !saved && ticks >= 4 {
-                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &state, WIDTH, HEIGHT);
+                    let shot_ui = build_fatima_menu_ui(&hud, &menu_data, &PartyInventory::default(), &QuestLog::default(), &state, WIDTH, HEIGHT);
                     let shot_proj = Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
                     let shot_vp = shot_proj * view;
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
