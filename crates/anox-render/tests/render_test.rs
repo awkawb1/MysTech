@@ -12,7 +12,7 @@ use anox_render::{
     try_render_headless_models, try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors,
     try_render_headless_models_with_sky_doors_and_particles,
     try_render_headless_models_with_sky_doors_particles_and_ui, try_render_headless_scene,
-    try_render_headless_textured, update_doors, DoorKind, DoorMesh, DoorPhase, DoorState, DrawGroup, LoadedTexture,
+    try_render_headless_textured, update_doors, fire_door_target, DoorKind, DoorMesh, DoorPhase, DoorState, DrawGroup, LoadedTexture,
     SceneModel, Skybox, TexturedMesh, TexturedVertex, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
@@ -401,6 +401,8 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             model_idx: 1,
             head_node: 10,
             team: Some("airlock".to_string()),
+            targetname: None,
+            extern_open: false,
             base_offset: Vec3::ZERO,
             closed_mins: Vec3::new(0.0, 0.0, 0.0),
             closed_maxs: Vec3::new(16.0, 64.0, 96.0),
@@ -415,6 +417,8 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             model_idx: 2,
             head_node: 20,
             team: Some("airlock".to_string()),
+            targetname: None,
+            extern_open: false,
             base_offset: Vec3::ZERO,
             closed_mins: Vec3::new(0.0, 64.0, 0.0),
             closed_maxs: Vec3::new(16.0, 128.0, 96.0),
@@ -429,6 +433,8 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             model_idx: 3,
             head_node: 30,
             team: None,
+            targetname: None,
+            extern_open: false,
             base_offset: Vec3::new(500.0, 0.0, 0.0),
             closed_mins: Vec3::new(500.0, 0.0, 0.0),
             closed_maxs: Vec3::new(516.0, 64.0, 96.0),
@@ -492,6 +498,46 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
     }
     assert_eq!(doors[2].phase, DoorPhase::Open);
     assert!(doors[2].current_collision_offset().is_none(), "open rotating door should allow passage");
+}
+
+#[test]
+fn fire_door_target_toggles_named_door_open_from_any_distance() {
+    let p_mins = Vec3::new(-16.0, -16.0, -40.0);
+    let p_maxs = Vec3::new(16.0, 16.0, 16.0);
+    let mut doors = vec![DoorState {
+        model_idx: 1,
+        head_node: 10,
+        team: None,
+        targetname: Some("securitydoor".to_string()),
+        extern_open: false,
+        base_offset: Vec3::ZERO,
+        closed_mins: Vec3::new(0.0, 0.0, 0.0),
+        closed_maxs: Vec3::new(16.0, 64.0, 96.0),
+        kind: DoorKind::Slide { dir: -Vec3::Y, travel: 56.0 },
+        speed: 112.0,
+        wait: 1.0,
+        open_fraction: 0.0,
+        phase: DoorPhase::Closed,
+        wait_timer: 0.0,
+    }];
+    let far_away = Vec3::new(-5000.0, -5000.0, 40.0);
+
+    assert_eq!(fire_door_target(&mut doors, "SECURITYDOOR"), 1);
+    assert!(doors[0].extern_open);
+    for _ in 0..10 {
+        update_doors(&mut doors, far_away, p_mins, p_maxs, 0.1);
+    }
+    assert_eq!(doors[0].phase, DoorPhase::Open, "remotely fired door opens without proximity");
+    assert_eq!(doors[0].open_fraction, 1.0);
+
+    // Firing again toggles it shut; with the player far away it recloses.
+    assert_eq!(fire_door_target(&mut doors, "securitydoor"), 1);
+    assert!(!doors[0].extern_open);
+    for _ in 0..30 {
+        update_doors(&mut doors, far_away, p_mins, p_maxs, 0.1);
+    }
+    assert_eq!(doors[0].phase, DoorPhase::Closed);
+    assert_eq!(fire_door_target(&mut doors, "nosuchdoor"), 0);
 }
 
 #[test]

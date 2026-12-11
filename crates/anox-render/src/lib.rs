@@ -151,6 +151,17 @@ pub struct DoorState {
     /// Optional Quake II `"team"` name linking paired double doors so
     /// approaching either half opens all team members together.
     pub team: Option<String>,
+    /// Optional entity `"targetname"` - the name APE `Target` commands (and
+    /// Quake-style `use` targets) fire to toggle this door remotely, via
+    /// [`fire_door_target`]. `None` for the many retail doors with no
+    /// `targetname` key (those only open on player proximity).
+    pub targetname: Option<String>,
+    /// Latched by [`fire_door_target`] while this door is remotely triggered
+    /// open; cleared only by firing the target again (toggle). OR-ed with
+    /// player proximity in [`update_doors`], so a remotely-opened door stays
+    /// open until toggled (or toggled by proximity cycles - see
+    /// `fire_door_target` docs) regardless of player position.
+    pub extern_open: bool,
     /// Entity `"origin"` offset baked into this door's closed world position.
     pub base_offset: Vec3,
     /// Closed world-space axis-aligned bounding box.
@@ -259,6 +270,7 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
         let speed = ent.get("speed").and_then(|s| s.trim().parse::<f32>().ok()).filter(|&v| v > 1.0).unwrap_or(100.0);
         let wait = ent.get("wait").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(3.0);
         let team = ent.get("team").filter(|s| !s.is_empty()).cloned();
+        let targetname = ent.get("targetname").filter(|s| !s.is_empty()).cloned();
 
         let kind = if classname == "func_door" {
             let angle = ent.get("angle").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
@@ -295,6 +307,8 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
             model_idx,
             head_node: m.head_node,
             team,
+            targetname,
+            extern_open: false,
             base_offset,
             closed_mins,
             closed_maxs,
@@ -309,6 +323,26 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
     out
 }
 
+/// Fires every door whose entity `"targetname"` matches `name`
+/// (case-insensitive), toggling its [`DoorState::extern_open`] latch - the
+/// APE `Target` switch command / Quake `use`-target behavior (e.g. a
+/// dialogue choice opening a named security door somewhere in the map).
+/// Toggling is a reimplementation choice: retail APE `Target` ran the
+/// original engine's entity-activation path, whose exact door toggling
+/// semantics are not observable from asset data alone, but open/close
+/// toggling matches Quake II `func_door`'s `use` behavior. Returns how many
+/// doors were toggled.
+pub fn fire_door_target(doors: &mut [DoorState], name: &str) -> usize {
+    let mut fired = 0;
+    for door in doors.iter_mut() {
+        if door.targetname.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name.trim())) {
+            door.extern_open = !door.extern_open;
+            fired += 1;
+        }
+    }
+    fired
+}
+
 /// Advances all doors in `doors` by `dt` seconds given the player's current
 /// eye position and collision hull. Approaching within `64` units of a door
 /// opens it and any partner doors sharing the same Quake II `"team"` name;
@@ -321,7 +355,7 @@ pub fn update_doors(doors: &mut [DoorState], eye: Vec3, player_mins: Vec3, playe
     let mut triggered = vec![false; doors.len()];
     let mut active_teams: HashSet<String> = HashSet::new();
     for (i, d) in doors.iter().enumerate() {
-        if d.player_near(eye, player_mins, player_maxs, PROXIMITY_XY, PROXIMITY_Z) {
+        if d.extern_open || d.player_near(eye, player_mins, player_maxs, PROXIMITY_XY, PROXIMITY_Z) {
             triggered[i] = true;
             if let Some(team) = &d.team {
                 active_teams.insert(team.clone());
