@@ -194,6 +194,39 @@ entries once they're no longer relevant.
   validation suite (which only checked numeric finite-ness/blend-amount,
   not plausibility of the resulting silhouette) - another case for
   "screenshots must actually be inspected," see "Workflow conventions."
+- **anox-ctc: `version == 8` (`npcs\rowdy.ctc_new`) decoded - the last
+  remaining unsupported `.ctc` file**: previously left as
+  `CtcError::UnsupportedVersion` since its skins table isn't at the fixed
+  byte 144 every `version == 11` file uses. Hex-inspecting the one real
+  example by hand (following this project's standard method: compute
+  every header `u32`, cross-check candidate section boundaries against
+  known-format strings like the `names_and_data` morph names, then verify
+  the full file is accounted for with zero gaps/leftover bytes) found the
+  payload section formats are byte-identical to `version == 11`
+  (`STGW` weights, `block_g` named animations with the same 1-based
+  `flags` start-keyframe convention, `1_Mouth_A`-style morph names, `bones`
+  records with the same `0xCDCDCDCD` sentinel) at the *same* meaningful
+  header offsets through byte 64. Only the header shape differs: it's 132
+  bytes (not 144), the skins-table offset is a real per-file value stored
+  at byte 68 (not the hardcoded 144 constant), the section table has 14
+  entries instead of 16, and `per_skin_extra` only has its
+  `num_skins * 4`-byte triangle-count prefix on disk - the
+  `num_skins * 12`-byte per-skin name/end-index descriptor table
+  `version == 11` always has was never emitted by this earlier exporter
+  version. Confirmed byte-exact (every one of the 269,700 bytes in the one
+  real file accounted for, zero gaps, zero overlap) before writing any
+  parsing code, per this project's "arithmetic first, then implement"
+  discipline - not guessed at despite being a single-file sample with no
+  second example to cross-check against. `CtcModel::parse` now handles it
+  directly (`parse_legacy_v8`/`parse_sections_v8`), reusing
+  `CtcModel::skin_groups`/`vertices`/`triangles`/`skeleton_bones`/
+  `vertex_weights`/`morph_targets` unchanged; `skin_groups()`'s `name`
+  field is empty for this version (not fabricated) since the real per-skin
+  texture name is already in `CtcModel::skins`. Re-running
+  `examples/validate.rs`'s full quality-check suite (geometry, skeleton +
+  `STGW` bone-index bounds, keyframe ranges, morph blending, frame-0
+  skinning) against the live `anoxdata/MODELS.dat` now passes **141/141**,
+  up from 140/141.
 - **Interactive viewer's `--flythrough` camera looked at the wrong thing on
   its last leg**: computed `look_dir` by extrapolating the raw travel
   direction (`b - a`) rather than aiming at the destination waypoint `b`
@@ -683,9 +716,6 @@ entries once they're no longer relevant.
   translucent glass pass enables `FrontFace::Cw` + `Face::Back` culling
   everywhere (headless and live) to avoid double-blending both sides of
   display glass.
-- **`.ctc_new` (version 8) variant**: only one real example
-  (`npcs/rowdy.ctc_new`), uses a different header layout entirely, not
-  supported by `anox-ctc` (`CtcError::UnsupportedVersion`).
 - **`func_door_rotating` collision approximation (Milestone 12)**:
   `BspFile::trace_box` operates in axis-aligned space, so while sliding
   doors (`func_door`) collide at their exact live translated submodel
