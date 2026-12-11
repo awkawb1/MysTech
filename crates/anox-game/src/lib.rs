@@ -713,6 +713,7 @@ pub struct NpcTrigger {
     pub origin: Vec3,
     pub facing_yaw_deg: f32,
     pub lines: Vec<(String, String)>,
+    pub dialogue_entry: Option<u32>,
     pub dialogue_windows: Vec<u32>,
 }
 
@@ -1272,6 +1273,12 @@ pub fn load_map_npcs(map_name: &str, bsp: &BspFile, ape: Option<&ApeFile>) -> Ve
             .collect();
         let dialogue_windows: Vec<u32> =
             matching_windows.iter().map(|line| line.window_id).collect();
+        let dialogue_entry = ent
+            .get("sequence")
+            .and_then(|sequence| anox_ape::parse_flow_id(sequence))
+            .filter(|id| {
+                ape.is_some_and(|ape| ape.window(*id).is_some() || ape.switch(*id).is_some())
+            });
         let lines = if !matching.is_empty() {
             matching
                 .iter()
@@ -1295,6 +1302,7 @@ pub fn load_map_npcs(map_name: &str, bsp: &BspFile, ape: Option<&ApeFile>) -> Ve
             origin,
             facing_yaw_deg,
             lines,
+            dialogue_entry,
             dialogue_windows,
         });
     }
@@ -1650,11 +1658,10 @@ fn enter_ape_dialogue_window(
     for _ in 0..64 {
         let active = ape.enter_window(window_id, state)?;
         effects.extend(active.effects.iter().cloned());
-        if active.closed {
-            return None;
-        }
         if let Some(next) = active.next_window {
             window_id = next;
+        } else if active.closed {
+            return None;
         } else {
             return Some(active);
         }
@@ -1662,16 +1669,37 @@ fn enter_ape_dialogue_window(
     None
 }
 
+fn enter_ape_dialogue_flow(
+    ape: &ApeFile,
+    flow_id: u32,
+    state: &mut anox_ape::ApeState,
+    effects: &mut Vec<anox_ape::ApeEffect>,
+) -> Option<anox_ape::ActiveWindow> {
+    if ape.window(flow_id).is_some() {
+        return enter_ape_dialogue_window(ape, flow_id, state, effects);
+    }
+    let result = ape.follow_flow(flow_id, state);
+    effects.extend(result.effects);
+    result
+        .next_window
+        .and_then(|next| enter_ape_dialogue_window(ape, next, state, effects))
+}
+
 pub fn start_ape_dialogue(
     ape: &ApeFile,
     npc_index: usize,
+    entry_flow: Option<u32>,
     window_ids: &[u32],
     state: &mut anox_ape::ApeState,
 ) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
     let mut effects = Vec::new();
-    let active = window_ids
-        .first()
-        .and_then(|&id| enter_ape_dialogue_window(ape, id, state, &mut effects));
+    let active = if let Some(entry_flow) = entry_flow {
+        enter_ape_dialogue_flow(ape, entry_flow, state, &mut effects)
+    } else {
+        window_ids
+            .first()
+            .and_then(|&id| enter_ape_dialogue_window(ape, id, state, &mut effects))
+    };
     let session = active.map(|active| ApeDialogueSession {
         npc_index,
         active,
@@ -1746,15 +1774,36 @@ pub fn sync_ape_state_from_quest_log(quest_log: &QuestLog, state: &mut anox_ape:
     state.set_quests(quest_log.active.clone(), quest_log.completed.clone());
 }
 
+/// Seeds `ApeState`'s own money/item copy from the authoritative
+/// `PartyInventory` before a dialogue step, so `is_in_inventory`/
+/// `check_money` extern commands observe the live party state (mirrors
+/// `sync_ape_state_from_quest_log`'s quest seeding).
+pub fn sync_ape_state_from_inventory(inventory: &PartyInventory, state: &mut anox_ape::ApeState) {
+    state.set_money(inventory.credits);
+    state.set_items(inventory.items.iter().map(|(k, v)| (k.clone(), *v)));
+}
+
+/// Reads `ApeState`'s money/items back into the authoritative
+/// `PartyInventory` after a dialogue step that may have run
+/// `addnew_to_inventory`/`remove_from_inventory`/`add_money`/`remove_money`
+/// extern commands (mirrors `sync_ape_quest_state`'s quest round trip).
+pub fn sync_ape_inventory_state(inventory: &mut PartyInventory, state: &anox_ape::ApeState) {
+    inventory.credits = state.money();
+    inventory.items = state.items().iter().map(|(k, v)| (k.clone(), *v)).collect();
+}
+
 pub fn apply_map_transition_ape(
     ape: Option<&ApeFile>,
     quest_log: &mut QuestLog,
+    inventory: &mut PartyInventory,
     state: &mut anox_ape::ApeState,
 ) -> Vec<anox_ape::QuestCommand> {
+    sync_ape_state_from_inventory(inventory, state);
     let commands = ape
         .map(|ape| ape.map_transition_quest_commands_with_state(state))
         .unwrap_or_default();
     quest_log.sync_from_ape_state(state);
+    sync_ape_inventory_state(inventory, state);
     commands
 }
 
@@ -1995,6 +2044,7 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
         quest_log.current = quest_log.active.first().cloned();
     }
     sync_ape_state_from_quest_log(&quest_log, &mut ape_state);
+    sync_ape_state_from_inventory(&inventory, &mut ape_state);
     Some(SaveGame {
         map_name: map_name?,
         eye: Vec3::new(x?, y?, z?),
@@ -3045,7 +3095,6 @@ fn run_dialogue_demo(
         !scene.npcs.is_empty(),
         "no NPC entities found in this map for --dialogue-demo"
     );
-
     // Prefer a named merchant/story NPC (e.g. npc_zordo) that has a clear walkable vantage.
     let mut selected: Option<(usize, Vec3)> = None;
     let mut order: Vec<usize> = (0..scene.npcs.len()).collect();
@@ -3111,7 +3160,14 @@ fn run_dialogue_demo(
     let mut demo_ape_state = anox_ape::ApeState::new();
     let mut demo_ape_session = scene.gameflow_ape.as_ref().and_then(|ape| {
         let npc = scene.npcs.get(npc_idx)?;
-        start_ape_dialogue(ape, npc_idx, &npc.dialogue_windows, &mut demo_ape_state).0
+        start_ape_dialogue(
+            ape,
+            npc_idx,
+            npc.dialogue_entry,
+            &npc.dialogue_windows,
+            &mut demo_ape_state,
+        )
+        .0
     });
     if let Some(ape) = scene.gameflow_ape.as_ref() {
         for _ in 0..8 {
@@ -3126,8 +3182,9 @@ fn run_dialogue_demo(
         }
     }
     println!(
-        "dialogue-demo: selected NPC #{npc_idx} ({npc_cn:?}, {npc_name:?}, {} APE lines) from eye={start_eye:?} -> origin={npc_pos:?}",
-        scene.npcs[npc_idx].lines.len()
+        "dialogue-demo: selected NPC #{npc_idx} ({npc_cn:?}, {npc_name:?}, {} APE lines, windows={:?}) from eye={start_eye:?} -> origin={npc_pos:?}",
+        scene.npcs[npc_idx].lines.len(),
+        scene.npcs[npc_idx].dialogue_windows,
     );
 
     let mut eye = start_eye;
@@ -3317,7 +3374,12 @@ fn run_walking(
     println!("audio: started live mixer backend={}", audio.backend_name());
 
     let menu_data = load_fatima_menu(&data_dir);
-    apply_map_transition_ape(scene.gameflow_ape.as_ref(), &mut quest_log, &mut ape_state);
+    apply_map_transition_ape(
+        scene.gameflow_ape.as_ref(),
+        &mut quest_log,
+        &mut inventory,
+        &mut ape_state,
+    );
     let mut menu_open = false;
     let mut menu_state = FatimaMenuState::default();
     type UiStateKey = (
@@ -3492,9 +3554,11 @@ fn run_walking(
                         if let Some(session) = ape_dialogue.take() {
                             let select_choice = !session.active.choices.is_empty();
                             if let Some(ape) = scene.gameflow_ape.as_ref() {
+                                sync_ape_state_from_inventory(&inventory, &mut ape_state);
                                 let (next, _effects) = advance_ape_dialogue(ape, session, select_choice, &mut ape_state);
                                 ape_dialogue = next;
                                 sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                                sync_ape_inventory_state(&mut inventory, &ape_state);
                             }
                             last_ui_key = (None, None, None, (0, 0));
                         } else if let Some((npc_i, line_i)) = active_dialogue {
@@ -3506,16 +3570,24 @@ fn run_walking(
                             }
                             last_ui_key = (None, None, None, (0, 0));
                         } else if let Some(npc_i) = nearest_npc(&scene.npcs, eye, 155.0) {
+                            sync_ape_state_from_inventory(&inventory, &mut ape_state);
                             let started = scene.gameflow_ape.as_ref().and_then(|ape| {
                                 let npc = scene.npcs.get(npc_i)?;
-                                if npc.dialogue_windows.is_empty() {
+                                if npc.dialogue_entry.is_none() && npc.dialogue_windows.is_empty() {
                                     return None;
                                 }
-                                Some(start_ape_dialogue(ape, npc_i, &npc.dialogue_windows, &mut ape_state))
+                                Some(start_ape_dialogue(
+                                    ape,
+                                    npc_i,
+                                    npc.dialogue_entry,
+                                    &npc.dialogue_windows,
+                                    &mut ape_state,
+                                ))
                             });
                             if let Some((session, _effects)) = started {
                                 ape_dialogue = session;
                                 sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                                sync_ape_inventory_state(&mut inventory, &ape_state);
                             } else if scene.npcs.get(npc_i).is_some() {
                                 active_dialogue = Some((npc_i, 0));
                             }
@@ -3681,10 +3753,12 @@ fn run_walking(
                 } else {
                     if let (Some(ape), Some(session)) = (scene.gameflow_ape.as_ref(), ape_dialogue.take()) {
                         let previous = session.active.clone();
+                        sync_ape_state_from_inventory(&inventory, &mut ape_state);
                         let (next, _effects) = tick_ape_dialogue(ape, session, &mut ape_state);
                         let changed = next.as_ref().is_none_or(|session| session.active != previous);
                         ape_dialogue = next;
                         sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                        sync_ape_inventory_state(&mut inventory, &ape_state);
                         if changed {
                             last_ui_key = (None, None, None, (0, 0));
                         }
@@ -3746,6 +3820,7 @@ fn run_walking(
                             apply_map_transition_ape(
                                 scene.gameflow_ape.as_ref(),
                                 &mut quest_log,
+                                &mut inventory,
                                 &mut ape_state,
                             );
                             if let Some(script_name) = scene.intro_script.clone() {
@@ -6679,8 +6754,12 @@ fn run_progress_demo(
 
     let mut quest_log = QuestLog::default();
     let mut ape_state = anox_ape::ApeState::default();
-    let map_commands =
-        apply_map_transition_ape(scene.gameflow_ape.as_ref(), &mut quest_log, &mut ape_state);
+    let map_commands = apply_map_transition_ape(
+        scene.gameflow_ape.as_ref(),
+        &mut quest_log,
+        &mut inventory,
+        &mut ape_state,
+    );
     assert!(
         quest_log.current.is_none(),
         "bricksd's dialogue-driven quest commands must not fire just because the map loaded"

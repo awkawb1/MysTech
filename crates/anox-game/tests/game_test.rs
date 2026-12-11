@@ -1,15 +1,17 @@
 use std::path::PathBuf;
 
 use anox_ape::{
-    ApeFile, ApeState, ApeSwitch, ApeWindow, QuestCommand, SwitchCmdType, SwitchNode, WindowChoice,
+    ApeFile, ApeState, ApeSwitch, ApeWindow, InventoryCommand, QuestCommand, SwitchCmdType,
+    SwitchNode, WindowChoice,
 };
 use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, apply_battle_rewards, changelevel_volumes, drop_to_floor, load_game,
     load_map_npcs, parse_doors, party_member_spec, pick_waypoints, save_game, solid_submodels,
-    start_ape_dialogue, step_physics, swap_in_party_member, sync_ape_quest_state,
-    sync_ape_state_from_quest_log, update_doors, BattleCombatant, LootRng, PartyInventory,
-    QuestLog, SaveGame, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
+    start_ape_dialogue, step_physics, swap_in_party_member, sync_ape_inventory_state,
+    sync_ape_quest_state, sync_ape_state_from_inventory, sync_ape_state_from_quest_log,
+    update_doors, BattleCombatant, LootRng, PartyInventory, QuestLog, SaveGame, PLAYER_MAXS,
+    PLAYER_MINS, WALK_SPEED,
 };
 use anox_gdb::DropEntry;
 use glam::Vec3;
@@ -89,9 +91,15 @@ fn battle_rewards_and_save_load_round_trip() {
     assert_eq!(quest_log.current.as_deref(), Some("Doren Report Back"));
 
     let mut ape_state = ApeState::new();
+    sync_ape_state_from_inventory(&inv, &mut ape_state);
     sync_ape_state_from_quest_log(&quest_log, &mut ape_state);
     ape_state.set_float("INV_SOCK", 1.0);
     ape_state.set_string("sock_desc$", "Stinky Sock");
+    ape_state.apply_inventory_command(&InventoryCommand::AddItem("Stinky Sock".to_string()));
+    ape_state.apply_inventory_command(&InventoryCommand::AddMoney(125));
+    sync_ape_inventory_state(&mut inv, &ape_state);
+    assert_eq!(inv.items.get("Stinky Sock"), Some(&1));
+    assert_eq!(inv.credits, credits + 125);
 
     let tmp_path = std::env::temp_dir().join("anox_game_test_save.txt");
     let tmp_str = tmp_path.to_string_lossy().to_string();
@@ -121,6 +129,8 @@ fn battle_rewards_and_save_load_round_trip() {
     assert_eq!(loaded.ape_state.get_string("sock_desc"), "Stinky Sock");
     assert!(loaded.ape_state.is_quest_done("Kill the Waugees"));
     assert!(loaded.ape_state.is_quest_active("Doren Report Back"));
+    assert_eq!(loaded.ape_state.item_count("stinky sock"), 1);
+    assert_eq!(loaded.ape_state.money(), credits + 125);
 }
 
 #[test]
@@ -175,7 +185,7 @@ fn interactive_ape_choice_updates_the_live_quest_log() {
         has_dialogue_section: true,
     };
     let mut ape_state = ApeState::new();
-    let (session, _) = start_ape_dialogue(&ape, 0, &[93_235], &mut ape_state);
+    let (session, _) = start_ape_dialogue(&ape, 0, None, &[93_235], &mut ape_state);
     let session = session.expect("APE dialogue should enter its matched window");
     assert_eq!(session.active.choices[0].text, "Ask about the sock");
 
@@ -211,10 +221,17 @@ fn retail_zordos_dialogue_follows_window_and_choice_flows() {
         .iter()
         .find(|npc| npc.display_name.eq_ignore_ascii_case("zordo"))
         .expect("match zordos BSP entity to its APE dialogue windows");
+    assert_eq!(zordo.dialogue_entry, Some(60_101));
     assert_eq!(zordo.dialogue_windows.first(), Some(&60_101));
 
     let mut state = ApeState::new();
-    let (session, _) = start_ape_dialogue(&ape, 0, &zordo.dialogue_windows, &mut state);
+    let (session, _) = start_ape_dialogue(
+        &ape,
+        0,
+        zordo.dialogue_entry,
+        &zordo.dialogue_windows,
+        &mut state,
+    );
     let session = session.expect("enter Zordo's opening window");
     assert!(session.active.text.contains("Gun Palace"));
 
