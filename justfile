@@ -76,7 +76,7 @@ validate crate target="":
 # Examples:
 #   just render-headless --map zordos.bsp --populate --out shot.png
 #   just render-headless --bsp crates/anox-bsp/tests/fixtures/foo.bsp --out shot.png
-[doc("Render a headless screenshot via anox-viewer (uses ANOXDATA_PATH unless --data-dir/--bsp is passed).")]
+[doc("Render a headless screenshot via anox-render (uses ANOXDATA_PATH unless --data-dir/--bsp is passed).")]
 [positional-arguments]
 render-headless *args:
     #!/usr/bin/env bash
@@ -93,12 +93,12 @@ render-headless *args:
     if [[ "$has_source" -eq 0 && -n "${ANOXDATA_PATH:-}" ]]; then
         extra=(--data-dir "$ANOXDATA_PATH")
     fi
-    {{nix}} cargo run -p anox-viewer --release --example render_headless -- "${extra[@]}" "$@"
+    {{nix}} cargo run -p anox-render --release --example render_headless -- "${extra[@]}" "$@"
 
 # Examples:
 #   just interactive --map zordos.bsp --populate
 #   just interactive --battle-demo
-[doc("Launch the live windowed viewer (uses ANOXDATA_PATH unless --data-dir is passed).")]
+[doc("Launch the playable Anachronox runtime via anox-game (uses ANOXDATA_PATH unless --data-dir is passed).")]
 [positional-arguments]
 interactive *args:
     #!/usr/bin/env bash
@@ -119,7 +119,7 @@ interactive *args:
         fi
         extra=(--data-dir "$ANOXDATA_PATH")
     fi
-    {{nix}} cargo run -p anox-viewer --release --example interactive -- "${extra[@]}" "$@"
+    {{nix}} cargo run -p anox-game --release -- "${extra[@]}" "$@"
 
 # Remove build artifacts.
 clean:

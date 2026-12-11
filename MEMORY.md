@@ -614,9 +614,9 @@ entries once they're no longer relevant.
   masking the symptom. Plausibly related to the already-documented
   NVIDIA `nvidia_icd.json` non-determinism below; not chased further
   since output was ultimately correct.
-- **`anox-viewer`'s `skybox_paints_background_behind_map_geometry` test is
+- **`anox-render`'s `skybox_paints_background_behind_map_geometry` test is
   flaky in the full `cargo test --workspace` batch run, but passes
-  reliably in isolation** (`cargo test -p anox-viewer --test viewer_test
+  reliably in isolation** (`cargo test -p anox-render --test render_test
   skybox_paints_background_behind_map_geometry`) - confirmed independently
   on two separate occasions by two different sessions, neither of which
   had touched anything related to skyboxes. Not yet root-caused, but
@@ -818,8 +818,9 @@ entries once they're no longer relevant.
   `anox-mda`, `anox-entity`, `anox-gdb`, `anox-script`, `anox-apd`, `anox-sound`, `anox-battle`, `anox-gfx`, `anox-atd`, `anox-ape`, `anox-ctc`), each taking raw `&[u8]`/`&str`
   rather than depending on `anox-adat` in the library itself - keeps
   every format crate testable/usable independently of the container
-  format, and callers (`anox-viewer`, future game logic) decide how to
+  format, and callers (`anox-render`, `anox-game`) decide how to
   get bytes out of an archive.
+- `anox-viewer` was split into `anox-render` (wgpu headless & live renderer, mesh/texture/skybox/particle/UI builders, and `examples/render_headless.rs`) and `anox-game` (the playable runtime and library: walking physics, doors, NPC dialogue, tactical battle, Cinemachronox director, Fatima menu, inventory/MysTech/party/quest state, save/load, and audio integration).
 - Each crate's `examples/validate.rs` is both the proof a format is
   understood *and* the regression check if an assumption is ever
   revisited - treat it as load-bearing documentation, not a throwaway

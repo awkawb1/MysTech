@@ -24,13 +24,14 @@ This does not include, require distributing, or redistribute any of Anachronox's
 | `anox-atd` | `.atd` procedural-texture definitions (`MODELS.dat`, `TEXTURES.dat`, `GAMEFLOW.dat`, `GRAPHICS.dat`) | Fully parsed (including `//` comments), validated against all 195 real files across all 4 archives |
 | `anox-ctc` | `SMDL` (`.ctc`) character/effect models (`MODELS.dat`) | Geometry, multi-skin groups, primary skeleton + inverse bind matrices, `STGW` weights, LightWave HPB keyframe skinning, named animation sequences with adjacent-keyframe interpolation, and facial morph blending (in bind space, before skinning) decoded and validated against all 140 real `version == 11` files |
 | `anox-ape` | `.ape` dialogue/scripts & `.txt` gameflow docs/glossaries (`GAMEFLOW.dat`, `BATTLE.dat`) | Reverse-engineered from scratch (no public spec): universal length-prefixed string encoding + dialogue-line grouping (validated 137 `GAMEFLOW.dat` + 38 `BATTLE.dat` = 175/175 `.ape`) plus Windows-1252 `.txt` and Fatima `@ Term.` glossary decoding (validated 50/50 `GAMEFLOW.dat` `.txt` / 88 lore entries); also decodes real `add_quest`/`complete_quest`/`cancel_quest`/`is_quest_done` quest-script commands (891 occurrences, 92.5% naming a real `quest.gdb` entry) and confirms 96/137 (70%) real `.ape` files are per-map scripts sharing their base name with a real `.bsp` map |
-| `anox-viewer` | n/a - renders the above | Headless wgpu renderer (lightmapped static world + visible brush submodels + animated door transforms, 6-face cubemap skyboxes, `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, skeletally skinned `.ctc` characters, additive & alpha-blended `.apd` billboard particle emitters, 2D screen-space HUD/font/dialogue overlays) plus a real-time interactive windowed viewer (`winit` + live `wgpu::Surface`, BSP PVS-culled draw calls, backface culling, live Pass 4 `.apd` particles, dynamic per-model transforms/tints/GPU vertex updates, persistent Pass 5 2D HUD & dialogue, live `anox-sound` MP3/WAV audio mixer) with real Quake-style walking physics by default (`BspFile::trace_box` swept-box collision, gravity, slide-move wall sliding, Quake II step-up for stairs/door sills, jumping, proximity-triggered solid `func_door`/`func_door_rotating` open/close animation with paired `"team"` double doors, `trigger_changelevel` map transitions, live `playerparty.gdb` party HUD, proximity `E`-to-talk NPC interaction stepping through live `GAMEFLOW.dat` `.ape` dialogue, `[Tab]`/`[M]` 5-tab Fatima Life Cursor pause menu, live BGM/SFX with `[F9]` mute, auto-triggered battle encounters and auto-triggered Cinemachronox intro cutscenes on map entry via `cine_intro_for_map`'s real `<map>_intro.s` naming convention, a Fatima Party tab swapping any of all 7 real `playerparty.gdb` members into battle, and a live `QuestLog` tracker overlaying real player progress onto the 73 real root `quest.gdb` entries), `--battle` playable turn-based tactical combat (`BATTLE.dat` `.bed` + `ai\*.txt` + `OBJECTS.dat` `#monster` + live `.apd` MysTech VFX), `--cine` live Cinemachronox `.s` cutscene director (`SCRIPTS.dat` splines/camera/FOV + `SOUND.dat` 30-FPS `.lip` → `.ctc` 3D mouth morphing + live voiced `.mp3` dialogue), `--audio-demo` live MP3/WAV mixer & spectrum jukebox, or `--noclip` free-fly |
+| `anox-render` | n/a - renders the above | Headless and live wgpu renderer (lightmapped static world + visible brush submodels + animated door transforms, 6-face cubemap skyboxes, `.atd` procedural/animated textures, alpha cutout & translucent glass, populated `.md2`/`.mda`/`.ctc` map scenes, skeletally skinned `.ctc` characters, additive & alpha-blended `.apd` billboard particle emitters, 2D screen-space HUD/font/dialogue overlays, and `LiveRenderer` with BSP PVS-culled draw calls, backface culling, live Pass 4 `.apd` particles, dynamic per-model transforms/tints/GPU vertex updates, and persistent Pass 5 2D HUD overlays) |
+| `anox-game` | n/a - playable runtime | Playable Anachronox engine runtime (`winit` + `anox-render::LiveRenderer` + `anox-sound` MP3/WAV audio mixer) with real Quake-style walking physics by default (`BspFile::trace_box` swept-box collision, gravity, slide-move wall sliding, Quake II step-up for stairs/door sills, jumping, proximity-triggered solid `func_door`/`func_door_rotating` open/close animation with paired `"team"` double doors, `trigger_changelevel` map transitions, live `playerparty.gdb` party HUD, proximity `E`-to-talk NPC interaction stepping through live `GAMEFLOW.dat` `.ape` dialogue, `[Tab]`/`[M]` 5-tab Fatima Life Cursor pause menu, live BGM/SFX with `[F9]` mute, auto-triggered battle encounters and auto-triggered Cinemachronox intro cutscenes on map entry via `cine_intro_for_map`'s real `<map>_intro.s` naming convention, a Fatima Party tab swapping any of all 7 real `playerparty.gdb` members into battle, persistent `battle_drop` inventory & equipped `#mystech` devices, `[F5]`/`[F7]`/`--load` save/load, and a live `QuestLog` tracker), `--battle` playable turn-based tactical combat (`BATTLE.dat` `.bed` + `ai\*.txt` + `OBJECTS.dat` `#monster` + live `.apd` MysTech VFX), `--cine` live Cinemachronox `.s` cutscene director (`SCRIPTS.dat` splines/camera/FOV + `SOUND.dat` 30-FPS `.lip` → `.ctc` 3D mouth morphing + live voiced `.mp3` dialogue), `--audio-demo` live MP3/WAV mixer & spectrum jukebox, or `--noclip` free-fly |
 
 See `GOALS.md` for the roadmap and milestone tracker, `AGENTS.md` for architecture details, and `MEMORY.md` for known bugs, open questions, and design decisions.
 
 ## Screenshots
 
-Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in milestone order:
+Renders produced by `anox-render` and `anox-game` from real retail game data (`zordos.bsp`), in milestone order:
 
 | | |
 | --- | --- |
@@ -81,7 +82,7 @@ Renders produced by `anox-viewer` from real retail game data (`zordos.bsp`), in 
 
 ## Building
 
-Rust isn't required to be preinstalled - a Nix flake provides the toolchain and the runtime bits `anox-viewer` needs for GPU rendering:
+Rust isn't required to be preinstalled - a Nix flake provides the toolchain and the runtime bits `anox-render` and `anox-game` need for GPU rendering:
 
 ```sh
 nix develop
@@ -89,7 +90,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-entity`, `anox-gdb`, `anox-script`, `anox-apd`, `anox-sound`, `anox-battle`, `anox-gfx`, `anox-atd`, `anox-ape`, `anox-ctc`); `anox-viewer` additionally needs a working Vulkan installation.
+Without Nix, any recent stable Rust toolchain works for the format-reading crates (`anox-adat`, `anox-bsp`, `anox-md2`, `anox-mda`, `anox-entity`, `anox-gdb`, `anox-script`, `anox-apd`, `anox-sound`, `anox-battle`, `anox-gfx`, `anox-atd`, `anox-ape`, `anox-ctc`); `anox-render` and `anox-game` additionally need a working Vulkan installation.
 
 ## Trying it against real game data
 
@@ -100,16 +101,16 @@ cargo run --release --example validate -p anox-adat -- /path/to/anoxdata
 cargo run --release --example validate -p anox-bsp -- /path/to/anoxdata/MAPS.dat
 ```
 
-`anox-viewer`'s example can render a real map with a single model or populate every entity in the map from `MODELS.dat :: entity.dat`:
+`anox-render`'s headless example can render a real map with a single model or populate every entity in the map from `MODELS.dat :: entity.dat`:
 
 ```sh
-cargo run --release --example render_headless -p anox-viewer -- \
+cargo run --release --example render_headless -p anox-render -- \
   --data-dir /path/to/anoxdata --map zordos.bsp --populate --closeup --out render.png
 ```
 
-Or walk around a real map in a live window with real Quake-style physics, live BGM/SFX audio (`F9` to mute), and live HUD/NPC dialogue by default (WASD + mouse-look, Space to jump, `E` to talk to nearby NPCs & advance live `.ape` dialogue, `Tab`/`M` to open the 5-tab Fatima Life Cursor pause menu for Party/Quests/MysTech/Items/Glossary, Escape to close overlays / quit; pass `--battle <encounter.bed>` or `--battle-demo` for live turn-based tactical combat `[1]` Attack / `[2]` MysTech / `[3]` Move / `[4]` Heal / `[Tab]` Target; `--cine <script.s>` or `--cine-demo` for live Cinemachronox cutscene playback `[Space]` Pause / `[Left]/[Right]` Scrub / `[R]` Restart with live 3D `.lip` lip-sync and voiced `.mp3` dialogue; `--audio-demo` for the live MP3/WAV mixer & spectrum jukebox; `--noclip` for the old collision-free free-fly camera; `--flythrough` for real walking-physics waypoints with whisker obstacle avoidance; `--door-demo` / `--dialogue-demo` / `--menu-demo` for automated verification):
+Or launch `anox-game` to walk around a real map in a live window with real Quake-style physics, live BGM/SFX audio (`F9` to mute), and live HUD/NPC dialogue by default (WASD + mouse-look, Space to jump, `E` to talk to nearby NPCs & advance live `.ape` dialogue, `Tab`/`M` to open the 5-tab Fatima Life Cursor pause menu for Party/Quests/MysTech/Items/Glossary, Escape to close overlays / quit; pass `--battle <encounter.bed>` or `--battle-demo` for live turn-based tactical combat `[1]` Attack / `[2]` MysTech / `[3]` Move / `[4]` Heal / `[Tab]` Target; `--cine <script.s>` or `--cine-demo` for live Cinemachronox cutscene playback `[Space]` Pause / `[Left]/[Right]` Scrub / `[R]` Restart with live 3D `.lip` lip-sync and voiced `.mp3` dialogue; `--audio-demo` for the live MP3/WAV mixer & spectrum jukebox; `--noclip` for the old collision-free free-fly camera; `--flythrough` for real walking-physics waypoints with whisker obstacle avoidance; `--door-demo` / `--dialogue-demo` / `--menu-demo` for automated verification):
 
 ```sh
-cargo run --release --example interactive -p anox-viewer -- \
+cargo run --release -p anox-game -- \
   --data-dir /path/to/anoxdata --map zordos.bsp --populate
 ```

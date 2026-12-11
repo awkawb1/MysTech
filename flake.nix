@@ -30,7 +30,7 @@
           pkgs.clippy
           pkgs.rustfmt
         ] ++ runtimeLibs;
-        # anox-viewer (wgpu + winit) needs to dlopen libvulkan.so.1 plus the
+        # anox-render / anox-game (wgpu + winit) need to dlopen libvulkan.so.1 plus the
         # Wayland/X11/xkbcommon windowing libraries at runtime, and the Vulkan
         # loader needs to find a real ICD (the GPU vendor's driver) via
         # VK_ICD_FILENAMES - neither is wired up by a plain
