@@ -254,12 +254,23 @@
 //!
 //! # What's NOT confirmed / explicitly out of scope
 //!
-//! - Inside `block_164` (skeleton bones), bytes `16..100` contain bone rest
-//!   offsets/lengths/angles that are partially observed (`f[8]` matches child
-//!   rest offset `f[5]`) but not yet evaluated into a full forward-kinematics
-//!   animation evaluator (only `parent`, `child_count`, and the 4×4
+//! - Inside `block_164` (skeleton bones), bytes `16..100` hold 21 unconfirmed
+//!   `f32`s per bone (only `parent`, `child_count`, and the 4×4
 //!   `inv_bind_matrix` at bytes `100..164` are named; raw bytes are kept for
-//!   forward use).
+//!   forward use). A full-corpus pass (2,622 bones / 2,470 parent→child
+//!   edges across all 141 real files) refines — and partly corrects — an
+//!   earlier narrow-sample note: byte offsets 48/64/80 (`f[8]`/`f[12]`/
+//!   `f[16]`) are **confirmed always exactly `0.0`** (2,622/2,622, no
+//!   exceptions), not a copied "child rest offset" as previously suspected
+//!   from a tiny sample — a reserved/unused trio, not meaningful data. Byte
+//!   offset 20 (`f[1]`) correlates with the bind-pose rest length from a
+//!   bone to its parent (Euclidean distance between the two bones'
+//!   `inverse(inv_bind_matrix)` translations): within 1% relative error for
+//!   92.6% of 1,295 "chain" edges (a parent with exactly one child) but only
+//!   67.1% of 1,113 "fan-out" edges (a parent with multiple children, e.g. a
+//!   palm bone with several finger roots). A real lead, not a confirmed
+//!   decode — the fan-out discrepancy and the remaining 18 of 21 floats are
+//!   still opaque. See `crates/anox-ctc/examples/survey_restpose*.rs`.
 //! - Inside `block_g` (animation sequences), `flags` is **confirmed** to be
 //!   the sequence's 1-based absolute start keyframe index into the model's
 //!   flat `section_h_i` keyframe array (0-based start = `flags - 1`), with

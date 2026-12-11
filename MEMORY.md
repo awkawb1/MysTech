@@ -698,7 +698,13 @@ entries once they're no longer relevant.
   `frame_tail` per-corner vertex colors) are now decoded and validated
   140/140, and - as of the animation-playback work - `block_g.flags` is
   now also resolved (see "Known bugs fixed": it's a 1-based start keyframe
-  index). Still unconfirmed: rest-pose floats in `block_164[16..100]`, and
+  index). Still unconfirmed: rest-pose floats in `block_164[16..100]`
+  (though a full-corpus pass found a real partial lead - byte offset 20
+  correlates with parent-to-bone bind-pose rest length for 92.6% of
+  single-child "chain" edges but only 67.1% of multi-child "fan-out" edges;
+  byte offsets 48/64/80 are confirmed always exactly `0.0`, refuting an
+  earlier narrow-sample note that one of them mirrored a child's field; see
+  `anox-ctc`'s module docs and `examples/survey_restpose*.rs`), and
   the runtime role of the secondary vertex-pair `bones` records
   (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
   remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
