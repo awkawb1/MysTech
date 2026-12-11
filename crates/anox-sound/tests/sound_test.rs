@@ -141,3 +141,43 @@ fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
     assert_eq!(mixer.active_voice_count(), 1);
     assert!(mixer.music_duration_sec() > 0.09);
 }
+
+#[test]
+fn named_looping_sfx_stops_by_name_and_music_pauses() {
+    use std::sync::Arc;
+    use anox_sound::{AudioClip, AudioMixer, MIXER_SAMPLE_RATE};
+
+    let samples: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+    let clip = Arc::new(AudioClip { channels: 1, sample_rate: 44_100, samples });
+
+    let mut mixer = AudioMixer::new(MIXER_SAMPLE_RATE);
+    mixer.play_named_sfx(Arc::clone(&clip), 0.7, 0.0, true, "games/biggun/ambient.wav");
+    mixer.play_sfx(Arc::clone(&clip), 0.7, 0.0);
+    assert_eq!(mixer.active_voice_count(), 2);
+
+    // APE `stopsound <path> ...`: case-insensitive name match, loop survives mixing.
+    let mut buf = vec![0.0f32; 512 * 2];
+    let _ = mixer.mix_into(&mut buf);
+    assert_eq!(mixer.stop_sfx_named("GAMES/BIGGUN/AMBIENT.WAV"), 1);
+    assert_eq!(mixer.active_voice_count(), 1);
+    assert_eq!(mixer.stop_sfx_named("games/biggun/ambient.wav"), 0);
+
+    // APE `pauselevelmusic`/`resumelevelmusic`: paused music contributes
+    // silence and holds position; resuming continues the same voice.
+    mixer.play_music(Arc::clone(&clip), 0.8, true);
+    // Drain the remaining one-shot SFX voice so only (paused) music remains.
+    for _ in 0..12 {
+        let _ = mixer.mix_into(&mut buf);
+    }
+    mixer.pause_music();
+    assert!(mixer.music_paused());
+    let meters = mixer.mix_into(&mut buf);
+    assert!(meters.peak_l < 0.05 && meters.peak_r < 0.05, "paused music must be silent, got {meters:?}");
+    let held = mixer.music_position_sec();
+    let _ = mixer.mix_into(&mut buf);
+    assert_eq!(mixer.music_position_sec(), held, "paused music position must not advance");
+    mixer.resume_music();
+    assert!(!mixer.music_paused());
+    let _ = mixer.mix_into(&mut buf);
+    assert!(mixer.music_position_sec() > held, "resumed music must advance again");
+}

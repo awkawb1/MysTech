@@ -648,6 +648,10 @@ struct ActiveVoice {
     volume: f32,
     pan: f32,
     looping: bool,
+    /// Optional caller-chosen handle (APE `loopsound`/`stopsound` paths and
+    /// ambient names), matched case-insensitively by
+    /// [`AudioMixer::stop_sfx_named`].
+    name: Option<String>,
 }
 
 /// Pure-Rust real-time stereo software audio mixer (44.1 kHz) supporting one
@@ -658,6 +662,9 @@ pub struct AudioMixer {
     pub master_volume: f32,
     pub muted: bool,
     music: Option<ActiveVoice>,
+    /// APE `pauselevelmusic`/`resumelevelmusic`: while true the music voice
+    /// stays loaded at its current position but is not advanced or mixed.
+    music_paused: bool,
     sfx: Vec<ActiveVoice>,
 }
 
@@ -674,22 +681,43 @@ impl AudioMixer {
             master_volume: 0.85,
             muted: false,
             music: None,
+            music_paused: false,
             sfx: Vec::new(),
         }
     }
 
     pub fn play_music(&mut self, clip: std::sync::Arc<AudioClip>, volume: f32, looping: bool) {
+        self.music_paused = false;
         self.music = Some(ActiveVoice {
             clip,
             frame_pos: 0.0,
             volume: volume.clamp(0.0, 2.0),
             pan: 0.0,
             looping,
+            name: None,
         });
     }
 
     pub fn stop_music(&mut self) {
         self.music = None;
+        self.music_paused = false;
+    }
+
+    /// APE `pauselevelmusic`: holds the current music voice at its position
+    /// (not mixed, not advanced) until [`AudioMixer::resume_music`].
+    pub fn pause_music(&mut self) {
+        if self.music.is_some() {
+            self.music_paused = true;
+        }
+    }
+
+    /// APE `resumelevelmusic`: undoes [`AudioMixer::pause_music`].
+    pub fn resume_music(&mut self) {
+        self.music_paused = false;
+    }
+
+    pub fn music_paused(&self) -> bool {
+        self.music_paused && self.music.is_some()
     }
 
     /// Starts a one-shot SFX or voiced dialogue clip (`pan` in `-1.0..=1.0`).
@@ -700,7 +728,38 @@ impl AudioMixer {
             volume: volume.clamp(0.0, 2.0),
             pan: pan.clamp(-1.0, 1.0),
             looping: false,
+            name: None,
         });
+    }
+
+    /// Starts a named SFX voice (optionally looping) that
+    /// [`AudioMixer::stop_sfx_named`] can later stop by name - the APE
+    /// `loopsound`/`stopsound` and ambient-sound pairs.
+    pub fn play_named_sfx(
+        &mut self,
+        clip: std::sync::Arc<AudioClip>,
+        volume: f32,
+        pan: f32,
+        looping: bool,
+        name: impl Into<String>,
+    ) {
+        self.sfx.push(ActiveVoice {
+            clip,
+            frame_pos: 0.0,
+            volume: volume.clamp(0.0, 2.0),
+            pan: pan.clamp(-1.0, 1.0),
+            looping,
+            name: Some(name.into()),
+        });
+    }
+
+    /// Stops every SFX voice started with this name (case-insensitive),
+    /// returning how many voices were removed.
+    pub fn stop_sfx_named(&mut self, name: &str) -> usize {
+        let before = self.sfx.len();
+        self.sfx
+            .retain(|v| !v.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        before - self.sfx.len()
     }
 
     pub fn active_voice_count(&self) -> usize {
@@ -754,9 +813,11 @@ impl AudioMixer {
             v.looping || v.frame_pos < clip_frames as f64
         };
 
-        if let Some(ref mut m) = self.music {
-            if !mix_voice(m, out_stereo) {
-                self.music = None;
+        if !self.music_paused {
+            if let Some(ref mut m) = self.music {
+                if !mix_voice(m, out_stereo) {
+                    self.music = None;
+                }
             }
         }
         self.sfx.retain_mut(|v| mix_voice(v, out_stereo));
