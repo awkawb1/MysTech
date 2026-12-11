@@ -818,23 +818,47 @@ impl ApeFile {
         out
     }
 
-    /// Returns quest commands from simple no-dialogue level-transition scripts
-    /// only (such as `greattree.ape`). No-dialogue global scripts without an
-    /// explicit `map <name>` console command are excluded.
+    /// Executes no-dialogue switch trees against fresh state and applies only
+    /// commands from switches whose executed branch contains a `map <name>`
+    /// console effect. Global no-dialogue scripts without an executed map
+    /// transition are excluded.
     pub fn map_transition_quest_commands(&self) -> Vec<QuestCommand> {
+        self.map_transition_quest_commands_with_state(&mut ApeState::new())
+    }
+
+    /// State-aware form of [`ApeFile::map_transition_quest_commands`]. It
+    /// evaluates conditions using `state` and applies selected switch effects
+    /// to that state, so map-entry `is_quest_done` conditions observe the
+    /// existing quest log.
+    pub fn map_transition_quest_commands_with_state(
+        &self,
+        state: &mut ApeState,
+    ) -> Vec<QuestCommand> {
         if self.has_dialogue_section {
             return Vec::new();
         }
-        let ends_in_map_transition = self
-            .strings
-            .iter()
-            .rev()
-            .find(|s| !s.text.is_empty())
-            .is_some_and(|s| s.text.starts_with("map "));
-        if !ends_in_map_transition {
-            return Vec::new();
+
+        let mut commands = Vec::new();
+        for switch in &self.switches {
+            let mut probe_state = state.clone();
+            let probe = self.execute_switch(switch.id, &mut probe_state);
+            let has_map_transition = probe.effects.iter().any(|effect| {
+                matches!(effect, ApeEffect::Console(command) if command.trim_start().to_ascii_lowercase().starts_with("map "))
+            });
+            if has_map_transition {
+                let result = self.execute_switch(switch.id, state);
+                commands.extend(
+                    result
+                        .effects
+                        .into_iter()
+                        .filter_map(|effect| match effect {
+                            ApeEffect::Quest(command) => Some(command),
+                            _ => None,
+                        }),
+                );
+            }
         }
-        self.quest_commands()
+        commands
     }
 
     /// Enters a `#window` by ID, running its `set_vars`, `start_console`, and
@@ -985,6 +1009,13 @@ impl ApeFile {
             .think_switch
             .map(|switch_id| self.execute_switch(switch_id, state))
             .unwrap_or_default()
+    }
+
+    /// Re-evaluates the visible window fragments after gamevars change without
+    /// re-running its entry hooks.
+    pub fn refresh_window(&self, window_id: u32, state: &ApeState) -> Option<ActiveWindow> {
+        self.window(window_id)
+            .map(|window| self.build_active_window(window, state, Vec::new(), None, false))
     }
 
     fn run_window_finish(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {

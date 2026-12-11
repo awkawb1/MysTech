@@ -284,6 +284,51 @@ fn is_quest_done_updates_the_named_gamevar() {
 }
 
 #[test]
+fn map_transition_commands_follow_the_conditioned_compiled_branch() {
+    let map_command = SwitchNode {
+        cmd_type: SwitchCmdType::Console,
+        command: "map doren".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: None,
+    };
+    let quest_command = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "complete_quest \"Kill the Waugees\"".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(map_command)),
+    };
+    let root = SwitchNode {
+        cmd_type: SwitchCmdType::If,
+        command: String::new(),
+        params: Vec::new(),
+        logic: Some(LogicExpr::FloatVar("ALLOW_MAP".to_string())),
+        on_true: Some(Box::new(quest_command)),
+        on_false: None,
+        next: None,
+    };
+    let ape = switch_file(root);
+    let mut state = ApeState::new();
+    assert!(ape
+        .map_transition_quest_commands_with_state(&mut state)
+        .is_empty());
+
+    state.set_float("ALLOW_MAP", 1.0);
+    assert_eq!(
+        ape.map_transition_quest_commands_with_state(&mut state),
+        vec![anox_ape::QuestCommand::CompleteQuest(
+            "Kill the Waugees".to_string()
+        )]
+    );
+    assert!(state.is_quest_done("Kill the Waugees"));
+}
+
+#[test]
 fn only_linear_map_transition_scripts_are_map_entry_quest_events() {
     let mut data = Vec::new();
     data.extend_from_slice(&317u32.to_le_bytes());

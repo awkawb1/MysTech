@@ -279,6 +279,29 @@ fn main() {
                         );
                     }
                 }
+                if inspect && entry.name.eq_ignore_ascii_case("greattree.ape") {
+                    println!("=== greattree.ape map-transition switches ===");
+                    for sw in &ape.switches {
+                        let mut state = ApeState::new();
+                        let result = ape.execute_switch(sw.id, &mut state);
+                        if !result.effects.is_empty() {
+                            println!(
+                                "  switch {}: effects={:?} active={:?} completed={:?}",
+                                sw.id,
+                                result.effects,
+                                state.active_quests(),
+                                state.completed_quests()
+                            );
+                        }
+                    }
+                    println!(
+                        "  all strings: {:?}",
+                        ape.strings
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
                 for cmd in &commands {
                     let quest = match cmd {
                         QuestCommand::AddQuest(q)
