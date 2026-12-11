@@ -734,27 +734,42 @@ entries once they're no longer relevant.
   `append_entity_combatant`, the same path `#monster` enemies already
   use) when either is fielded in battle, rendering as a static pose
   rather than a fabricated skeletal one.
-- **`QuestLog` (Milestone 26) still doesn't use real retail quest
-  triggers, though the commands themselves are now decoded**: after
-  Milestone 26 shipped, a focused re-investigation of `.ape`'s "what
-  drives quest state" question found that real `add_quest`/
-  `complete_quest`/`cancel_quest`/`is_quest_done` calls are embedded as
-  complete, plain string tokens - not inside the undecoded ~48-byte
-  sub-record as originally suspected, and needing no new binary decoding
-  at all (`anox-ape`'s existing confirmed string-scan already finds them;
-  see `ApeFile::quest_commands`). 891 real occurrences across all 137
+- **`QuestLog` (Milestone 26) now grants real per-map quest names, but
+  still can't branch on real player choices**: after Milestone 26
+  shipped, a focused re-investigation of `.ape`'s "what drives quest
+  state" question found that real `add_quest`/`complete_quest`/
+  `cancel_quest`/`is_quest_done` calls are embedded as complete, plain
+  string tokens - not inside the undecoded ~48-byte sub-record as
+  originally suspected, and needing no new binary decoding at all
+  (`anox-ape`'s existing confirmed string-scan already finds them; see
+  `ApeFile::quest_commands`). 891 real occurrences across all 137
   `GAMEFLOW.dat` files, 92.5% of which name a real `quest.gdb` entry
-  exactly. What's still missing is *trigger-condition* linkage: which
-  specific dialogue line/player choice fires a given command, since the
-  surrounding `.ape` control-flow structure (jump/`id` tokens, the
-  sub-records) remains undecoded - so `QuestLog` still can't be wired to
-  real retail triggers yet, and keeps its Milestone 26 reimplementation-
-  choice progression (advancing through the real 73-entry root quest
-  catalog in file order on map entry/battle victory, the same precedent
-  Milestone 22 set for its monster-to-`.bed` assignment). A real quest
-  *name* catalog with real trigger *commands* now exists in decoded form
-  (`ApeFile::quest_commands`) for whenever the control-flow piece gets
-  tackled.
+  exactly. A follow-up find then confirmed `.ape` files are per-map
+  scripts far more often than the module docs previously described:
+  96/137 (70%) share their base name with a real `.bsp` map exactly
+  (`greattree.bsp` <-> `greattree.ape`, `bricksd.bsp` <-> `bricksd.ape`,
+  etc.), and a hand-inspected small example (`greattree.ape`, 563 bytes)
+  turned out to be a linear level-enter event script
+  (`applylevelconfiguration greattree`, `playlevelmusic ...`,
+  `complete_quest "Kill the Waugees"`, `add_quest "Doren Report Back"`,
+  `map doren`) - not dialogue at all. `quest_commands_for_map` resolves
+  this per the current map, and `QuestLog::on_map_entered` now prefers a
+  real `add_quest` name from the *current map's own* `.ape` (e.g.
+  `bricksd.bsp` really does grant `"Have Sock For Eddie"` then
+  `"Go To Whackmaster"`, both real `bricksd.ape` quest names, confirmed
+  via `--progress-demo`) over the old generic file-order-through-the-
+  whole-catalog fallback, which now only applies to maps with no real
+  quest commands in their own `.ape` (like `zordos.bsp`). What's still
+  missing is *trigger-condition* linkage for the larger multi-NPC `.ape`
+  files: which specific dialogue line/player choice fires a given
+  command, since the surrounding control-flow structure (jump/`id`
+  tokens, the sub-records) remains undecoded - so for a big file like
+  `bricksd.ape` (187KB, 8 quest commands scattered through real NPC
+  dialogue) `QuestLog` still just grants the map's first not-yet-
+  completed `add_quest` name unconditionally rather than gating it behind
+  the real conversation/choice, a documented reimplementation choice
+  extending Milestone 22's precedent, not reverse-engineered retail
+  behavior.
 
 ## Workflow conventions
 
