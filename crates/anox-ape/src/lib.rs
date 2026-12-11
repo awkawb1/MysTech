@@ -88,6 +88,28 @@
 //! layout was **not** decoded - this is explicitly out of scope for this
 //! pass, flagged here rather than guessed at.
 //!
+//! # What's confirmed: most `.ape` files are per-map scripts
+//!
+//! 96/137 (70%) of real `.ape` files share their base name with a real
+//! `.bsp` map in `MAPS.dat` exactly, case-insensitively (e.g.
+//! `zordos.bsp` <-> `zordos.ape`, `bricksd.bsp` <-> `bricksd.ape`,
+//! `greattree.bsp` <-> `greattree.ape`) - not a coincidence, confirmed by
+//! hand-inspecting several matched files. The remaining 41 are either
+//! numbered cross-map "global" state scripts (`global00.ape` .. `global99.ape`,
+//! not all numbers present) or standalone UI/kiosk scripts unrelated to
+//! any single map (`casinox.ape`, `sendernet.ape`, `palview.ape`, ...).
+//!
+//! Not every per-map `.ape` is NPC dialogue, either: the smallest one,
+//! `greattree.ape` (563 bytes), is a **linear level-enter event script**
+//! with no dialogue shape at all - its strings decode straight through as
+//! `applylevelconfiguration greattree`, `playlevelmusic
+//! mp3/democratus/democdungeonfinal.mp3`, `complete_quest "Kill the
+//! Waugees"`, `add_quest "Doren Report Back"`, `ANOX_WAUGEES_DEAD`, `map
+//! doren` - configure the level, play its music, resolve quest state, and
+//! transition to the next map, all unconditionally in file order. Larger
+//! per-map files (e.g. `bricksd.ape`, 187KB) mix this kind of straight-
+//! line scripting with real multi-NPC dialogue content.
+//!
 //! # What's confirmed: real quest-state script commands
 //!
 //! Real `add_quest`/`complete_quest`/`cancel_quest`/`is_quest_done` calls

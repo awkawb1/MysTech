@@ -6,10 +6,12 @@
 //! extracts must name a real `OBJECTS.dat :: quest.gdb` `#quest` entry (an
 //! independent corpus, not derived from `.ape` data at all), confirming
 //! these are genuine quest references rather than a string-shape
-//! coincidence.
+//! coincidence. Also confirms the 96/137 (70%) real `.ape`-to-`.bsp`
+//! base-name correspondence documented in the module docs hasn't
+//! regressed.
 //!
 //! Usage: cargo run --release --example validate -- /path/to/anoxdata (the
-//! directory containing both GAMEFLOW.dat and OBJECTS.dat)
+//! directory containing GAMEFLOW.dat, OBJECTS.dat, and MAPS.dat)
 
 use std::collections::HashSet;
 use std::env;
@@ -31,6 +33,15 @@ fn main() {
     };
     println!("loaded {} real quest names from quest.gdb", real_quest_names.len());
 
+    let map_base_names: HashSet<String> = {
+        let maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
+        maps.entries()
+            .iter()
+            .filter(|e| e.name.to_ascii_lowercase().ends_with(".bsp"))
+            .map(|e| e.name.trim_end_matches(".bsp").trim_end_matches(".BSP").to_ascii_lowercase())
+            .collect()
+    };
+
     let path = format!("{data_dir}/GAMEFLOW.dat");
     let archive = AdatArchive::open(&path).unwrap_or_else(|e| panic!("opening {path}: {e}"));
 
@@ -42,10 +53,15 @@ fn main() {
     let mut total_strings = 0u64;
     let mut total_lines = 0u64;
     let mut total_quest_commands = 0u64;
+    let mut map_name_matches = 0u64;
     let mut unknown_quest_names: Vec<String> = Vec::new();
     let mut archive = AdatArchive::open(&path).unwrap();
 
     for entry in &entries {
+        let base = entry.name.trim_end_matches(".ape").trim_end_matches(".APE").to_ascii_lowercase();
+        if map_base_names.contains(&base) {
+            map_name_matches += 1;
+        }
         let data = archive.extract(&entry.name).unwrap_or_else(|e| panic!("extracting {}: {e}", entry.name));
         checked += 1;
         match ApeFile::parse(&data) {
@@ -89,7 +105,11 @@ fn main() {
     }
 
     println!(
-        "checked={checked} problems={problems} total_strings={total_strings} total_dialogue_lines={total_lines} total_quest_commands={total_quest_commands}"
+        "checked={checked} problems={problems} total_strings={total_strings} total_dialogue_lines={total_lines} total_quest_commands={total_quest_commands} map_name_matches={map_name_matches}/{checked}"
+    );
+    assert!(
+        map_name_matches * 2 >= checked,
+        "expected most .ape files to share a base name with a real .bsp map (confirmed 96/137 historically), got {map_name_matches}/{checked}"
     );
     // Informational only, not a pass/fail signal: 816/882 (92.5%) of real
     // quest commands name a real quest.gdb entry exactly, strong
