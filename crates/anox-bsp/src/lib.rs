@@ -56,7 +56,10 @@
 //!                 i32 head_node, i32 first_face, i32 num_faces
 //! 14 BRUSHES      12 bytes: i32 first_side, i32 num_sides, i32 contents
 //! 15 BRUSHSIDES   4 bytes: u16 plane_num, i16 texinfo
-//! 16 POP          raw bytes, fixed 256-byte table, unparsed
+//! 16 POP          raw bytes, fixed 256-byte table, unparsed - confirmed
+//!                 byte-identical (all zero) across every one of the 98
+//!                 real retail maps, i.e. genuinely unused dead data in
+//!                 this retail build, not missing map-specific content
 //! 17 AREAS        8 bytes: i32 num_area_portals, i32 first_area_portal
 //! 18 AREAPORTALS  8 bytes: i32 portal_num, i32 other_area
 //! ```

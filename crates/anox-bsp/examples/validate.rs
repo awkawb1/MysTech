@@ -47,6 +47,15 @@ fn main() -> ExitCode {
             problems += 1;
         }
 
+        // The POP lump is confirmed genuinely unused dead data in this retail
+        // build: every real map's 256-byte POP lump is all zero (see module
+        // docs). If a future/modded map ever has real content here, that's
+        // worth knowing about, not silently ignoring.
+        if bsp.pop.len() != 256 || bsp.pop.iter().any(|&b| b != 0) {
+            println!("{name}: POP lump is not the expected all-zero 256 bytes (len={})", bsp.pop.len());
+            problems += 1;
+        }
+
         // Cross-check: every face's texinfo/plane_num index must be in range,
         // and every lit non-SKY/non-WARP face must resolve a valid lightmap slice.
         let mut lm_max_end = 0usize;
