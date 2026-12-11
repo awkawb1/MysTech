@@ -669,12 +669,6 @@ entries once they're no longer relevant.
   correct by reproducing that file's own plaintext `headtri` values).
   Likely genuine leftover dev/test garbage given the literal name, but
   unconfirmed.
-- **MD2 GL commands** (`ofs_glcmds`): exposed as a raw `i32` slice,
-  vanilla Quake II encoding assumed but never independently verified
-  against real data the way everything else in this crate was.
-- **BSP `POP` lump**: exposed as raw bytes only. `VISIBILITY` (`BspFile::pvs`,
-  Milestone 10) and `LIGHTING` (`BspFile::face_lightmap`, Milestone 05) are
-  both decoded and validated across all 98/98 retail maps.
 - **Backface culling is still intentionally off for opaque passes in the
   `render_headless*` offscreen paths** (`anox-viewer`'s original
   establishing-shot cameras, which sit outside BSP levels looking in -
@@ -740,16 +734,27 @@ entries once they're no longer relevant.
   `append_entity_combatant`, the same path `#monster` enemies already
   use) when either is fielded in battle, rendering as a static pose
   rather than a fabricated skeletal one.
-- **`QuestLog` (Milestone 26) has no reverse-engineered retail quest
-  triggers to drive it from**: real quest activation/completion is driven
-  by `add_quest`/`complete_quest` calls embedded in `.ape` dialogue
-  scripts, and `anox-ape`'s binary command encoding for those calls was
-  never decoded (see the `.ape` entry above on its undecoded ~48-byte
-  sub-record). `QuestLog` instead advances through the real 73 root
-  `#quest` catalog in file order on map entry/battle victory - a
-  documented reimplementation choice extending the same precedent as
-  Milestone 22's monster-to-`.bed` assignment, not reverse-engineered
-  retail behavior.
+- **`QuestLog` (Milestone 26) still doesn't use real retail quest
+  triggers, though the commands themselves are now decoded**: after
+  Milestone 26 shipped, a focused re-investigation of `.ape`'s "what
+  drives quest state" question found that real `add_quest`/
+  `complete_quest`/`cancel_quest`/`is_quest_done` calls are embedded as
+  complete, plain string tokens - not inside the undecoded ~48-byte
+  sub-record as originally suspected, and needing no new binary decoding
+  at all (`anox-ape`'s existing confirmed string-scan already finds them;
+  see `ApeFile::quest_commands`). 891 real occurrences across all 137
+  `GAMEFLOW.dat` files, 92.5% of which name a real `quest.gdb` entry
+  exactly. What's still missing is *trigger-condition* linkage: which
+  specific dialogue line/player choice fires a given command, since the
+  surrounding `.ape` control-flow structure (jump/`id` tokens, the
+  sub-records) remains undecoded - so `QuestLog` still can't be wired to
+  real retail triggers yet, and keeps its Milestone 26 reimplementation-
+  choice progression (advancing through the real 73-entry root quest
+  catalog in file order on map entry/battle victory, the same precedent
+  Milestone 22 set for its monster-to-`.bed` assignment). A real quest
+  *name* catalog with real trigger *commands* now exists in decoded form
+  (`ApeFile::quest_commands`) for whenever the control-flow piece gets
+  tackled.
 
 ## Workflow conventions
 
