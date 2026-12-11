@@ -761,13 +761,30 @@ entries once they're no longer relevant.
   `BREBS_EXPLAIN_SOCK`, completes `Know About Sock`, and adds
   `Have Sock For Eddie`.
 
-  **Still open:** `anox-game` has not yet migrated its interactive NPC
-  dialogue from flattened `DialogueLine` summaries to `enter_window` /
-  `select_choice` / `advance_window`, and it does not persist/synchronize
-  APE gamevars with its save state. The library interpreter and corpus
-  validation are ready, but dialogue-driven quest changes therefore are
-  not yet applied in live gameplay. Keep the existing safeguard: do not
-  restore quest changes based on map/file order or battle outcome.
+  **Game integration:** `anox-game` now loads the map's compiled `.ape`,
+  associates NPCs with speaker-matched window IDs, enters those windows,
+  shows conditional dialogue choices, and routes continue/choice input
+  through `advance_window` / `select_choice`. It also runs `think_switch`
+  while the window is active, refreshes conditional text after gamevar
+  changes, synchronizes APE quest state into the Fatima Quests tab, and
+  serializes numeric/string gamevars and active/completed quests with saves.
+  The retail `bricksd.ape` window `93235` -> switch `93240` path is covered by
+  corpus validation; game integration has a synthetic quest-choice regression,
+  a retail Zordo window/choice-flow test, and save/load regression coverage.
+  A live `--dialogue-demo` screenshot was captured and inspected to confirm
+  the real APE choice text and selection indicator render in the dialogue HUD.
+
+  **Remaining limitations:** BSP NPCs are associated with APE windows by
+  speaker-name matching because the assets do not expose an exact
+  entity-to-window mapping. The interpreter returns non-quest `ApeEffect`s,
+  but the runtime currently applies quest effects only; inventory/shop/audio
+  actions from APE `Extern`/console commands are not generally executed.
+  No-dialogue map-transition handling evaluates switch trees against the
+  live `ApeState` and only applies quest changes from a switch branch that
+  emits an actual `Console("map ...")` effect. The map-entry switch is still
+  identified by scanning that map's no-dialogue `.ape` switches because the
+  retail data does not encode a separate entrypoint. Continue to avoid quest
+  changes from arbitrary map/file order or battle outcomes.
 
 ## Workflow conventions
 

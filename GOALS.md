@@ -60,7 +60,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ## Near-Term Goals (Next Up)
 
-- [ ] **Accurate APE quest triggers** — `anox-ape` now parses compiled windows, switch trees, flow IDs, logic expressions and format parameters, and exposes a stateful interpreter for conditions, gamevars, choices, switch calls, and quest commands. All 175 retail `.ape` files parse; the validator also enters all 9,440 `GAMEFLOW.dat` windows, traverses all 1,177 choices, and executes all 9,131 switches. Remaining: wire the interpreter into `anox-game`'s interactive NPC dialogue and persist/synchronize APE gamevars with save state; the current runtime still presents the legacy flattened dialogue summaries. See `MEMORY.md`'s APE entry.
+- [x] **APE dialogue quest triggers** — `anox-game` now enters matched compiled APE windows for NPC dialogue, evaluates conditions, presents and follows player choices, runs window/switch flows (including `think_switch`), and synchronizes emitted quest state into the Fatima Quests tab. APE numeric/string gamevars and active/completed quests persist through save/load. `anox-ape` validates all 175 retail files and executes all 9,131 switches, 9,440 windows, and 1,177 choices. NPC-to-window association still uses the available speaker-name match, and non-quest engine effects are returned by the interpreter but not all implemented by the game. See `MEMORY.md`'s APE entry.
 
 ---
 
@@ -86,4 +86,4 @@ Inventory from full `anoxdata/` corpus (18,645 entries across 10 archives — al
   - [x] MysTech as a real equip/use gameplay mechanic, not just a static Fatima catalog tab (Milestone 24)
   - [x] Auto-triggered Cinemachronox intro cutscenes on real map entry, not just an explicit `--cine` script name (Milestone 25)
   - [x] Active-party swapping across all 7 real party members (Milestone 26)
-  - [ ] Apply quest state from actual APE flow/condition execution rather than a map-order or battle-win approximation
+  - [x] Apply dialogue quest state from actual APE flow/condition execution rather than a map-order or battle-win approximation
