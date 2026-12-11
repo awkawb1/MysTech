@@ -43,9 +43,26 @@
 //!   harmless trailing pad byte. This parser only requires
 //!   `data.len() >= ofs_end as usize`, not equality.
 //!
-//! GL commands (`glcmds`) are exposed as a raw `&[i32]` - the vanilla
-//! Quake II render-hint encoding is assumed but not verified, and is low
-//! priority (not needed to read geometry/animation data correctly).
+//! GL commands (`glcmds`) are exposed as a raw `&[i32]`. The vanilla Quake
+//! II render-hint encoding (a sequence of `i32 count` followed by `|count|`
+//! groups of `[f32 s, f32 t, i32 vertex_index]`, terminated by `count == 0`;
+//! `count > 0` is a `GL_TRIANGLE_STRIP`, `count < 0` is a `GL_TRIANGLE_FAN`)
+//! is now confirmed, not just assumed: decoding every real file's `glcmds`
+//! under this rule and re-triangulating the strips/fans reproduces the
+//! exact same triangle vertex-index multiset as the independently-decoded
+//! `triangles` lump for 1,947/1,953 real files, with zero out-of-bounds
+//! reads or missing terminators anywhere in the corpus (see
+//! `examples/validate.rs`). The remaining 6 files (`monsters\crimocon.md2`,
+//! `monsters\rbhamster.md2`, `monsters\sservant.md2`,
+//! `objects\arcade_bugaboo.md2`, `objects\arcade_pooper.md2`,
+//! `objects\cas-arcade-2.md2`) each differ by exactly one triangle: the
+//! `triangles` lump stores a degenerate triangle (two identical vertex
+//! indices, e.g. `[99, 117, 117]`) at the position where `glcmds`'s
+//! strip/fan re-triangulation produces a real, non-degenerate one (e.g.
+//! `[99, 111, 117]`) - a real authoring-pipeline inconsistency between the
+//! format's two redundant triangle encodings in the original retail data,
+//! not a decoding error (both encodings still parse and triangulate
+//! cleanly; only that one triangle's vertices differ).
 //!
 //! # Binary layout
 //!
