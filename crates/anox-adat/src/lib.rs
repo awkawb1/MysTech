@@ -42,15 +42,21 @@
 //! 128..132  u32 LE  offset            - absolute file offset of this entry's data
 //! 132..136  u32 LE  decompressed_size - size after zlib inflate
 //! 136..140  u32 LE  compressed_size   - size of the zlib stream in the file
-//! 140..144  u32 LE  checksum          - algorithm unknown. Ruled out
-//!           against the full real dataset (18,645 entries across all
-//!           10 archives, including every stored-raw entry): CRC-32
-//!           (IEEE) of the decompressed bytes, CRC-32 of the on-disk
-//!           (compressed) bytes, CRC-32 of the entry name, Adler-32 of
-//!           the decompressed bytes, and the zlib stream's own trailing
-//!           Adler-32 (both byte orders) - zero matches for all of
-//!           these across every entry. Treated as opaque; not needed
-//!           for correct extraction.
+//! 140..144  u32 LE  checksum          - 32-bit case-insensitive,
+//!           path-separator-ignoring filename hash (not a payload checksum!),
+//!           confirmed against all 18,645/18,645 entries across all 10 retail
+//!           archives (0 mismatches). Computed by [`name_hash`]: uppercase
+//!           ASCII letters (`a`–`z` -> `A`–`Z`), skip `\` (and `/`), and
+//!           accumulate each remaining byte with wrapping 32-bit addition
+//!           after a plain left shift by `(4 * k) % 32` bits (i.e. shifts
+//!           `0, 4, 8, ..., 28, 0, 4, ...` — NOT bit rotation). Because shifts
+//!           at `28` truncate the upper nibble of the byte and adjacent 4-bit
+//!           lanes can cancel via carry, the retail corpus contains 14 natural
+//!           within-archive hash collisions (e.g. `bugaboo\balien0.pcx` and
+//!           `bugaboo\ralien0.pcx` both hash to `0xa5890056`, since
+//!           `('R' - 'B') << 28 == 0x10 << 28 == 0 mod 2^32`). Retail v1.02's
+//!           `anoxaux.dll` actually ignores this stored field on mount and
+//!           re-hashes filenames internally with `auxPerlHash`.
 //! ```
 //!
 //! Entry data is normally raw zlib (RFC 1950, `0x78 0xda`/`0x78 0x9c`
@@ -78,7 +84,31 @@ pub struct AdatEntry {
     pub offset: u32,
     pub decompressed_size: u32,
     pub compressed_size: u32,
+    /// 32-bit filename hash matching [`name_hash(&self.name)`](name_hash).
     pub checksum: u32,
+}
+
+/// Computes the 32-bit filename hash stored in each `ADAT` directory entry's
+/// `checksum` field (record bytes `140..144`).
+///
+/// Uppercases ASCII letters (`a`–`z` -> `A`–`Z`), skips `\` (confirmed on all
+/// subdirectory paths across the 18,645-entry retail corpus) and `/` (treated
+/// identically for separator-agnostic lookups; `/` does not appear in retail
+/// directory tables), and accumulates each remaining byte left-shifted by
+/// `0, 4, 8, ..., 28, 0, 4, ...` bits (plain 32-bit left shift, not rotate)
+/// with wrapping 32-bit addition.
+pub fn name_hash(name: &str) -> u32 {
+    let mut hash: u32 = 0;
+    let mut shift: u32 = 0;
+    for &b in name.as_bytes() {
+        if b == b'\\' || b == b'/' {
+            continue;
+        }
+        let c = b.to_ascii_uppercase() as u32;
+        hash = hash.wrapping_add(c << shift);
+        shift = (shift + 4) & 31;
+    }
+    hash
 }
 
 /// An open `ADAT` archive, with its directory table parsed up front.

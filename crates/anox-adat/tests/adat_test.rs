@@ -1,4 +1,4 @@
-use anox_adat::AdatArchive;
+use anox_adat::{name_hash, AdatArchive};
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -52,4 +52,40 @@ fn every_entry_in_every_fixture_round_trips() {
             assert!(!data.is_empty(), "{fname}: {name} decompressed to 0 bytes");
         }
     }
+}
+
+#[test]
+fn every_entry_checksum_matches_name_hash() {
+    for fname in ["BATTLE.dat", "OBJECTS.dat", "SPRITES.dat"] {
+        let archive = AdatArchive::open(fixture(fname)).expect("open fixture");
+        for entry in archive.entries() {
+            assert_eq!(
+                name_hash(&entry.name),
+                entry.checksum,
+                "{fname}: hash mismatch for {}",
+                entry.name
+            );
+        }
+    }
+}
+
+#[test]
+fn name_hash_known_values_and_properties() {
+    // Exact values from retail SPRITES.dat, OBJECTS.dat, and BATTLE.dat.
+    assert_eq!(name_hash("bb1.tga"), 0x45c7_1562);
+    assert_eq!(name_hash("bugs.gdb"), 0x68a3_7c92);
+    assert_eq!(name_hash(r"monsters\alley_goon.gdb"), 0xc85f_c76d);
+    assert_eq!(name_hash(r"ai\detta_goon_1.txt"), 0xa80c_d2a0);
+    assert_eq!(name_hash(r"ai\detta_goon_2.txt"), 0xa81c_d2a0);
+
+    // Case-insensitive and separator-ignoring.
+    assert_eq!(name_hash("BB1.TGA"), name_hash("bb1.tga"));
+    assert_eq!(
+        name_hash("monsters/alley_goon.gdb"),
+        name_hash(r"monsters\alley_goon.gdb")
+    );
+
+    // Known real retail collision in GAMEFLOW.dat: ('R' - 'B') << 28 == 0 mod 2^32.
+    assert_eq!(name_hash(r"bugaboo\balien0.pcx"), 0xa589_0056);
+    assert_eq!(name_hash(r"bugaboo\ralien0.pcx"), 0xa589_0056);
 }
