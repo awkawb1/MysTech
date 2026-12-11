@@ -240,12 +240,35 @@ fn main() {
                                 );
                             }
                         }
+                        println!("=== bricksd.ape Sock conversation window chain ===");
+                        for w in ape
+                            .windows
+                            .iter()
+                            .filter(|w| (93_205..=93_245).contains(&w.id))
+                        {
+                            println!(
+                                "  window {} titles={:?} bodies={:?} choices={:?} goto={:?} start={:?} think={:?} finish={:?} talk={:?} cam={:?}",
+                                w.id,
+                                w.titles.iter().map(|t| (&t.text, &t.condition)).collect::<Vec<_>>(),
+                                w.bodies.iter().map(|b| (&b.text, &b.condition)).collect::<Vec<_>>(),
+                                w.choices.iter().map(|c| (&c.text, c.flow_id, &c.condition)).collect::<Vec<_>>(),
+                                w.goto,
+                                w.start_switch,
+                                w.think_switch,
+                                w.finish_switch,
+                                w.talk.as_ref().map(|t| &t.strings),
+                                w.cam.as_ref().map(|c| &c.strings),
+                            );
+                        }
                     }
-                    // Walk the real retail window -> switch quest path, not
-                    // just the switch in isolation.
+                    // Walk the real retail entry switch -> conditioned window
+                    // -> quest switch path, not just the quest switch alone.
                     let mut st = ApeState::new();
+                    st.set_float("MET_CHARLIE", 1.0);
+                    let entry = ape.follow_flow(93_201, &mut st);
+                    assert_eq!(entry.next_window, Some(93_235));
                     let start = ape
-                        .enter_window(93_235, &mut st)
+                        .enter_window(entry.next_window.unwrap(), &mut st)
                         .expect("bricksd.ape window 93235 should parse");
                     assert_eq!(start.goto_flow, Some(93_240));
                     let result = ape.advance_window(&start, &mut st);

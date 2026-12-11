@@ -630,6 +630,71 @@ impl QuestCommand {
     }
 }
 
+/// A real party-inventory/money script command embedded as an `extern`
+/// string inside `.ape` (`addnew_to_inventory`/`remove_from_inventory`/
+/// `is_in_inventory`/`add_money`/`remove_money`/`check_money`, confirmed
+/// against the retail `GAMEFLOW.dat` + `BATTLE.dat` corpus - see
+/// `examples/validate.rs`'s inventory-command coverage report). A handful of
+/// retail occurrences pass the item name or amount through an indirect
+/// gamevar token (e.g. `addnew_to_inventory @dbgdb_name$`) rather than a
+/// literal; those intentionally don't parse here (left as an opaque
+/// `ApeEffect::Extern`) since resolving them needs the live `ApeState`, not
+/// just the command text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InventoryCommand {
+    AddItem(String),
+    RemoveItem(String),
+    IsInInventory { item: String, gamevar: String },
+    AddMoney(u32),
+    RemoveMoney(u32),
+    CheckMoney(String),
+}
+
+impl InventoryCommand {
+    /// Parses one command string as an inventory/money command, if it
+    /// matches `addnew_to_inventory`/`remove_from_inventory`/
+    /// `is_in_inventory`/`add_money`/`remove_money`/`check_money` with a
+    /// literal (quoted or bare) argument.
+    pub fn parse(text: &str) -> Option<Self> {
+        fn literal_arg(rest: &str) -> Option<&str> {
+            let rest = rest.trim();
+            if let Some(stripped) = rest.strip_prefix('"') {
+                stripped.strip_suffix('"')
+            } else if !rest.is_empty() && !rest.starts_with('@') {
+                Some(rest)
+            } else {
+                None
+            }
+        }
+        if let Some(rest) = text.strip_prefix("addnew_to_inventory ") {
+            return Some(InventoryCommand::AddItem(literal_arg(rest)?.to_string()));
+        }
+        if let Some(rest) = text.strip_prefix("remove_from_inventory ") {
+            return Some(InventoryCommand::RemoveItem(literal_arg(rest)?.to_string()));
+        }
+        if let Some(rest) = text.strip_prefix("is_in_inventory ") {
+            let (item, gamevar) = rest.trim().rsplit_once(' ')?;
+            return Some(InventoryCommand::IsInInventory {
+                item: literal_arg(item)?.to_string(),
+                gamevar: gamevar.trim().to_string(),
+            });
+        }
+        if let Some(rest) = text.strip_prefix("add_money ") {
+            return Some(InventoryCommand::AddMoney(rest.trim().parse().ok()?));
+        }
+        if let Some(rest) = text.strip_prefix("remove_money ") {
+            return Some(InventoryCommand::RemoveMoney(rest.trim().parse().ok()?));
+        }
+        if let Some(rest) = text.strip_prefix("check_money ") {
+            let gamevar = rest.trim();
+            if !gamevar.is_empty() {
+                return Some(InventoryCommand::CheckMoney(gamevar.to_string()));
+            }
+        }
+        None
+    }
+}
+
 /// A fully parsed `.ape` file.
 #[derive(Debug, Clone)]
 pub struct ApeFile {
@@ -1054,7 +1119,7 @@ impl ApeFile {
             let res = self.execute_switch(target_id, state);
             out.effects.extend(res.effects);
             out.next_window = res.next_window;
-            out.closed = res.closed || res.next_window.is_none();
+            out.closed = res.next_window.is_none();
         } else {
             out.closed = true;
         }
@@ -1092,13 +1157,10 @@ impl ApeFile {
             };
             match self.exec_node(root, state, out, budget) {
                 ControlFlow::Continue => return,
-                ControlFlow::Close => {
-                    out.closed = true;
-                    return;
-                }
                 ControlFlow::Goto(target_id) => {
                     if self.window(target_id).is_some() {
                         out.next_window = Some(target_id);
+                        out.closed = false;
                         return;
                     } else if self.switch(target_id).is_some() {
                         current_switch = target_id;
@@ -1180,12 +1242,8 @@ impl ApeFile {
                     let target = state.format_text(&n.command, &n.params);
                     if let Some(id) = parse_flow_id(&target) {
                         self.exec_switch_inner(id, state, out, budget);
-                        if out.closed || out.next_window.is_some() {
-                            return if out.closed {
-                                ControlFlow::Close
-                            } else {
-                                ControlFlow::Continue
-                            };
+                        if let Some(next_window) = out.next_window {
+                            return ControlFlow::Goto(next_window);
                         }
                     }
                     ControlFlow::Continue
@@ -1195,6 +1253,9 @@ impl ApeFile {
                     if let Some(qc) = QuestCommand::parse(&formatted) {
                         state.apply_quest_command(&qc);
                         out.effects.push(ApeEffect::Quest(qc));
+                    } else if let Some(ic) = InventoryCommand::parse(&formatted) {
+                        state.apply_inventory_command(&ic);
+                        out.effects.push(ApeEffect::Inventory(ic));
                     } else if !formatted.is_empty() {
                         out.effects.push(ApeEffect::Extern(formatted));
                     }
@@ -1250,7 +1311,8 @@ impl ApeFile {
                 }
                 SwitchCmdType::CloseWindow => {
                     out.effects.push(ApeEffect::CloseWindow);
-                    ControlFlow::Close
+                    out.closed = true;
+                    ControlFlow::Continue
                 }
                 SwitchCmdType::LoadApe => {
                     out.effects
@@ -1293,7 +1355,6 @@ impl ApeFile {
 enum ControlFlow {
     Continue,
     Goto(u32),
-    Close,
 }
 
 /// Parses a `"bank:entry"` reference (e.g. `"9:3240"` -> `93240`) or a plain
@@ -1408,6 +1469,7 @@ pub struct ActiveWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApeEffect {
     Quest(QuestCommand),
+    Inventory(InventoryCommand),
     Console(String),
     Extern(String),
     Echo(String),
@@ -1441,6 +1503,8 @@ pub struct ApeState {
     string_vars: HashMap<String, String>,
     active_quests: Vec<String>,
     completed_quests: HashSet<String>,
+    items: HashMap<String, u32>,
+    money: u32,
 }
 
 impl ApeState {
@@ -1530,6 +1594,78 @@ impl ApeState {
     {
         self.active_quests = active.into_iter().collect();
         self.completed_quests = completed.into_iter().collect();
+    }
+
+    /// Current party credits, synchronized by the host game before/after a
+    /// dialogue step (mirrors `set_quests`/`active_quests` for quests).
+    pub fn money(&self) -> u32 {
+        self.money
+    }
+
+    pub fn set_money(&mut self, money: u32) {
+        self.money = money;
+    }
+
+    /// Current party item counts (keyed by the item's own display name, as
+    /// quoted in the retail `.ape` command text / `OBJECTS.dat`).
+    pub fn items(&self) -> &HashMap<String, u32> {
+        &self.items
+    }
+
+    /// Synchronizes inventory state from an external authoritative source
+    /// (e.g. the host game's party inventory before entering a dialogue
+    /// window).
+    pub fn set_items<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (String, u32)>,
+    {
+        self.items = items.into_iter().collect();
+    }
+
+    pub fn item_count(&self, name: &str) -> u32 {
+        self.items
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    }
+
+    /// Applies one [`InventoryCommand`] directly to this state (including
+    /// writing the query result into `gamevar` for `IsInInventory`/
+    /// `CheckMoney`).
+    pub fn apply_inventory_command(&mut self, cmd: &InventoryCommand) {
+        fn existing_key(items: &HashMap<String, u32>, name: &str) -> Option<String> {
+            items.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()
+        }
+        match cmd {
+            InventoryCommand::AddItem(name) => {
+                let key = existing_key(&self.items, name).unwrap_or_else(|| name.clone());
+                *self.items.entry(key).or_insert(0) += 1;
+            }
+            InventoryCommand::RemoveItem(name) => {
+                if let Some(key) = existing_key(&self.items, name) {
+                    if let Some(count) = self.items.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.items.remove(&key);
+                        }
+                    }
+                }
+            }
+            InventoryCommand::IsInInventory { item, gamevar } => {
+                let has = if self.item_count(item) > 0 { 1.0 } else { 0.0 };
+                self.set_float(gamevar, has);
+            }
+            InventoryCommand::AddMoney(amount) => {
+                self.money = self.money.saturating_add(*amount);
+            }
+            InventoryCommand::RemoveMoney(amount) => {
+                self.money = self.money.saturating_sub(*amount);
+            }
+            InventoryCommand::CheckMoney(gamevar) => {
+                self.set_float(gamevar, self.money as f32);
+            }
+        }
     }
 
     /// Applies one [`QuestCommand`] directly to this state (including writing

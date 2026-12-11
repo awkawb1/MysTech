@@ -284,6 +284,44 @@ fn is_quest_done_updates_the_named_gamevar() {
 }
 
 #[test]
+fn close_window_emits_effect_but_does_not_skip_following_switch_nodes() {
+    let add_quest = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "add_quest \"Know Where Eddie Is\"".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: None,
+    };
+    let set_var = SwitchNode {
+        cmd_type: SwitchCmdType::Set,
+        command: "MET_CHARLIE".to_string(),
+        params: Vec::new(),
+        logic: Some(LogicExpr::FloatConst(1.0)),
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(add_quest)),
+    };
+    let root = SwitchNode {
+        cmd_type: SwitchCmdType::CloseWindow,
+        command: String::new(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(set_var)),
+    };
+    let ape = switch_file(root);
+    let mut state = ApeState::new();
+    let result = ape.execute_switch(20_001, &mut state);
+    assert!(result.closed);
+    assert!(result.effects.contains(&anox_ape::ApeEffect::CloseWindow));
+    assert_eq!(state.get_float("MET_CHARLIE"), 1.0);
+    assert!(state.is_quest_active("Know Where Eddie Is"));
+}
+
+#[test]
 fn map_transition_commands_follow_the_conditioned_compiled_branch() {
     let map_command = SwitchNode {
         cmd_type: SwitchCmdType::Console,
@@ -422,4 +460,115 @@ fn decodes_gameflow_text_and_fatima_glossary() {
     // Windows-1252 accented characters from anox_credits.txt (0xE1='á', 0xF1='ñ')
     let credits = anox_ape::decode_gameflow_text(b"El Pu\xf1o / Jos\xe1\r\n");
     assert_eq!(credits, "El Puño / Josá\n");
+}
+
+#[test]
+fn inventory_command_parses_real_retail_extern_syntax() {
+    use anox_ape::InventoryCommand;
+
+    assert_eq!(
+        InventoryCommand::parse("addnew_to_inventory \"Baneslaught\""),
+        Some(InventoryCommand::AddItem("Baneslaught".to_string()))
+    );
+    assert_eq!(
+        InventoryCommand::parse("remove_from_inventory \"Art Piece 1\""),
+        Some(InventoryCommand::RemoveItem("Art Piece 1".to_string()))
+    );
+    assert_eq!(
+        InventoryCommand::parse("addnew_to_inventory MysDevice"),
+        Some(InventoryCommand::AddItem("MysDevice".to_string())),
+        "a handful of retail commands pass a bare (unquoted) item name"
+    );
+    assert_eq!(
+        InventoryCommand::parse("is_in_inventory \"Atomic Debinder\" @weapon"),
+        Some(InventoryCommand::IsInInventory {
+            item: "Atomic Debinder".to_string(),
+            gamevar: "@weapon".to_string()
+        })
+    );
+    assert_eq!(
+        InventoryCommand::parse("add_money 200"),
+        Some(InventoryCommand::AddMoney(200))
+    );
+    assert_eq!(
+        InventoryCommand::parse("remove_money 175"),
+        Some(InventoryCommand::RemoveMoney(175))
+    );
+    assert_eq!(
+        InventoryCommand::parse("check_money @funds"),
+        Some(InventoryCommand::CheckMoney("@funds".to_string()))
+    );
+
+    // A few retail occurrences route the item name/amount through an
+    // indirect gamevar token (`@dbgdb_name$`) rather than a literal - these
+    // intentionally don't parse (see `InventoryCommand`'s docs).
+    assert_eq!(
+        InventoryCommand::parse("addnew_to_inventory @dbgdb_name$"),
+        None
+    );
+    assert_eq!(InventoryCommand::parse("shop_add_object \"Bane\" 5"), None);
+}
+
+#[test]
+fn switch_interpreter_applies_inventory_and_money_commands() {
+    let check_money = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "check_money @funds".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: None,
+    };
+    let remove_money = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "remove_money 50".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(check_money)),
+    };
+    let add_item = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "addnew_to_inventory \"Baneslaught\"".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(remove_money)),
+    };
+    let add_money = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "add_money 200".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(add_item)),
+    };
+    let ape = switch_file(add_money);
+    let mut state = ApeState::new();
+    let result = ape.execute_switch(20_001, &mut state);
+
+    assert_eq!(state.money(), 150);
+    assert_eq!(
+        state.item_count("baneslaught"),
+        1,
+        "item lookup is case-insensitive"
+    );
+    assert_eq!(state.get_float("funds"), 150.0);
+    assert_eq!(
+        result.effects,
+        vec![
+            anox_ape::ApeEffect::Inventory(anox_ape::InventoryCommand::AddMoney(200)),
+            anox_ape::ApeEffect::Inventory(anox_ape::InventoryCommand::AddItem(
+                "Baneslaught".to_string()
+            )),
+            anox_ape::ApeEffect::Inventory(anox_ape::InventoryCommand::RemoveMoney(50)),
+            anox_ape::ApeEffect::Inventory(anox_ape::InventoryCommand::CheckMoney(
+                "@funds".to_string()
+            )),
+        ]
+    );
 }
