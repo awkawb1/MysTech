@@ -39,10 +39,74 @@ fn newsring_three_skins_with_blank_first_slot() {
 }
 
 #[test]
-fn rowdy_ctc_new_unsupported_version() {
+fn rowdy_ctc_new_version_8_parses_byte_exact() {
     let data = fixture("rowdy.ctc_new");
-    let err = CtcModel::parse(&data).unwrap_err();
-    assert!(matches!(err, CtcError::UnsupportedVersion(8)));
+    let model = CtcModel::parse(&data).unwrap();
+
+    assert_eq!(model.header.version, 8);
+    assert_eq!(model.header.num_skins, 4);
+    assert_eq!(model.skins, vec!["newrowdy.bmp".to_string(); 4]);
+    // The skins table does NOT start at the fixed byte 144 that every real
+    // `version == 11` file uses - this is the one confirmed structural
+    // difference that makes v8 need its own header parse.
+    assert_ne!(model.section_table[0], 144 + 64 * 4);
+    assert_eq!(model.section_table[0], 388, "skins table ends at byte 388, not 144+64*4");
+    assert_eq!(model.section_table[15] as usize, data.len());
+
+    assert_eq!(model.num_triangles(), 608);
+    assert_eq!(model.num_keyframes(), 263);
+    assert_eq!(model.sections.vertex_block_a.len(), 316);
+    assert_eq!(model.sections.vertex_block_b, model.sections.vertex_block_a);
+    assert_eq!(model.vertices().len(), 316);
+    assert_eq!(model.triangles().len(), 608);
+    assert_eq!(model.sections.block_164.len(), 30, "30 skeleton bones");
+    assert!(model.sections.stgw_chunk.starts_with(b"STGW"));
+    let weights = model.vertex_weights.as_ref().expect("v8 STGW chunk should decode");
+    assert_eq!(weights.len(), 316);
+    assert_eq!(model.sections.block_g.len(), 14, "14 named animation sequences");
+    assert_eq!(model.sections.bones.len(), 291, "291 secondary vertex-pair bone records");
+    assert_eq!(model.sections.frames.len(), 608);
+    assert!(
+        model.sections.frame_tail.is_empty(),
+        "the one real v8 file has no trailing corner-color data"
+    );
+
+    // Facial morph targets, named exactly like v11's (`1_Mouth_A`, ...) -
+    // confirms the payload section *semantics* are shared across versions,
+    // only the header differs.
+    assert!(!model.sections.names_and_data.is_empty());
+    assert!(model
+        .sections
+        .names_and_data
+        .windows(9)
+        .any(|w| w == b"1_Mouth_A"));
+
+    // v8 has no per-skin name/end-index descriptors on disk (unlike v11) -
+    // `skin_groups()` still resolves real triangle-count ranges from the
+    // `num_skins * 4`-byte prefix that *does* exist, summing to the total
+    // triangle count, with an empty (not fabricated) name per group.
+    let groups = model.skin_groups();
+    assert_eq!(groups.len(), 4);
+    assert_eq!(
+        groups.iter().map(|g| g.triangle_count).sum::<usize>(),
+        608
+    );
+    assert!(groups.iter().all(|g| g.name.is_empty()));
+
+    // Every byte of the file is accounted for by the confirmed sections -
+    // no gap and no leftover past the last one.
+    let skins_end = model.section_table[0] as usize;
+    assert_eq!(skins_end + model.payload.len(), data.len());
+}
+
+#[test]
+fn version_9_and_10_remain_unsupported() {
+    for bad_version in [9u16, 10] {
+        let mut data = fixture("backdrop_a.ctc");
+        data[4..8].copy_from_slice(&(bad_version as u32).to_le_bytes());
+        let err = CtcModel::parse(&data).unwrap_err();
+        assert!(matches!(err, CtcError::UnsupportedVersion(v) if v == bad_version));
+    }
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! Reader for Anachronox's proprietary `SMDL` model format (`.ctc` files).
 //!
-//! `.ctc` files live inside `MODELS.dat` (140 of them in the retail game,
-//! plus one `.ctc_new` variant) and are a *different* model format from
+//! `.ctc` files live inside `MODELS.dat` (141 of them in the retail game:
+//! 140 `version == 11` plus one `version == 8` `.ctc_new` variant, both
+//! parsed by this crate) and are a *different* model format from
 //! `.md2` ([`anox_md2`]) entirely — used for Anachronox's main characters
 //! (`npcs\*.ctc`, `stiletto\*.ctc`, `rho\*.ctc`, `grumpos\*.ctc`, ...) and
 //! for "mystech"/particle-style effects. Unlike `.md2` (a lightly modified
@@ -18,8 +19,10 @@
 //! [4..8)     u32 LE  version_packed
 //!              low 16 bits:  base version. 11 in 140/141 real files; one
 //!                            file (`npcs\rowdy.ctc_new`) has 8 instead and
-//!                            uses a different, unconfirmed header layout —
-//!                            NOT supported by this crate (see below).
+//!                            uses a different header layout (same payload
+//!                            section formats, shorter/variable-offset
+//!                            header) — see "What's confirmed for
+//!                            `version == 8`" below.
 //!              high 16 bits: usually 0; occasionally a small nonzero value
 //!                            (8, 18) or the classic MSVC debug-heap
 //!                            "uninitialized memory" sentinel 0xCCCC. Opaque
@@ -204,12 +207,53 @@
 //! secondary `bones` records at `raw[15]` but nonzero `block_164` skeleton
 //! bones at `raw[11]`).
 //!
+//! # What's confirmed for `version == 8` (`npcs\rowdy.ctc_new`, the only
+//! example of it in the retail data — byte-exact, zero gaps/leftover bytes,
+//! but necessarily a single-file result since there's no second file to
+//! cross-check against)
+//!
+//! The payload section formats are **identical** to `version == 11` (same
+//! `STGW` per-vertex weights, `block_g` named-animation records with the
+//! same 1-based `flags` start-keyframe convention, `names_and_data` morph
+//! targets named like `1_Mouth_A`/`1_Mouth_B`, `bones` secondary
+//! vertex-pair records with the same `0xCDCDCDCD` reserved-field sentinel)
+//! and even the meaningful header fields live at the *same* byte offsets
+//! through byte 64 (`num_skins` at 20, vertex count at 24, `3*tri_count` at
+//! 28, `tri_count` at 32, keyframe count at 40, animation-sequence count at
+//! 44, bone count at 48, secondary-bone-record count at 64 — all the same
+//! positions [`CtcHeader::raw`] exposes for `version == 11`). What differs:
+//! - The header is 132 bytes, not 144 — 3 fewer trailing `u32`s (bytes
+//!   `68..80` in the `version == 11` layout don't exist here).
+//! - The skins-table byte offset is a **real per-file value** stored at
+//!   byte 68 (`132` in the one real file), not the hardcoded constant 144
+//!   every `version == 11` file uses — this is *why* it needs a different
+//!   header parse at all. The matching table[0]-equivalent (skins-table
+//!   end) follows immediately at byte 72.
+//! - The remaining section table is 14 entries (bytes `76..132`) instead of
+//!   16, with an opaque/uninitialized entry at the same *relative* position
+//!   (right after the `block_g` boundary, exactly like `version == 11`'s
+//!   known-unreliable entry 8) plus one additional opaque entry at the
+//!   relative position where `version == 11` would separate
+//!   `per_skin_extra`'s two sub-parts.
+//! - `per_skin_extra` only has its `num_skins * 4`-byte triangle-count
+//!   prefix on disk — the `num_skins * 12`-byte per-skin name/end-index
+//!   descriptor table that `version == 11` always has was never emitted by
+//!   this version's exporter. [`CtcModel::skin_groups`] still resolves real
+//!   per-skin triangle ranges from the counts alone; its `name` field is
+//!   empty for `version == 8` models (not fabricated) since the real
+//!   per-skin texture name is already available via [`CtcModel::skins`].
+//! - There's no separate stored frame-tail count (`version == 11`'s
+//!   `raw[17]`); the corner-color tail is simply whatever bytes remain
+//!   after the fixed-size `frames` region (zero, in the one real file).
+//!
+//! [`CtcModel::parse`] parses this variant directly (no separate error
+//! path), validated by re-running every `version == 11` quality check
+//! (geometry, skeleton/`STGW` bone-index bounds, keyframe ranges, morph
+//! blending, frame-0 skinning) against it in `examples/validate.rs` — all
+//! pass, bringing full-corpus `.ctc` coverage to **141/141**.
+//!
 //! # What's NOT confirmed / explicitly out of scope
 //!
-//! - The `version == 8` variant (`npcs\rowdy.ctc_new`, the only example of
-//!   it in the retail data) uses a different header layout entirely — its
-//!   skins table is not at a fixed byte 144, and this crate does not parse
-//!   it. [`CtcModel::parse`] returns [`CtcError::UnsupportedVersion`] for it.
 //! - Inside `block_164` (skeleton bones), bytes `16..100` contain bone rest
 //!   offsets/lengths/angles that are partially observed (`f[8]` matches child
 //!   rest offset `f[5]`) but not yet evaluated into a full forward-kinematics
@@ -265,6 +309,19 @@ const SKIN_SLOT_LEN: usize = 64;
 const SECTION_TABLE_OFFSET: usize = 80;
 const SECTION_TABLE_LEN: usize = 16;
 const SUPPORTED_VERSION: u16 = 11;
+
+// `version == 8` (`npcs\rowdy.ctc_new`, the only real example) uses a
+// shorter, variable-skin-table-offset header - see the module docs' "What's
+// confirmed for `version == 8`" section. Confirmed byte-exact (zero gaps,
+// zero leftover bytes) against that one file only; there is no second
+// example in the retail corpus to validate further.
+const LEGACY_VERSION: u16 = 8;
+const LEGACY_RAW_LEN: usize = 16;
+const LEGACY_SKIN_START_OFFSET: usize = 68;
+const LEGACY_SKINS_END_OFFSET: usize = 72;
+const LEGACY_SECTION_TABLE_OFFSET: usize = 76;
+const LEGACY_SECTION_TABLE_LEN: usize = 14;
+const LEGACY_HEADER_LEN: usize = 132;
 
 /// The fixed 144-byte `SMDL` header, with only the confirmed fields named.
 #[derive(Debug, Clone)]
@@ -512,7 +569,7 @@ impl fmt::Display for CtcError {
             CtcError::TooShort => write!(f, "file too short to contain an SMDL header"),
             CtcError::BadMagic => write!(f, "not an SMDL file (bad magic)"),
             CtcError::UnsupportedVersion(v) => {
-                write!(f, "unsupported SMDL version {v} (only version 11 is parsed)")
+                write!(f, "unsupported SMDL version {v} (only versions 8 and 11 are parsed)")
             }
             CtcError::InvariantViolation(msg) => write!(f, "SMDL structure invariant violated: {msg}"),
             CtcError::SectionOutOfBounds(msg) => write!(f, "SMDL section out of bounds: {msg}"),
@@ -563,7 +620,7 @@ impl CtcModel {
     /// Parses a `.ctc` file's bytes (already extracted from `MODELS.dat`
     /// via `anox-adat`).
     pub fn parse(data: &[u8]) -> Result<Self, CtcError> {
-        if data.len() < HEADER_LEN {
+        if data.len() < LEGACY_HEADER_LEN {
             return Err(CtcError::TooShort);
         }
         if &data[0..4] != MAGIC {
@@ -573,8 +630,14 @@ impl CtcModel {
         let version_packed = read_u32_le(data, 4);
         let version = (version_packed & 0xFFFF) as u16;
         let version_extra = (version_packed >> 16) as u16;
+        if version == LEGACY_VERSION {
+            return parse_legacy_v8(data, version_extra);
+        }
         if version != SUPPORTED_VERSION {
             return Err(CtcError::UnsupportedVersion(version));
+        }
+        if data.len() < HEADER_LEN {
+            return Err(CtcError::TooShort);
         }
 
         let mut raw = [0u32; 19];
@@ -1186,6 +1249,163 @@ fn parse_sections(data: &[u8], raw: &[u32; 19], st: &[u32; SECTION_TABLE_LEN]) -
         return Err(CtcError::InvariantViolation("s13 + raw[7]*40 + raw[17]*4 != file length"));
     }
     let frame_tail = as_records(slice_range(data, frame_end, data.len(), "frame_tail")?, r(17), "frame_tail")?;
+
+    Ok(CtcSections {
+        vertex_block_a,
+        vertex_block_b,
+        section_c,
+        tri_block,
+        block_164,
+        stgw_chunk,
+        block_g,
+        section_h_i,
+        names_and_data,
+        per_skin_extra,
+        bones,
+        frames,
+        frame_tail,
+    })
+}
+
+/// Parses the `version == 8` `SMDL` variant (`npcs\rowdy.ctc_new`, the only
+/// real example in the retail corpus - see the module docs' "What's
+/// confirmed for `version == 8`" section for the byte-exact derivation).
+/// Structurally identical to [`parse_sections`]/[`CtcModel::parse`]'s
+/// `version == 11` path - same field meanings at the same header byte
+/// offsets through `raw[15]` (byte 64), same payload section order and
+/// formulas - except: the skins-table start offset is a real per-file value
+/// (not the hardcoded constant 144), the header carries 3 fewer trailing
+/// `u32`s, and the section table has 15 entries instead of 16 because this
+/// version's exporter never emitted the second half of `per_skin_extra`
+/// (the `num_skins * 12`-byte per-skin name/end-index descriptors) - only
+/// the `num_skins * 4`-byte triangle-count prefix exists on disk.
+fn parse_legacy_v8(data: &[u8], version_extra: u16) -> Result<CtcModel, CtcError> {
+    let mut raw16 = [0u32; LEGACY_RAW_LEN];
+    for (i, slot) in raw16.iter_mut().enumerate() {
+        *slot = read_u32_le(data, 4 + i * 4);
+    }
+    let num_skins = raw16[4];
+
+    let skins_start = read_u32_le(data, LEGACY_SKIN_START_OFFSET);
+    let skins_end = read_u32_le(data, LEGACY_SKINS_END_OFFSET);
+    if skins_end != skins_start + 64 * num_skins {
+        return Err(CtcError::InvariantViolation(
+            "v8 skins_end != skins_start + 64*num_skins",
+        ));
+    }
+
+    // table[0] is the skins-table end (mirrors v11's `section_table[0]`);
+    // table[1..15) are the 14 more `u32`s at a fixed offset, ending in EOF.
+    // table[8] and table[10] are opaque/uninitialized, exactly like v11's
+    // known-unreliable entries - never read directly below.
+    let mut table = [0u32; 15];
+    table[0] = skins_end;
+    for i in 0..LEGACY_SECTION_TABLE_LEN {
+        table[1 + i] = read_u32_le(data, LEGACY_SECTION_TABLE_OFFSET + i * 4);
+    }
+    if table[14] as usize != data.len() {
+        return Err(CtcError::InvariantViolation(
+            "v8 final section-table entry != file length",
+        ));
+    }
+
+    let mut skins = Vec::with_capacity(num_skins as usize);
+    for i in 0..num_skins as usize {
+        let start = skins_start as usize + i * SKIN_SLOT_LEN;
+        skins.push(read_cstr(slice_range(data, start, start + SKIN_SLOT_LEN, "skins")?));
+    }
+
+    let sections = parse_sections_v8(data, &raw16, &table)?;
+    let vertex_weights = parse_vertex_weights(&sections.stgw_chunk, sections.vertex_block_a.len());
+    let payload = data[skins_end as usize..].to_vec();
+
+    let mut raw19 = [0u32; 19];
+    raw19[..LEGACY_RAW_LEN].copy_from_slice(&raw16);
+    let mut section_table16 = [0u32; SECTION_TABLE_LEN];
+    section_table16[..15].copy_from_slice(&table);
+    section_table16[15] = table[14]; // pad to the fixed 16-entry shape with a duplicate EOF, not real file data
+
+    Ok(CtcModel {
+        header: CtcHeader {
+            version: LEGACY_VERSION,
+            version_extra,
+            num_skins,
+            raw: raw19,
+        },
+        skins,
+        section_table: section_table16,
+        payload,
+        sections,
+        vertex_weights,
+    })
+}
+
+/// `version == 8` counterpart to [`parse_sections`] - see
+/// [`parse_legacy_v8`]'s docs for what differs and why.
+fn parse_sections_v8(
+    data: &[u8],
+    raw: &[u32; LEGACY_RAW_LEN],
+    st: &[u32; 15],
+) -> Result<CtcSections, CtcError> {
+    let s = |i: usize| st[i] as usize;
+    let r = |i: usize| raw[i] as usize;
+
+    let vertex_block_a = as_records(slice_range(data, s(0), s(1), "vertex_block_a")?, r(5), "vertex_block_a")?;
+    let vertex_block_b = as_records(slice_range(data, s(1), s(2), "vertex_block_b")?, r(5), "vertex_block_b")?;
+    let section_c = slice_range(data, s(2), s(3), "section_c")?.to_vec();
+    let tri_block = as_records(slice_range(data, s(3), s(4), "tri_block")?, r(6), "tri_block")?;
+    if r(6) != r(7) * 3 {
+        return Err(CtcError::InvariantViolation("raw[6] != 3 * raw[7]"));
+    }
+    let expected_sc_len = (r(6) * 2 + 3) & !3;
+    if section_c.len() != expected_sc_len {
+        return Err(CtcError::InvariantViolation("section_c length != 4-byte-padded 2*raw[6]"));
+    }
+    let block_164 = as_records(slice_range(data, s(4), s(5), "block_164")?, r(11), "block_164")?;
+    let stgw_chunk = slice_range(data, s(5), s(6), "stgw_chunk")?.to_vec();
+    let block_g = as_records(slice_range(data, s(6), s(7), "block_g")?, r(10), "block_g")?;
+    // table[8] is opaque/uninitialized - skip entirely, span straight from
+    // entry 7 to entry 9, exactly like v11's section_table[8].
+    let section_h_i = slice_range(data, s(7), s(9), "section_h_i")?.to_vec();
+    let names_and_data = slice_range(data, s(9), s(11), "names_and_data")?.to_vec();
+
+    // v8 only stores the `num_skins * 4`-byte triangle-count prefix of
+    // `per_skin_extra` - no per-skin name/end-index descriptors exist on
+    // disk in this version. Zero-pad each record to the same 16-byte shape
+    // `CtcModel::skin_groups` expects so it can be reused unchanged; the
+    // real per-skin texture name is already available via `CtcModel::skins`
+    // instead (this crate doesn't fabricate the missing name bytes).
+    let tri_counts = slice_range(data, s(11), s(12), "per_skin_extra (counts)")?;
+    if tri_counts.len() != r(4) * 4 {
+        return Err(CtcError::InvariantViolation(
+            "v8 skin_tri_counts length != num_skins*4",
+        ));
+    }
+    // Reconstruct the same contiguous [all counts][all zeroed descriptors]
+    // byte layout `CtcModel::skin_groups` expects after flattening - the
+    // fixed 16-byte-per-record chunking below is just this struct field's
+    // storage shape, not a semantic boundary (same as v11's).
+    let mut flat = Vec::with_capacity(r(4) * 16);
+    flat.extend_from_slice(tri_counts);
+    flat.resize(r(4) * 16, 0);
+    let per_skin_extra = as_records(&flat, r(4), "per_skin_extra")?;
+
+    let bones: Vec<[u8; 28]> = as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
+    let bones: Vec<BoneRecord> = bones.iter().map(BoneRecord::from_bytes).collect();
+
+    // There is no separate stored frame_tail count in this header version
+    // (unlike v11's `raw[17]`) - the corner-color tail is just whatever
+    // remains after the fixed-size `frames` region, exactly like v11's
+    // arithmetic (not table-driven) frame/frame_tail split.
+    let frame_end = s(13) + r(7) * 40;
+    let frames = as_records(slice_range(data, s(13), frame_end, "frames")?, r(7), "frames")?;
+    let frame_tail_bytes = slice_range(data, frame_end, data.len(), "frame_tail")?;
+    if !frame_tail_bytes.len().is_multiple_of(4) {
+        return Err(CtcError::InvariantViolation(
+            "v8 frame_tail length not a multiple of 4",
+        ));
+    }
+    let frame_tail = as_records(frame_tail_bytes, frame_tail_bytes.len() / 4, "frame_tail")?;
 
     Ok(CtcSections {
         vertex_block_a,
