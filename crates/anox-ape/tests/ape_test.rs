@@ -1,15 +1,24 @@
 use std::path::PathBuf;
 
-use anox_ape::ApeFile;
+use anox_ape::{ApeFile, ApeState, FormatParam, LogicExpr, LogicOp, SwitchCmdType, SwitchNode};
 
 fn fixture(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 #[test]
 fn header_confirmed_across_fixtures() {
-    for name in ["global00.ape", "global01.ape", "casinox.ape", "greattree.ape", "braintrain-b.ape", "zordos.ape"] {
+    for name in [
+        "global00.ape",
+        "global01.ape",
+        "casinox.ape",
+        "greattree.ape",
+        "braintrain-b.ape",
+        "zordos.ape",
+    ] {
         let data = fixture(name);
         let ape = ApeFile::parse(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(ape.magic, 317, "{name}: unexpected magic");
@@ -30,7 +39,8 @@ fn smallest_fixture_round_trips() {
 fn casinox_test_string_decodes_exactly() {
     let data = fixture("casinox.ape");
     let ape = ApeFile::parse(&data).unwrap();
-    let full_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 1234567890 !@#$%^&*()_+";
+    let full_alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 1234567890 !@#$%^&*()_+";
     assert!(
         ape.strings.iter().any(|s| s.text == full_alphabet),
         "expected the known test-alphabet string, got: {:?}",
@@ -40,7 +50,10 @@ fn casinox_test_string_decodes_exactly() {
     // light_setambientdir script command with arguments.
     assert!(ape.strings.iter().any(|s| s.text == "CURRENT_PLANET"));
     assert!(ape.strings.iter().any(|s| s.text == "CURRENT_BANK"));
-    assert!(ape.strings.iter().any(|s| s.text.starts_with("light_setambientdir")));
+    assert!(ape
+        .strings
+        .iter()
+        .any(|s| s.text.starts_with("light_setambientdir")));
 }
 
 #[test]
@@ -52,10 +65,16 @@ fn rowdys_dialogue_lines_extracted() {
     // (0xE9 = 'é') - must decode lossily, not strict ASCII/UTF-8. Checked
     // by char count (8), not UTF-8 byte length (9, since 'é' takes 2
     // UTF-8 bytes once decoded into a Rust `String`).
-    assert!(ape.strings.iter().any(|s| s.text.starts_with("Dim Jos") && s.text.chars().count() == 8));
+    assert!(ape
+        .strings
+        .iter()
+        .any(|s| s.text.starts_with("Dim Jos") && s.text.chars().count() == 8));
 
     let lines = ape.dialogue_lines();
-    assert!(!lines.is_empty(), "expected at least one dialogue line in rowdys.ape");
+    assert!(
+        !lines.is_empty(),
+        "expected at least one dialogue line in rowdys.ape"
+    );
 
     let first = &lines[0];
     assert!(first.speaker.starts_with("Dim Jos"));
@@ -73,14 +92,33 @@ fn rowdys_dialogue_lines_extracted() {
     assert_eq!(first.choice_flows, vec![Some(50_120), Some(50_125)]);
 }
 
-fn push_token(data: &mut Vec<u8>, text: &str, flow_id: Option<u32>) {
+fn push_token(data: &mut Vec<u8>, text: &str) {
     data.extend_from_slice(&((text.len() + 1) as u32).to_le_bytes());
     data.extend_from_slice(text.as_bytes());
     data.push(0);
-    if let Some(id) = flow_id {
-        data.extend_from_slice(&[0xff, 0xff]);
-        data.extend_from_slice(&id.to_le_bytes());
-    }
+}
+
+fn push_null_logic(data: &mut Vec<u8>) {
+    data.extend_from_slice(&0u64.to_le_bytes());
+}
+
+fn push_empty_params(data: &mut Vec<u8>) {
+    data.extend_from_slice(&u16::MAX.to_le_bytes());
+}
+
+fn push_switch_node(data: &mut Vec<u8>, loc: u64, opcode: u8, command: &str) {
+    data.extend_from_slice(&loc.to_le_bytes());
+    data.push(opcode);
+    push_token(data, command);
+    push_empty_params(data);
+    push_null_logic(data);
+}
+
+fn push_single_switch(data: &mut Vec<u8>, id: u32, command: &str) {
+    data.extend_from_slice(&id.to_le_bytes());
+    push_switch_node(data, 1, 0x0A, command);
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.push(b'E');
 }
 
 #[test]
@@ -89,24 +127,160 @@ fn quest_command_is_associated_with_its_compiled_switch_and_choice_flow() {
     data.extend_from_slice(&317u32.to_le_bytes());
     data.extend_from_slice(&(-1i32).to_le_bytes());
     data.extend_from_slice(&10_001u32.to_le_bytes());
-    data.extend_from_slice(&84u32.to_le_bytes());
-    push_token(&mut data, "Take the map", Some(10_002));
-    data.extend_from_slice(&[0xfe, 0xff, 0xff, 0xff]);
+    data.push(b'C');
+    push_null_logic(&mut data);
+    push_token(&mut data, "Take the map");
+    push_empty_params(&mut data);
     data.extend_from_slice(&10_002u32.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    data.extend_from_slice(&[0, 0, 0, 0]);
-    push_token(&mut data, "add_quest \"Doren Report Back\"", None);
     data.push(b'E');
     data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&(-2i32).to_le_bytes());
+    data.extend_from_slice(&10_002u32.to_le_bytes());
+    push_switch_node(&mut data, 1, 0x0A, "add_quest \"Doren Report Back\"");
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.push(b'E');
     data.extend_from_slice(&0u32.to_le_bytes());
 
     let ape = ApeFile::parse(&data).unwrap();
     assert!(ape.has_dialogue_section);
-    assert_eq!(ape.strings.iter().find(|s| s.text == "Take the map").unwrap().flow_id, Some(10_002));
-    assert_eq!(ape.switches, vec![anox_ape::ApeSwitch {
-        id: 10_002,
-        quest_commands: vec![anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string())],
-    }]);
+    assert_eq!(
+        ape.strings
+            .iter()
+            .find(|s| s.text == "Take the map")
+            .unwrap()
+            .flow_id,
+        Some(10_002)
+    );
+    assert_eq!(
+        ape.switches,
+        vec![anox_ape::ApeSwitch {
+            id: 10_002,
+            root: Some(SwitchNode {
+                cmd_type: SwitchCmdType::Extern,
+                command: "add_quest \"Doren Report Back\"".to_string(),
+                params: Vec::<FormatParam>::new(),
+                logic: None,
+                on_true: None,
+                on_false: None,
+                next: None,
+            }),
+            quest_commands: vec![anox_ape::QuestCommand::AddQuest(
+                "Doren Report Back".to_string()
+            )],
+        }]
+    );
+
+    let mut state = ApeState::new();
+    let active = ape
+        .enter_window(10_001, &mut state)
+        .expect("enter dialogue window");
+    assert_eq!(active.choices[0].flow_id, 10_002);
+    let result = ape.select_choice(&active, 0, &mut state);
+    assert!(result.closed);
+    assert!(state.is_quest_active("Doren Report Back"));
+    assert_eq!(
+        result.effects,
+        vec![anox_ape::ApeEffect::Quest(
+            anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string())
+        )]
+    );
+}
+
+fn switch_file(root: SwitchNode) -> ApeFile {
+    let mut quest_commands = Vec::new();
+    fn collect(node: &SwitchNode, out: &mut Vec<anox_ape::QuestCommand>) {
+        if node.cmd_type == SwitchCmdType::Extern {
+            if let Some(command) = anox_ape::QuestCommand::parse(&node.command) {
+                out.push(command);
+            }
+        }
+        if let Some(child) = &node.on_true {
+            collect(child, out);
+        }
+        if let Some(child) = &node.on_false {
+            collect(child, out);
+        }
+        if let Some(child) = &node.next {
+            collect(child, out);
+        }
+    }
+    collect(&root, &mut quest_commands);
+    ApeFile {
+        magic: 317,
+        field1: -1,
+        strings: Vec::new(),
+        windows: Vec::new(),
+        switches: vec![anox_ape::ApeSwitch {
+            id: 20_001,
+            root: Some(root),
+            quest_commands,
+        }],
+        has_dialogue_section: false,
+    }
+}
+
+#[test]
+fn switch_interpreter_evaluates_conditions_and_string_assignments() {
+    let add_quest = SwitchNode {
+        cmd_type: SwitchCmdType::Extern,
+        command: "add_quest \"Have Sock For Eddie\"".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: None,
+    };
+    let set_string = SwitchNode {
+        cmd_type: SwitchCmdType::SetString,
+        command: "sock_desc$=\"Stinky Sock\"".to_string(),
+        params: Vec::new(),
+        logic: None,
+        on_true: None,
+        on_false: None,
+        next: Some(Box::new(add_quest)),
+    };
+    let root = SwitchNode {
+        cmd_type: SwitchCmdType::If,
+        command: String::new(),
+        params: Vec::new(),
+        logic: Some(LogicExpr::Binary {
+            op: LogicOp::Gt,
+            left: Box::new(LogicExpr::FloatVar("INV_SOCK".to_string())),
+            right: Box::new(LogicExpr::FloatConst(0.0)),
+        }),
+        on_true: Some(Box::new(set_string)),
+        on_false: None,
+        next: None,
+    };
+    let ape = switch_file(root);
+
+    let mut state = ApeState::new();
+    let skipped = ape.execute_switch(20_001, &mut state);
+    assert!(skipped.effects.is_empty());
+    assert!(!state.is_quest_active("Have Sock For Eddie"));
+
+    state.set_float("@INV_SOCK", 1.0);
+    let executed = ape.execute_switch(20_001, &mut state);
+    assert_eq!(state.get_string("sock_desc$"), "Stinky Sock");
+    assert!(state.is_quest_active("Have Sock For Eddie"));
+    assert_eq!(executed.effects.len(), 1);
+}
+
+#[test]
+fn is_quest_done_updates_the_named_gamevar() {
+    let mut state = ApeState::new();
+    state.apply_quest_command(&anox_ape::QuestCommand::AddQuest(
+        "Doren Report Back".to_string(),
+    ));
+    state.apply_quest_command(&anox_ape::QuestCommand::CompleteQuest(
+        "Doren Report Back".to_string(),
+    ));
+    state.apply_quest_command(&anox_ape::QuestCommand::IsQuestDone {
+        quest: "Doren Report Back".to_string(),
+        gamevar: "@quest".to_string(),
+    });
+    assert_eq!(state.get_float("quest"), 1.0);
+    assert!(!state.is_quest_active("Doren Report Back"));
 }
 
 #[test]
@@ -116,24 +290,35 @@ fn only_linear_map_transition_scripts_are_map_entry_quest_events() {
     data.extend_from_slice(&(-1i32).to_le_bytes());
     data.extend_from_slice(&0u32.to_le_bytes());
     data.extend_from_slice(&(-2i32).to_le_bytes());
-    push_token(&mut data, "complete_quest \"Kill the Waugees\"", None);
-    push_token(&mut data, "add_quest \"Doren Report Back\"", None);
-    push_token(&mut data, "map doren", None);
+    data.extend_from_slice(&10_001u32.to_le_bytes());
+    push_switch_node(&mut data, 1, 0x0A, "complete_quest \"Kill the Waugees\"");
+    push_switch_node(&mut data, 7, 0x0A, "add_quest \"Doren Report Back\"");
+    push_switch_node(&mut data, 31, 0x06, "map doren");
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.push(b'E');
+    data.extend_from_slice(&0u32.to_le_bytes());
 
     let ape = ApeFile::parse(&data).unwrap();
     assert!(!ape.has_dialogue_section);
-    assert_eq!(ape.map_transition_quest_commands(), vec![
-        anox_ape::QuestCommand::CompleteQuest("Kill the Waugees".to_string()),
-        anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string()),
-    ]);
+    assert_eq!(
+        ape.map_transition_quest_commands(),
+        vec![
+            anox_ape::QuestCommand::CompleteQuest("Kill the Waugees".to_string()),
+            anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string()),
+        ]
+    );
 
     let mut global = Vec::new();
     global.extend_from_slice(&317u32.to_le_bytes());
     global.extend_from_slice(&(-1i32).to_le_bytes());
     global.extend_from_slice(&0u32.to_le_bytes());
     global.extend_from_slice(&(-2i32).to_le_bytes());
-    push_token(&mut global, "add_quest \"Fatima Stop\"", None);
-    assert!(ApeFile::parse(&global).unwrap().map_transition_quest_commands().is_empty());
+    push_single_switch(&mut global, 10_001, "add_quest \"Fatima Stop\"");
+    global.extend_from_slice(&0u32.to_le_bytes());
+    assert!(ApeFile::parse(&global)
+        .unwrap()
+        .map_transition_quest_commands()
+        .is_empty());
 }
 
 #[test]
@@ -168,7 +353,11 @@ fn string_coverage_is_substantial() {
         let ape = ApeFile::parse(&data).unwrap();
         let covered: usize = ape.strings.iter().map(|s| 4 + s.text.len() + 1).sum();
         let frac = covered as f64 / data.len() as f64;
-        assert!(frac > 0.2, "{name}: string coverage too low: {:.1}%", frac * 100.0);
+        assert!(
+            frac > 0.2,
+            "{name}: string coverage too low: {:.1}%",
+            frac * 100.0
+        );
     }
 }
 
@@ -180,7 +369,10 @@ fn decodes_gameflow_text_and_fatima_glossary() {
     assert_eq!(entries[0].term, "Anachronox");
     assert_eq!(entries[0].body, "A long-dead alien city-planet.");
     assert_eq!(entries[1].term, "Doohan, Fatima");
-    assert_eq!(entries[1].body, "Me. Digitized secretary. Still sarcastic in the afterlife.");
+    assert_eq!(
+        entries[1].body,
+        "Me. Digitized secretary. Still sarcastic in the afterlife."
+    );
 
     // Windows-1252 accented characters from anox_credits.txt (0xE1='á', 0xF1='ñ')
     let credits = anox_ape::decode_gameflow_text(b"El Pu\xf1o / Jos\xe1\r\n");

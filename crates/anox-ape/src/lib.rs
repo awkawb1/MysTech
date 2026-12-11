@@ -1,411 +1,600 @@
-//! Parser for Anachronox's `.ape` format (137 real files, all inside
-//! `GAMEFLOW.dat`): a binary dialogue/script format driving NPC conversations,
-//! ambient scripted events, and scene triggers.
+//! Complete binary parser and flow/condition interpreter for Anachronox's
+//! `.ape` format (137 files in `GAMEFLOW.dat` + 38 files in `BATTLE.dat` =
+//! 175 retail files total), plus `GAMEFLOW.dat` `.txt`/glossary decoders.
 //!
-//! No public specification exists for `.ape`. The layout below was
-//! reverse-engineered from scratch by hex-inspecting real files (via
-//! `anox-adat`) and cross-referencing embedded dialogue strings, following
-//! this repo's established discipline: validated against all 137 real
-//! files in `GAMEFLOW.dat` (see `examples/validate.rs`), not just samples.
+//! # Confirmed `.ape` binary format (`dparse` v3.17)
 //!
-//! # What's confirmed
-//!
-//! **File header** (8 bytes, constant across all 137 real files):
-//! `u32 LE` magic `= 317`, then `i32 LE = -1`. Meaning of these two values
-//! beyond "constant" is not determined (no second file format uses `317`
-//! as a magic anywhere else in this project).
-//!
-//! **String encoding** (the actual confirmed, load-bearing discovery): the
-//! rest of the file is a dense binary stream in which **every piece of
-//! text is framed identically**:
+//! Every `.ape` file is compiled by Ion Storm's `dparse.exe` v3.17 and parses
+//! deterministically from byte 0 to exact EOF with zero skipped bytes:
 //!
 //! ```text
-//! u32 LE length   - byte count of the string body INCLUDING its trailing NUL
-//! [u8; length]    - the string's bytes, Windows-1252 (not strict ASCII or
-//!                   UTF-8 - e.g. a real speaker name "Dim Jos\xE9" uses
-//!                   0xE9 ('é'), the same situation `anox-entity` already
-//!                   hit decoding `entity.dat`), last byte always 0x00
+//! u32 LE       magic = 317 (0x013D, dparse v3.17)
+//! i32 LE       dialogue_header = -1 (0xFFFFFFFF)
+//! Window*      0 or more `#window` records (each begins with `u32 id != 0`)
+//! u32 LE       end_of_dialogues = 0
+//! i32 LE       switch_header = -2 (0xFFFFFFFE)
+//! Switch*      0 or more `#switch` records (each begins with `u32 id != 0`)
+//! u32 LE       end_of_file = 0
 //! ```
 //!
-//! This framing was confirmed two ways: (1) arithmetically, by scanning
-//! every real file for 4-byte-aligned-nowhere-in-particular runs where
-//! `length` bytes later the last byte is exactly `0x00` and every
-//! preceding byte is `>= 0x20` (no raw control bytes mid-string) - this
-//! matched with zero exceptions across dozens of real speaker names,
-//! dialogue lines, player choice text, animation/gesture tag keywords, and
-//! texture paths; (2) by cross-checking against *all* 137 real files at
-//! once (see `examples/validate.rs`): this scan alone (skipping forward
-//! byte-by-byte whenever it *doesn't* match, i.e. with zero prior
-//! knowledge of the surrounding binary structure) consistently accounts
-//! for 35-69% of every file's bytes as valid strings, file after file,
-//! with no crashes or pathological mismatches - a coincidental false
-//! match rate anywhere near that consistent would be essentially
-//! impossible if the framing rule were wrong.
+//! ## Primitives
 //!
-//! Empty strings (`length == 1`, i.e. just the NUL) are common and
-//! meaningful - they mark unset/optional fields in the surrounding binary
-//! records (confirmed by their frequent appearance in otherwise-regular
-//! positions between known tag strings).
+//! - **String (`ape_str`)**: `u32 LE len` followed by `len` Windows-1252 bytes
+//!   ending in `0x00` (when `len == 0`, no bytes follow and the string is
+//!   absent/empty).
+//! - **Logic expression tree (`LogicExpr`)**: pre-order stream of
+//!   `(treeloc: u64 LE, payload)` nodes rooted at `treeloc = 1` (left child =
+//!   `loc * 4 + 1`, right child = `loc * 4 + 2`) terminated by `treeloc = 0`.
+//!   Each internal node writes `info: u16 LE`:
+//!   - low byte `info & 0xFF`: operator (`1=||`, `2=&&`, `3=^^`, `4=>`, `5=<`,
+//!     `6=>=`, `7=<=`, `8===`, `9=+`, `10=-`, `11=*`, `12=/`, `13=!=`).
+//!   - high byte `info & 0xFF00`: leaf-kind flags for left (`0x0500` FloatVar,
+//!     `0x1100` StringVar, `0x0400` FloatConst, `0x1000` StringConst, else
+//!     sub-expression) and right (`0x0A00` FloatVar, `0x2200` StringVar,
+//!     `0x0800` FloatConst, `0x2000` StringConst, else sub-expression).
+//! - **Format parameter list (`FormatParam`)**: sequence of `u16 LE kind`
+//!   entries terminated by `0xFFFF`, encoding printf-style arguments attached
+//!   to title/body/xyprint/choice/switch strings.
 //!
-//! # What's recognized but not fully decoded: the dialogue-line template
+//! ## `#window` record
 //!
-//! The dialogue content in these files follows a clear repeating shape,
-//! confirmed by eye across many real occurrences (e.g. `rowdys.ape`'s
-//! "Dim Jos" conversations, `zordos.ape`'s "Zordo" conversations):
+//! Starts with `id: u32 LE` (`bank * 10000 + entry`), followed by single-byte
+//! tagged chunks until `'E'` (`0x45`):
+//! - `'T'` Title fragment: `cond`, `text`, `params`
+//! - `'B'` Body fragment: `cond`, `text`, `params`
+//! - `'P'` XYPrint fragment: 6 `logic` exprs, `style`, `text`, `cond`, `params`
+//! - `'M'` Cam fragment: 4 optional strings + 12 `u16` values
+//! - `'Y'` Talk fragment: 4 optional strings + 2 `u32` values
+//! - `'A'` StartConsole string, `'N'` FinishConsole string
+//! - `'1'` StartSwitch `u32`, `'2'` ThinkSwitch `u32`, `'3'` FinishSwitch `u32`
+//! - `'W'` WinStyle string, `'F'` FontName string, `'S'` SoundName string
+//! - `'L'` Flags `u32`, `'D'` 4 RGBA `u32`s, `'G'` 4 Geometry `logic` exprs
+//! - `'V'` SetVar: `name`, `value_expr`
+//! - `'H'` Child/Subwindow: `cond`, `window_id: u32`
+//! - `'I'` Image: `cond`, `path`, 4 geometry `logic` exprs, `flags: u32`
+//! - `'C'` Choice: `cond`, `text`, `params`, `flow_id: u32`
+//! - `'O'` Goto/NextWindow string (e.g. `"6:0102"`)
+//! - `'E'` End of window
 //!
-//! ```text
-//! <speaker name>          e.g. "Dim Jos", "Zordo"
-//! <dialogue line text>
-//! "left" | "right"        confirmed as the only two values seen (6581 vs
-//!                         68 occurrences across the full corpus) - almost
-//!                         certainly which side of the screen the
-//!                         speaker's portrait appears on
-//! <gesture tag>           e.g. "amb_i", "gest_g" - varies per line
-//! "_click_"
-//! <target>                e.g. "playerchar0" - always this value in every
-//!                         sample checked, not confirmed universal
-//! <style tag>             e.g. "style_embrace"
-//! <extra tag>             e.g. "_anox10"
-//! ... zero or more empty strings ...
-//! <picture>               e.g. "sendernet/underline.pcx" - a UI texture
-//! ... zero or more empty strings ...
-//! <id>                    e.g. "6:0102", "5:0116" - a recurring
-//!                         "N:NNNN"-shaped token, likely a cross-reference
-//!                         or jump target, not decoded
-//! ... zero or more player dialogue-choice strings ...
-//! ```
+//! ## `#switch` record
 //!
-//! This is exposed as a best-effort [`DialogueLine`] via
-//! [`ApeFile::dialogue_lines`] - "best-effort" because the *boundary*
-//! between one block's trailing choice strings and the next block's
-//! speaker name is a heuristic (anchored on the `"left"`/`"right"` marker
-//! three strings after a candidate speaker), not a separately confirmed
-//! explicit "choice count" field. No such count field was found: the
-//! binary data between tag strings and between a block's end and the
-//! next block's start contains a repeating ~48-byte sub-record (observed
-//! 3x identically = 144 bytes in some gaps, suspected to hold embedded
-//! `f32` values - plausibly camera or timing data) whose field-level
-//! layout was **not** decoded - this is explicitly out of scope for this
-//! pass, flagged here rather than guessed at.
-//!
-//! # What's confirmed: most `.ape` files are per-map scripts
-//!
-//! 96/137 (70%) of real `.ape` files share their base name with a real
-//! `.bsp` map in `MAPS.dat` exactly, case-insensitively (e.g.
-//! `zordos.bsp` <-> `zordos.ape`, `bricksd.bsp` <-> `bricksd.ape`,
-//! `greattree.bsp` <-> `greattree.ape`) - not a coincidence, confirmed by
-//! hand-inspecting several matched files. The remaining 41 are either
-//! numbered cross-map "global" state scripts (`global00.ape` .. `global99.ape`,
-//! not all numbers present) or standalone UI/kiosk scripts unrelated to
-//! any single map (`casinox.ape`, `sendernet.ape`, `palview.ape`, ...).
-//!
-//! Not every per-map `.ape` is NPC dialogue, either: the smallest one,
-//! `greattree.ape` (563 bytes), is a **linear level-enter event script**
-//! with no dialogue shape at all - its strings decode straight through as
-//! `applylevelconfiguration greattree`, `playlevelmusic
-//! mp3/democratus/democdungeonfinal.mp3`, `complete_quest "Kill the
-//! Waugees"`, `add_quest "Doren Report Back"`, `ANOX_WAUGEES_DEAD`, `map
-//! doren` - configure the level, play its music, resolve quest state, and
-//! transition to the next map, all unconditionally in file order. Larger
-//! per-map files (e.g. `bricksd.ape`, 187KB) mix this kind of straight-
-//! line scripting with real multi-NPC dialogue content.
-//!
-//! # What's confirmed: real quest-state script commands
-//!
-//! Real `add_quest`/`complete_quest`/`cancel_quest`/`is_quest_done` calls
-//! (`quest.gdb`'s own documented `QUEST COMMANDS`, e.g. `extern add_quest
-//! "The Name of The Quest"`) are embedded directly as **complete, plain
-//! string tokens** - no separate binary command encoding, and nothing to
-//! do with the undecoded ~48-byte sub-records above. A string like
-//! `"add_quest \"Go See the Burgomaster\""` is found by the exact same
-//! confirmed string-scan that produces every other [`ApeFile::strings`]
-//! entry; [`ApeFile::quest_commands`] just recognizes the shape. Confirmed
-//! across all 137 real files: 891 occurrences (304 `add_quest`, 237
-//! `complete_quest`, 2 `cancel_quest`, 348 `is_quest_done`), of which
-//! 816/882 quoted-name occurrences (92.5%) name a real `OBJECTS.dat ::
-//! quest.gdb` `#quest` entry exactly (cross-checked in
-//! `examples/validate.rs` against that independent corpus) - strong
-//! confirmation this isn't a string-shape coincidence. The remaining
-//! ~7.5% (e.g. `global98.ape`'s large `"quest1"`.."quest32"`
-//! gamevar-numbered sequence) consistently name quests that don't exist in
-//! the shipped `quest.gdb` - real evidence of content cut from the final
-//! retail game, not a parsing gap.
-//!
-//! The compiled stream also carries direct flow links: some string tokens
-//! are followed by `0xFFFF` and a bank-entry ID, and the control section
-//! after the dialogue terminator stores switch IDs and their command
-//! strings. [`ApeFile::switches`] associates quest commands with those
-//! switch IDs; validated against all **867/867** quest-command occurrences
-//! in switch sections across the 137 retail `GAMEFLOW.dat` scripts. This
-//! recovers direct links, but does not execute nested switches or evaluate
-//! their compiled boolean conditions. A linked command is not necessarily
-//! unconditionally executable.
-//!
-//! # What's NOT confirmed / explicitly out of scope
-//!
-//! - The two header fields' meaning beyond their constant values.
-//! - The exact binary layout of the ~48-byte repeating sub-records that
-//!   fill the gaps between tag strings (possibly camera/timing data).
-//! - Whether an explicit "number of choices" field exists (none found;
-//!   [`ApeFile::dialogue_lines`]'s choice-boundary detection is heuristic).
-//! - The `.pcx` image format referenced by `picture` fields, and the
-//!   `.txt` files also present in `GAMEFLOW.dat` - out of scope for this
-//!   pass (see `GOALS.md`).
-//! - Whether `.ape` files elsewhere (`BATTLE.dat` has 38 more) use the
-//!   identical format - not checked, only `GAMEFLOW.dat`'s 137 were
-//!   validated.
+//! Starts with `id: u32 LE`, followed by a pre-order tree of `SwitchNode`
+//! records rooted at `treeloc = 1` (`on_true = loc * 4 + 1`,
+//! `on_false = loc * 4 + 2`, `next = loc * 4 + 3`), terminated by
+//! `treeloc = 0` (`u64 LE`) and `'E'` (`0x45`). Each node stores:
+//! `treeloc: u64`, `cmd_type: u8` (`0x00..=0x15`), `command: ape_str`,
+//! `params: Vec<FormatParam>`, `logic: Option<LogicExpr>`.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 const MAGIC: u32 = 317;
+const DIALOGUE_HEADER: i32 = -1;
+const SWITCH_HEADER: i32 = -2;
 
-fn read_u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-fn read_i32_le(b: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-/// Decodes bytes as Windows-1252 (not strict ASCII/UTF-8 - every byte
-/// value maps to exactly one `char`, so this never fails, matching the
-/// lossy decode `anox-entity` already needed for the same kind of data).
+/// Decodes a Windows-1252 byte slice into a UTF-8 `String` (preserving
+/// `0x80..=0x9F` punctuation and `0xA0..=0xFF` accented Latin-1 characters).
 fn decode_windows1252(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(win1252_char(b));
+    }
+    out
 }
 
-/// One confirmed length-prefixed string token, in file order.
+fn win1252_char(b: u8) -> char {
+    match b {
+        0x00..=0x7F | 0xA0..=0xFF => b as char,
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => b as char,
+    }
+}
+
+/// Errors returned while parsing a compiled `.ape` binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApeString {
-    /// Absolute byte offset of this token's `u32` length prefix.
-    pub offset: usize,
-    /// Decoded text, with the trailing NUL already stripped. May be empty.
-    pub text: String,
-    /// Bank-entry flow target stored after this token, when present.
-    pub flow_id: Option<u32>,
-}
-
-/// A best-effort grouping of consecutive [`ApeString`]s into one dialogue
-/// line - see the module docs' "What's recognized but not fully decoded"
-/// section for exactly how confident each field is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DialogueLine {
-    pub speaker: String,
-    pub text: String,
-    /// Always `"left"` or `"right"` in the real corpus.
-    pub side: String,
-    /// Non-empty tag strings between `side` and `picture` (gesture,
-    /// `_click_`, target, style, extra tag, in file order) - not split
-    /// into named fields since which tags are always present isn't
-    /// separately confirmed.
-    pub tags: Vec<String>,
-    /// The first subsequent string that looks like an image reference
-    /// (contains `.pcx`, `.tga`, or `.png`), if any.
-    pub picture: Option<String>,
-    /// Non-empty strings following `picture` (or `tags` if no picture was
-    /// found) up to the next detected dialogue-line boundary or EOF -
-    /// typically player dialogue-choice text.
-    pub choices: Vec<String>,
-    /// Flow IDs aligned with `choices`; `None` means no direct target was
-    /// decoded for that string.
-    pub choice_flows: Vec<Option<u32>>,
-}
-
-#[derive(Debug)]
 pub enum ApeError {
     TooShort,
     BadMagic(u32),
+    BadSectionHeader {
+        offset: usize,
+        expected: i32,
+        got: i32,
+    },
+    Truncated {
+        offset: usize,
+        needed: usize,
+    },
+    InvalidWindowTag {
+        offset: usize,
+        tag: u8,
+    },
+    InvalidSwitchEnd {
+        offset: usize,
+        got: u8,
+    },
+    InvalidSwitchOpcode {
+        offset: usize,
+        opcode: u8,
+    },
+    InvalidLogicOp {
+        offset: usize,
+        op: u8,
+    },
+    InvalidTree {
+        offset: usize,
+        detail: String,
+    },
+    TrailingBytes {
+        remaining: usize,
+    },
 }
 
 impl fmt::Display for ApeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApeError::TooShort => write!(f, "file too short to contain an .ape header"),
-            ApeError::BadMagic(m) => write!(f, "not a recognized .ape file (magic {m}, expected {MAGIC})"),
+            ApeError::BadMagic(m) => write!(
+                f,
+                "not a recognized .ape file (magic {m}, expected {MAGIC})"
+            ),
+            ApeError::BadSectionHeader {
+                offset,
+                expected,
+                got,
+            } => {
+                write!(
+                    f,
+                    "unexpected section header at {offset:#x}: got {got}, expected {expected}"
+                )
+            }
+            ApeError::Truncated { offset, needed } => {
+                write!(f, "unexpected EOF at {offset:#x} (needed {needed} bytes)")
+            }
+            ApeError::InvalidWindowTag { offset, tag } => {
+                write!(
+                    f,
+                    "unknown #window tag 0x{tag:02x} ('{}') at {offset:#x}",
+                    *tag as char
+                )
+            }
+            ApeError::InvalidSwitchEnd { offset, got } => {
+                write!(
+                    f,
+                    "expected 'E' at end of #switch at {offset:#x}, got 0x{got:02x}"
+                )
+            }
+            ApeError::InvalidSwitchOpcode { offset, opcode } => {
+                write!(f, "unknown #switch opcode 0x{opcode:02x} at {offset:#x}")
+            }
+            ApeError::InvalidLogicOp { offset, op } => {
+                write!(f, "unknown logic operator 0x{op:02x} at {offset:#x}")
+            }
+            ApeError::InvalidTree { offset, detail } => {
+                write!(f, "invalid APE tree at {offset:#x}: {detail}")
+            }
+            ApeError::TrailingBytes { remaining } => {
+                write!(
+                    f,
+                    "{remaining} unexpected trailing bytes after APE EOF marker"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for ApeError {}
 
-/// A parsed `.ape` file.
-#[derive(Debug, Clone)]
-pub struct ApeFile {
-    /// Header `u32` at offset 0. Always `317` in the real corpus.
-    pub magic: u32,
-    /// Header `i32` at offset 4. Always `-1` in the real corpus.
-    pub field1: i32,
-    /// Every confirmed length-prefixed string token found in the file,
-    /// in file order (including empty strings - see module docs).
-    pub strings: Vec<ApeString>,
-    /// Compiled switch records and any quest commands they contain.
-    pub switches: Vec<ApeSwitch>,
-    /// Whether a dialogue section precedes the switch table.
-    pub has_dialogue_section: bool,
+/// Binary reader cursor that also records every length-prefixed string token
+/// in file order for [`ApeFile::strings`].
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    strings: Vec<ApeString>,
 }
 
-impl ApeFile {
-    /// Parses a `.ape` file's raw bytes (already extracted from
-    /// `GAMEFLOW.dat` via `anox-adat`).
-    ///
-    /// Scans the whole file for the confirmed string-token framing
-    /// (`u32` length, including trailing NUL, followed by that many
-    /// Windows-1252 bytes ending in `0x00`), skipping forward one byte at
-    /// a time through any binary data that doesn't match. This never
-    /// fails on real retail data (validated against all 137 files) - it
-    /// simply finds fewer/more strings depending on content.
-    pub fn parse(data: &[u8]) -> Result<Self, ApeError> {
-        if data.len() < 8 {
-            return Err(ApeError::TooShort);
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            strings: Vec::new(),
         }
-        let magic = read_u32_le(data, 0);
-        if magic != MAGIC {
-            return Err(ApeError::BadMagic(magic));
-        }
-        let field1 = read_i32_le(data, 4);
-
-        let mut strings = Vec::new();
-        let mut i = 0usize;
-        while i + 4 <= data.len() {
-            if let Some(len) = valid_string_len_at(data, i) {
-                let body = &data[i + 4..i + 4 + len - 1];
-                let after = i + 4 + len;
-                let flow_id = (after + 6 <= data.len() && data[after..after + 2] == [0xff, 0xff])
-                    .then(|| read_u32_le(data, after + 2))
-                    .filter(|&id| id >= 10_000);
-                strings.push(ApeString { offset: i, text: decode_windows1252(body), flow_id });
-                i += 4 + len;
-            } else {
-                i += 1;
-            }
-        }
-
-        let dialogue_end = data
-            .get(16..)
-            .and_then(|tail| tail.windows(4).position(|w| w == [0xfe, 0xff, 0xff, 0xff]))
-            .map(|p| p + 16);
-        let has_dialogue_section = dialogue_end.is_some();
-        let switches = dialogue_end.map(|end| parse_switches(data, &strings, end + 4)).unwrap_or_default();
-
-        Ok(Self { magic, field1, strings, switches, has_dialogue_section })
     }
 
-    /// Groups [`ApeFile::strings`] into best-effort [`DialogueLine`]s - see
-    /// the module docs for exactly what's heuristic about this. Returns
-    /// entries in file order; non-dialogue strings (anything not captured
-    /// by a line's `tags`/`picture`/`choices`) are silently skipped.
-    pub fn dialogue_lines(&self) -> Vec<DialogueLine> {
-        let s = &self.strings;
-        let mut lines = Vec::new();
-        let mut i = 0usize;
-        while i + 2 < s.len() {
-            let is_side = |t: &str| t == "left" || t == "right";
-            if !s[i].text.is_empty() && !s[i + 1].text.is_empty() && is_side(&s[i + 2].text) {
-                let speaker = s[i].text.clone();
-                let text = s[i + 1].text.clone();
-                let side = s[i + 2].text.clone();
-                let mut j = i + 3;
-
-                let mut tags = Vec::new();
-                let mut picture = None;
-                // Tags: consume non-empty strings up to (and including) a
-                // picture-shaped one, stopping early if we hit the start
-                // of the NEXT block first.
-                while j < s.len() && !starts_next_block(s, j) {
-                    if s[j].text.is_empty() {
-                        j += 1;
-                        continue;
-                    }
-                    let is_picture =
-                        s[j].text.contains(".pcx") || s[j].text.contains(".tga") || s[j].text.contains(".png");
-                    if is_picture {
-                        picture = Some(s[j].text.clone());
-                        j += 1;
-                        break;
-                    }
-                    tags.push(s[j].text.clone());
-                    j += 1;
-                    // Safety valve only (every real block sampled had a
-                    // picture within a handful of tags) - a pathological
-                    // run of non-empty, non-picture strings shouldn't be
-                    // consumed as "tags" forever.
-                    if tags.len() >= 20 {
-                        break;
-                    }
-                }
-                // Skip any empty strings and the "N:NNNN"-shaped id token
-                // between the picture and the choices.
-                while j < s.len() && !starts_next_block(s, j) {
-                    if s[j].text.is_empty() || looks_like_id_token(&s[j].text) {
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut choices = Vec::new();
-                let mut choice_flows = Vec::new();
-                while j < s.len() && !starts_next_block(s, j) {
-                    if !s[j].text.is_empty() {
-                        choices.push(s[j].text.clone());
-                        choice_flows.push(s[j].flow_id);
-                    }
-                    j += 1;
-                }
-
-                lines.push(DialogueLine { speaker, text, side, tags, picture, choices, choice_flows });
-                i = j.max(i + 1);
-            } else {
-                i += 1;
-            }
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], ApeError> {
+        if self.pos + n > self.data.len() {
+            return Err(ApeError::Truncated {
+                offset: self.pos,
+                needed: n,
+            });
         }
-        lines
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
     }
 
-    /// Extracts real quest-state script commands from [`ApeFile::strings`]
-    /// (see [`QuestCommand`] docs for how these were found). No binary
-    /// decoding is needed: each command is already one complete, plain
-    /// Windows-1252 string token (e.g. `"add_quest \"Go See the
-    /// Burgomaster\""`), found by the exact same confirmed string-scan
-    /// that already produces [`ApeFile::strings`]. Skips the 2/891 real
-    /// `cancel_quest` occurrences that reference a gamevar instead of a
-    /// literal quoted quest name (e.g. `cancel_quest @dbgdb_name$`, a
-    /// developer/debug-console variant - see module docs).
-    pub fn quest_commands(&self) -> Vec<QuestCommand> {
-        self.strings.iter().filter_map(|s| QuestCommand::parse(&s.text)).collect()
+    fn read_u8(&mut self) -> Result<u8, ApeError> {
+        Ok(self.read_bytes(1)?[0])
     }
 
-    /// Returns quest commands from simple level-transition scripts only.
-    /// No-dialogue global scripts are intentionally excluded: their commands
-    /// may be called by unrelated story events rather than map entry.
-    pub fn map_transition_quest_commands(&self) -> Vec<QuestCommand> {
-        let ends_in_map_transition = self.strings.iter().rev().find(|s| !s.text.is_empty()).is_some_and(|s| s.text.starts_with("map "));
-        if self.has_dialogue_section || !ends_in_map_transition {
-            return Vec::new();
+    fn read_u16(&mut self) -> Result<u16, ApeError> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ApeError> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, ApeError> {
+        let b = self.read_bytes(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, ApeError> {
+        let b = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, ApeError> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// Reads an `ape_str`: `u32 len` (0 = absent/empty with 0 bytes; otherwise
+    /// `len` Windows-1252 bytes ending in NUL). Records non-zero-length tokens
+    /// in `self.strings` and returns `(text, Some(string_index))` when recorded.
+    fn read_ape_str_tracked(&mut self) -> Result<(String, Option<usize>), ApeError> {
+        let offset = self.pos;
+        let len = self.read_u32()? as usize;
+        if len == 0 {
+            return Ok((String::new(), None));
         }
-        self.quest_commands()
+        let raw = self.read_bytes(len)?;
+        let body = if raw.last() == Some(&0) {
+            &raw[..len - 1]
+        } else {
+            raw
+        };
+        let text = decode_windows1252(body);
+        let idx = self.strings.len();
+        self.strings.push(ApeString {
+            offset,
+            text: text.clone(),
+            flow_id: None,
+        });
+        Ok((text, Some(idx)))
+    }
+
+    fn read_ape_str(&mut self) -> Result<String, ApeError> {
+        Ok(self.read_ape_str_tracked()?.0)
     }
 }
 
-/// A real quest-state script command, confirmed embedded as a complete,
-/// plain string inside `.ape` dialogue data (891 occurrences across the
-/// 137 real `GAMEFLOW.dat` files: 304 `add_quest`, 237 `complete_quest`, 2
-/// `cancel_quest`, 348 `is_quest_done`) - not inside the undecoded ~48-byte
-/// binary sub-record mentioned in the module docs (that record's contents
-/// remain unrelated and unknown; these commands needed no new binary
-/// decoding at all, just recognizing an existing string's shape). Matches
-/// `quest.gdb`'s own documented `QUEST COMMANDS` comment
-/// (`extern add_quest "..."`, `extern complete_quest "..."`, `extern
-/// cancel_quest "..."`, `extern is_quest_done "..." GAMEVAR`) and every
-/// quoted quest name observed matches a real `quest.gdb` `#quest` entry
-/// name exactly (spot-checked by hand: `"Go See the Burgomaster"`, `"Find
-/// Emergency Shutoff"`, `"Decipher The Codes"`, `"Go To Whackmaster"` are
-/// all real `quest.gdb` entries).
-///
-/// Containing switch IDs are available through [`ApeFile::switches`], and
-/// choice tokens expose their direct flow IDs through [`ApeString::flow_id`].
-/// Nested switch/goto execution and compiled boolean conditions remain
-/// undecoded, so these records describe links without claiming the linked
-/// command is unconditionally executable.
+/// One length-prefixed string token decoded from the file, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApeString {
+    /// Absolute byte offset of this token's `u32` length prefix.
+    pub offset: usize,
+    /// Decoded text, with the trailing NUL already stripped. May be empty.
+    pub text: String,
+    /// Bank-entry flow target stored on a `#window` choice token, when present.
+    pub flow_id: Option<u32>,
+}
+
+/// Binary operator stored in the low byte of a `LogicExpr` node's `u16` info.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicOp {
+    Or,  // 0x01: ||
+    And, // 0x02: &&
+    Xor, // 0x03: ^^
+    Gt,  // 0x04: >
+    Lt,  // 0x05: <
+    Ge,  // 0x06: >=
+    Le,  // 0x07: <=
+    Eq,  // 0x08: ==
+    Add, // 0x09: +
+    Sub, // 0x0A: -
+    Mul, // 0x0B: *
+    Div, // 0x0C: /
+    Ne,  // 0x0D: !=
+}
+
+impl LogicOp {
+    fn from_u8(v: u8, offset: usize) -> Result<Self, ApeError> {
+        match v {
+            0x01 => Ok(LogicOp::Or),
+            0x02 => Ok(LogicOp::And),
+            0x03 => Ok(LogicOp::Xor),
+            0x04 => Ok(LogicOp::Gt),
+            0x05 => Ok(LogicOp::Lt),
+            0x06 => Ok(LogicOp::Ge),
+            0x07 => Ok(LogicOp::Le),
+            0x08 => Ok(LogicOp::Eq),
+            0x09 => Ok(LogicOp::Add),
+            0x0A => Ok(LogicOp::Sub),
+            0x0B => Ok(LogicOp::Mul),
+            0x0C => Ok(LogicOp::Div),
+            0x0D => Ok(LogicOp::Ne),
+            other => Err(ApeError::InvalidLogicOp { offset, op: other }),
+        }
+    }
+}
+
+/// A compiled APE boolean/arithmetic/string expression tree.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogicExpr {
+    FloatConst(f32),
+    StringConst(String),
+    FloatVar(String),
+    StringVar(String),
+    Binary {
+        op: LogicOp,
+        left: Box<LogicExpr>,
+        right: Box<LogicExpr>,
+    },
+}
+
+/// One printf-style format parameter attached to a window/switch string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormatParam {
+    FloatVar(String),
+    StringVar(String),
+    FloatConst(f32),
+    StringConst(String),
+    Expr(Option<LogicExpr>),
+}
+
+/// A conditional formatted text fragment (`'T'` title or `'B'` body).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextFragment {
+    pub condition: Option<LogicExpr>,
+    pub text: String,
+    pub params: Vec<FormatParam>,
+}
+
+/// An `'P'` XYPrint formatted text overlay in a `#window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XyPrintFragment {
+    pub coords: [Option<LogicExpr>; 6],
+    pub style: String,
+    pub text: String,
+    pub condition: Option<LogicExpr>,
+    pub params: Vec<FormatParam>,
+}
+
+/// An `'M'` camera directive in a `#window`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CamFragment {
+    pub strings: [String; 4],
+    pub params: [u16; 12],
+}
+
+/// A `'Y'` talk/speaker directive in a `#window`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TalkFragment {
+    pub strings: [String; 4],
+    pub params: [u32; 2],
+}
+
+/// A `'V'` variable assignment in a `#window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSetVar {
+    pub name: String,
+    pub value: Option<LogicExpr>,
+}
+
+/// An `'H'` conditional subwindow reference in a `#window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubwindowRef {
+    pub condition: Option<LogicExpr>,
+    pub window_id: u32,
+}
+
+/// An `'I'` image fragment in a `#window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageFragment {
+    pub condition: Option<LogicExpr>,
+    pub path: String,
+    pub geometry: [Option<LogicExpr>; 4],
+    pub flags: u32,
+}
+
+/// A `'C'` player dialogue choice in a `#window`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowChoice {
+    pub condition: Option<LogicExpr>,
+    pub text: String,
+    pub params: Vec<FormatParam>,
+    pub flow_id: u32,
+}
+
+/// A compiled `#window` record from the dialogue section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApeWindow {
+    pub id: u32,
+    pub titles: Vec<TextFragment>,
+    pub bodies: Vec<TextFragment>,
+    pub xyprints: Vec<XyPrintFragment>,
+    pub cam: Option<CamFragment>,
+    pub talk: Option<TalkFragment>,
+    pub start_console: Option<String>,
+    pub finish_console: Option<String>,
+    pub start_switch: Option<u32>,
+    pub think_switch: Option<u32>,
+    pub finish_switch: Option<u32>,
+    pub win_style: Option<String>,
+    pub font_name: Option<String>,
+    pub sound_name: Option<String>,
+    pub flags: u32,
+    pub rgbas: Option<[u32; 4]>,
+    pub geometry: Option<[Option<LogicExpr>; 4]>,
+    pub set_vars: Vec<WindowSetVar>,
+    pub subwindows: Vec<SubwindowRef>,
+    pub images: Vec<ImageFragment>,
+    pub choices: Vec<WindowChoice>,
+    pub goto: Option<String>,
+}
+
+/// Compiled opcode byte for a `#switch` command node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchCmdType {
+    Nop,          // 0x00
+    If,           // 0x01
+    Set,          // 0x02: (un)set float gamevar
+    SetString,    // 0x03: (un)setstring string gamevar
+    Goto,         // 0x04
+    Gosub,        // 0x05
+    Console,      // 0x06
+    Echo,         // 0x07
+    Target,       // 0x08
+    PathTarget,   // 0x09
+    Extern,       // 0x0A
+    While,        // 0x0B
+    PlayAmbient,  // 0x0C
+    LoopAmbient,  // 0x0D
+    StopAmbient,  // 0x0E
+    PlayScene,    // 0x0F
+    LoopScene,    // 0x10
+    StopScene,    // 0x11
+    ChainScripts, // 0x12
+    CloseWindow,  // 0x13
+    LoadApe,      // 0x14
+    SetFocus,     // 0x15
+}
+
+impl SwitchCmdType {
+    fn from_u8(v: u8, offset: usize) -> Result<Self, ApeError> {
+        match v {
+            0x00 => Ok(SwitchCmdType::Nop),
+            0x01 => Ok(SwitchCmdType::If),
+            0x02 => Ok(SwitchCmdType::Set),
+            0x03 => Ok(SwitchCmdType::SetString),
+            0x04 => Ok(SwitchCmdType::Goto),
+            0x05 => Ok(SwitchCmdType::Gosub),
+            0x06 => Ok(SwitchCmdType::Console),
+            0x07 => Ok(SwitchCmdType::Echo),
+            0x08 => Ok(SwitchCmdType::Target),
+            0x09 => Ok(SwitchCmdType::PathTarget),
+            0x0A => Ok(SwitchCmdType::Extern),
+            0x0B => Ok(SwitchCmdType::While),
+            0x0C => Ok(SwitchCmdType::PlayAmbient),
+            0x0D => Ok(SwitchCmdType::LoopAmbient),
+            0x0E => Ok(SwitchCmdType::StopAmbient),
+            0x0F => Ok(SwitchCmdType::PlayScene),
+            0x10 => Ok(SwitchCmdType::LoopScene),
+            0x11 => Ok(SwitchCmdType::StopScene),
+            0x12 => Ok(SwitchCmdType::ChainScripts),
+            0x13 => Ok(SwitchCmdType::CloseWindow),
+            0x14 => Ok(SwitchCmdType::LoadApe),
+            0x15 => Ok(SwitchCmdType::SetFocus),
+            other => Err(ApeError::InvalidSwitchOpcode {
+                offset,
+                opcode: other,
+            }),
+        }
+    }
+}
+
+/// One node in a `#switch`'s compiled control-flow tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchNode {
+    pub cmd_type: SwitchCmdType,
+    pub command: String,
+    pub params: Vec<FormatParam>,
+    pub logic: Option<LogicExpr>,
+    pub on_true: Option<Box<SwitchNode>>,
+    pub on_false: Option<Box<SwitchNode>>,
+    pub next: Option<Box<SwitchNode>>,
+}
+
+impl SwitchNode {
+    fn collect_quest_commands(&self, out: &mut Vec<QuestCommand>) {
+        if self.cmd_type == SwitchCmdType::Extern {
+            if let Some(qc) = QuestCommand::parse(&self.command) {
+                out.push(qc);
+            }
+        }
+        if let Some(t) = &self.on_true {
+            t.collect_quest_commands(out);
+        }
+        if let Some(f) = &self.on_false {
+            f.collect_quest_commands(out);
+        }
+        if let Some(n) = &self.next {
+            n.collect_quest_commands(out);
+        }
+    }
+
+    /// Counts total command nodes in this subtree.
+    pub fn node_count(&self) -> usize {
+        1 + self.on_true.as_ref().map_or(0, |n| n.node_count())
+            + self.on_false.as_ref().map_or(0, |n| n.node_count())
+            + self.next.as_ref().map_or(0, |n| n.node_count())
+    }
+}
+
+/// A compiled `#switch` record with its bank-entry identifier, full executable
+/// command tree, and flat summary of contained quest commands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApeSwitch {
+    pub id: u32,
+    pub root: Option<SwitchNode>,
+    pub quest_commands: Vec<QuestCommand>,
+}
+
+/// Summary view of a dialogue `#window`, preserving compatibility with callers
+/// that inspect dialogue lines without running an interactive session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogueLine {
+    pub window_id: u32,
+    pub speaker: String,
+    pub text: String,
+    /// `"left"` or `"right"` (from the window's `'Y'` talk fragment).
+    pub side: String,
+    /// Non-empty metadata strings (`talk` gesture/click/target, `win_style`,
+    /// `font_name`).
+    pub tags: Vec<String>,
+    /// First image reference (`.pcx`/`.tga`/`.png`) on this window, if any.
+    pub picture: Option<String>,
+    /// Player dialogue-choice strings on this window (in exact binary order).
+    pub choices: Vec<String>,
+    /// Exact flow IDs aligned with `choices`.
+    pub choice_flows: Vec<Option<u32>>,
+    /// Parsed `goto` / `nextwindow` flow target when present.
+    pub goto_flow: Option<u32>,
+}
+
+/// A real quest-state script command embedded as an `extern` string inside `.ape`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestCommand {
     AddQuest(String),
@@ -415,11 +604,9 @@ pub enum QuestCommand {
 }
 
 impl QuestCommand {
-    /// Parses one [`ApeString`]'s text as a quest command, if it looks like
-    /// one. `None` for ordinary dialogue/tag/choice strings, and for the
-    /// 2 real `cancel_quest @gamevar` debug-console occurrences that don't
-    /// quote a literal quest name.
-    fn parse(text: &str) -> Option<Self> {
+    /// Parses one command string as a quest command, if it matches
+    /// `add_quest`/`complete_quest`/`cancel_quest`/`is_quest_done`.
+    pub fn parse(text: &str) -> Option<Self> {
         fn quoted_arg(rest: &str) -> Option<&str> {
             rest.strip_prefix('"')?.strip_suffix('"')
         }
@@ -434,116 +621,1444 @@ impl QuestCommand {
         }
         if let Some(rest) = text.strip_prefix("is_quest_done ") {
             let (quoted, gamevar) = rest.rsplit_once(' ')?;
-            return Some(QuestCommand::IsQuestDone { quest: quoted_arg(quoted)?.to_string(), gamevar: gamevar.to_string() });
+            return Some(QuestCommand::IsQuestDone {
+                quest: quoted_arg(quoted)?.to_string(),
+                gamevar: gamevar.to_string(),
+            });
         }
         None
     }
 }
 
-/// A compiled `.ape` switch record with its bank-entry identifier and
-/// quest-state commands. Other script commands remain available in
-/// `ApeFile::strings` but are not interpreted here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApeSwitch {
-    pub id: u32,
-    pub quest_commands: Vec<QuestCommand>,
+/// A fully parsed `.ape` file.
+#[derive(Debug, Clone)]
+pub struct ApeFile {
+    /// Header `u32` at offset 0. Always `317` (`dparse` v3.17).
+    pub magic: u32,
+    /// Dialogue section header `i32` at offset 4. Always `-1`.
+    pub field1: i32,
+    /// Every length-prefixed string token decoded during parsing, in file order.
+    pub strings: Vec<ApeString>,
+    /// Every compiled `#window` record in the dialogue section.
+    pub windows: Vec<ApeWindow>,
+    /// Every compiled `#switch` record in the switch section.
+    pub switches: Vec<ApeSwitch>,
+    /// True when the file contains at least one `#window` record.
+    pub has_dialogue_section: bool,
 }
 
-fn parse_switches(data: &[u8], strings: &[ApeString], start: usize) -> Vec<ApeSwitch> {
-    if start + 8 > data.len() {
-        return Vec::new();
+impl ApeFile {
+    /// Parses a compiled `.ape` binary from byte 0 to exact EOF.
+    pub fn parse(data: &[u8]) -> Result<Self, ApeError> {
+        if data.len() < 8 {
+            return Err(ApeError::TooShort);
+        }
+        let mut cur = Cursor::new(data);
+        let magic = cur.read_u32()?;
+        if magic != MAGIC {
+            return Err(ApeError::BadMagic(magic));
+        }
+        let field1 = cur.read_i32()?;
+        if field1 != DIALOGUE_HEADER {
+            return Err(ApeError::BadSectionHeader {
+                offset: 4,
+                expected: DIALOGUE_HEADER,
+                got: field1,
+            });
+        }
+
+        // Parse `#window` section until `id == 0`.
+        let mut windows = Vec::new();
+        loop {
+            let id = cur.read_u32()?;
+            if id == 0 {
+                break;
+            }
+            windows.push(parse_window(&mut cur, id)?);
+        }
+
+        // Switch section header `-2`.
+        let sw_hdr_off = cur.pos;
+        let sw_hdr = cur.read_i32()?;
+        if sw_hdr != SWITCH_HEADER {
+            return Err(ApeError::BadSectionHeader {
+                offset: sw_hdr_off,
+                expected: SWITCH_HEADER,
+                got: sw_hdr,
+            });
+        }
+
+        // Parse `#switch` section until `id == 0` (EOF key).
+        let mut switches = Vec::new();
+        loop {
+            let id = cur.read_u32()?;
+            if id == 0 {
+                break;
+            }
+            switches.push(parse_switch(&mut cur, id)?);
+        }
+
+        if cur.pos != data.len() {
+            return Err(ApeError::TrailingBytes {
+                remaining: data.len() - cur.pos,
+            });
+        }
+
+        let has_dialogue_section = !windows.is_empty();
+        Ok(Self {
+            magic,
+            field1,
+            strings: cur.strings,
+            windows,
+            switches,
+            has_dialogue_section,
+        })
     }
 
-    let mut referenced_ids: std::collections::HashSet<u32> = strings.iter().filter_map(|s| s.flow_id).collect();
-    for string in strings {
-        if let Some((bank, entry)) = string.text.trim().split_once(':') {
-            if let (Ok(bank), Ok(entry)) = (bank.parse::<u32>(), entry.trim().parse::<u32>()) {
-                if entry < 10_000 {
-                    if let Some(id) = bank.checked_mul(10_000).and_then(|id| id.checked_add(entry)) {
-                        referenced_ids.insert(id);
+    /// Finds a `#window` by its numeric ID (`bank * 10000 + entry`).
+    pub fn window(&self, id: u32) -> Option<&ApeWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    /// Finds a `#switch` by its numeric ID (`bank * 10000 + entry`).
+    pub fn switch(&self, id: u32) -> Option<&ApeSwitch> {
+        self.switches.iter().find(|s| s.id == id)
+    }
+
+    /// Returns structured dialogue-line summaries from compiled `#window`s
+    /// that carry both a speaker (`titles`) and dialogue body (`bodies`),
+    /// along with exact binary choices and flow IDs.
+    pub fn dialogue_lines(&self) -> Vec<DialogueLine> {
+        let mut lines = Vec::new();
+        for w in &self.windows {
+            let speaker = w
+                .titles
+                .iter()
+                .find(|t| !t.text.is_empty())
+                .map(|t| t.text.as_str())
+                .unwrap_or("");
+            let text = w
+                .bodies
+                .iter()
+                .find(|b| !b.text.is_empty())
+                .map(|b| b.text.as_str())
+                .unwrap_or("");
+            let side = w
+                .cam
+                .as_ref()
+                .and_then(|c| {
+                    c.strings
+                        .iter()
+                        .find(|s| s.as_str() == "left" || s.as_str() == "right")
+                })
+                .or_else(|| {
+                    w.talk.as_ref().and_then(|t| {
+                        t.strings
+                            .iter()
+                            .find(|s| s.as_str() == "left" || s.as_str() == "right")
+                    })
+                })
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            if speaker.is_empty() || text.is_empty() || side.is_empty() {
+                continue;
+            }
+            let mut tags = Vec::new();
+            if let Some(talk) = &w.talk {
+                for s in &talk.strings {
+                    if !s.is_empty() && s != "left" && s != "right" {
+                        tags.push(s.clone());
+                    }
+                }
+            }
+            if let Some(ws) = &w.win_style {
+                if !ws.is_empty() {
+                    tags.push(ws.clone());
+                }
+            }
+            if let Some(fnm) = &w.font_name {
+                if !fnm.is_empty() {
+                    tags.push(fnm.clone());
+                }
+            }
+            let picture = w
+                .images
+                .iter()
+                .find(|img| {
+                    img.path.contains(".pcx")
+                        || img.path.contains(".tga")
+                        || img.path.contains(".png")
+                })
+                .map(|img| img.path.clone());
+            let choices: Vec<String> = w.choices.iter().map(|c| c.text.clone()).collect();
+            let choice_flows: Vec<Option<u32>> =
+                w.choices.iter().map(|c| Some(c.flow_id)).collect();
+            let goto_flow = w.goto.as_deref().and_then(parse_flow_id);
+            lines.push(DialogueLine {
+                window_id: w.id,
+                speaker: speaker.to_string(),
+                text: text.to_string(),
+                side: side.to_string(),
+                tags,
+                picture,
+                choices,
+                choice_flows,
+                goto_flow,
+            });
+        }
+        lines
+    }
+
+    /// Extracts all quest-state script commands across the file's switches.
+    pub fn quest_commands(&self) -> Vec<QuestCommand> {
+        let mut out = Vec::new();
+        for sw in &self.switches {
+            out.extend(sw.quest_commands.iter().cloned());
+        }
+        out
+    }
+
+    /// Returns quest commands from simple no-dialogue level-transition scripts
+    /// only (such as `greattree.ape`). No-dialogue global scripts without an
+    /// explicit `map <name>` console command are excluded.
+    pub fn map_transition_quest_commands(&self) -> Vec<QuestCommand> {
+        if self.has_dialogue_section {
+            return Vec::new();
+        }
+        let ends_in_map_transition = self
+            .strings
+            .iter()
+            .rev()
+            .find(|s| !s.text.is_empty())
+            .is_some_and(|s| s.text.starts_with("map "));
+        if !ends_in_map_transition {
+            return Vec::new();
+        }
+        self.quest_commands()
+    }
+
+    /// Enters a `#window` by ID, running its `set_vars`, `start_console`, and
+    /// `start_switch`, and evaluating all conditional titles/bodies/choices
+    /// against `state`.
+    pub fn enter_window(&self, window_id: u32, state: &mut ApeState) -> Option<ActiveWindow> {
+        let w = self.window(window_id)?;
+        let mut effects = Vec::new();
+
+        for sv in &w.set_vars {
+            if let Some(value) = sv.value.as_ref().map(|e| state.eval_expr(e)) {
+                state.set_value(&sv.name, value);
+            } else {
+                state.set_float(&sv.name, 0.0);
+            }
+        }
+        if let Some(cmd) = &w.start_console {
+            if !cmd.is_empty() {
+                effects.push(ApeEffect::Console(cmd.clone()));
+            }
+        }
+        if let Some(sw_id) = w.start_switch {
+            let res = self.execute_switch(sw_id, state);
+            effects.extend(res.effects);
+            let next_window = res.next_window;
+            let closed = res.closed;
+            return Some(self.build_active_window(w, state, effects, next_window, closed));
+        }
+
+        Some(self.build_active_window(w, state, effects, None, false))
+    }
+
+    fn build_active_window(
+        &self,
+        w: &ApeWindow,
+        state: &ApeState,
+        effects: Vec<ApeEffect>,
+        next_window: Option<u32>,
+        closed: bool,
+    ) -> ActiveWindow {
+        let speaker = w
+            .titles
+            .iter()
+            .filter(|t| state.eval_bool(t.condition.as_ref()))
+            .map(|t| state.format_text(&t.text, &t.params))
+            .collect::<Vec<_>>()
+            .join("");
+
+        let text = w
+            .bodies
+            .iter()
+            .filter(|b| state.eval_bool(b.condition.as_ref()))
+            .map(|b| state.format_text(&b.text, &b.params))
+            .collect::<Vec<_>>()
+            .join("");
+
+        let side = w
+            .cam
+            .as_ref()
+            .and_then(|c| {
+                c.strings
+                    .iter()
+                    .find(|s| s.as_str() == "left" || s.as_str() == "right")
+            })
+            .or_else(|| {
+                w.talk.as_ref().and_then(|t| {
+                    t.strings
+                        .iter()
+                        .find(|s| s.as_str() == "left" || s.as_str() == "right")
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| "left".to_string());
+
+        let picture = w
+            .images
+            .iter()
+            .find(|img| {
+                state.eval_bool(img.condition.as_ref())
+                    && (img.path.contains(".pcx")
+                        || img.path.contains(".tga")
+                        || img.path.contains(".png"))
+            })
+            .map(|img| img.path.clone());
+
+        let choices = w
+            .choices
+            .iter()
+            .filter(|c| state.eval_bool(c.condition.as_ref()))
+            .map(|c| ActiveChoice {
+                text: state.format_text(&c.text, &c.params),
+                flow_id: c.flow_id,
+            })
+            .collect();
+
+        let goto_flow = w.goto.as_deref().and_then(parse_flow_id);
+
+        ActiveWindow {
+            window_id: w.id,
+            speaker,
+            text,
+            side,
+            picture,
+            choices,
+            goto_flow,
+            finish_console: w.finish_console.clone(),
+            think_switch: w.think_switch,
+            finish_switch: w.finish_switch,
+            effects,
+            next_window,
+            closed,
+        }
+    }
+
+    /// Executes a player's choice on `active`, running any window finish hooks
+    /// and following the choice's `flow_id` (to another `#window` or through a
+    /// `#switch` chain).
+    pub fn select_choice(
+        &self,
+        active: &ActiveWindow,
+        choice_idx: usize,
+        state: &mut ApeState,
+    ) -> ApeExecResult {
+        let mut out = self.run_window_finish(active, state);
+        let Some(choice) = active.choices.get(choice_idx) else {
+            out.closed = true;
+            return out;
+        };
+        self.follow_flow_into(choice.flow_id, state, &mut out);
+        out
+    }
+
+    /// Advances a window with no player choices (click-to-continue), running
+    /// any window finish hooks and following its `goto` / `nextwindow` target.
+    pub fn advance_window(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {
+        let mut out = self.run_window_finish(active, state);
+        if let Some(target) = active.goto_flow {
+            self.follow_flow_into(target, state, &mut out);
+        } else {
+            out.closed = true;
+        }
+        out
+    }
+
+    /// Runs a window's `think_switch`, intended for periodic dialogue updates.
+    pub fn think_window(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {
+        active
+            .think_switch
+            .map(|switch_id| self.execute_switch(switch_id, state))
+            .unwrap_or_default()
+    }
+
+    fn run_window_finish(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {
+        let mut out = ApeExecResult::default();
+        if let Some(cmd) = &active.finish_console {
+            if !cmd.is_empty() {
+                out.effects.push(ApeEffect::Console(cmd.clone()));
+            }
+        }
+        if let Some(sw_id) = active.finish_switch {
+            let res = self.execute_switch(sw_id, state);
+            out.effects.extend(res.effects);
+            if res.next_window.is_some() {
+                out.next_window = res.next_window;
+            }
+            if res.closed {
+                out.closed = true;
+            }
+        }
+        out
+    }
+
+    /// Follows a flow ID: if it refers to a `#window`, sets `next_window`; if
+    /// it refers to a `#switch`, executes the switch chain.
+    pub fn follow_flow(&self, target_id: u32, state: &mut ApeState) -> ApeExecResult {
+        let mut out = ApeExecResult::default();
+        self.follow_flow_into(target_id, state, &mut out);
+        out
+    }
+
+    fn follow_flow_into(&self, target_id: u32, state: &mut ApeState, out: &mut ApeExecResult) {
+        if self.window(target_id).is_some() {
+            out.next_window = Some(target_id);
+            out.closed = false;
+        } else if self.switch(target_id).is_some() {
+            let res = self.execute_switch(target_id, state);
+            out.effects.extend(res.effects);
+            out.next_window = res.next_window;
+            out.closed = res.closed || res.next_window.is_none();
+        } else {
+            out.closed = true;
+        }
+    }
+
+    /// Executes a `#switch` by ID against `state`, evaluating `If`/`While`
+    /// conditions, `Set`/`SetString` assignments, `Gosub`/`Goto` chains, and
+    /// `Extern` quest commands (`add_quest`, `complete_quest`, `cancel_quest`,
+    /// `is_quest_done`).
+    pub fn execute_switch(&self, switch_id: u32, state: &mut ApeState) -> ApeExecResult {
+        let mut out = ApeExecResult::default();
+        let mut budget = 256usize;
+        self.exec_switch_inner(switch_id, state, &mut out, &mut budget);
+        out
+    }
+
+    fn exec_switch_inner(
+        &self,
+        switch_id: u32,
+        state: &mut ApeState,
+        out: &mut ApeExecResult,
+        budget: &mut usize,
+    ) {
+        let mut current_switch = switch_id;
+        loop {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let Some(sw) = self.switch(current_switch) else {
+                return;
+            };
+            let Some(root) = sw.root.as_ref() else {
+                return;
+            };
+            match self.exec_node(root, state, out, budget) {
+                ControlFlow::Continue => return,
+                ControlFlow::Close => {
+                    out.closed = true;
+                    return;
+                }
+                ControlFlow::Goto(target_id) => {
+                    if self.window(target_id).is_some() {
+                        out.next_window = Some(target_id);
+                        return;
+                    } else if self.switch(target_id).is_some() {
+                        current_switch = target_id;
+                        continue;
+                    } else {
+                        return;
                     }
                 }
             }
         }
     }
 
-    let boundaries: Vec<usize> = data[start..]
-        .windows(9)
-        .enumerate()
-        .filter_map(|(i, bytes)| {
-            if bytes[0] != b'E' {
-                return None;
+    fn exec_node(
+        &self,
+        node: &SwitchNode,
+        state: &mut ApeState,
+        out: &mut ApeExecResult,
+        budget: &mut usize,
+    ) -> ControlFlow {
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let flow = match n.cmd_type {
+                SwitchCmdType::Nop => ControlFlow::Continue,
+                SwitchCmdType::If => {
+                    let cond = state.eval_bool(n.logic.as_ref());
+                    let branch = if cond {
+                        n.on_true.as_deref()
+                    } else {
+                        n.on_false.as_deref()
+                    };
+                    if let Some(b) = branch {
+                        self.exec_node(b, state, out, budget)
+                    } else {
+                        ControlFlow::Continue
+                    }
+                }
+                SwitchCmdType::While => {
+                    let mut iters = 0usize;
+                    let mut flow = ControlFlow::Continue;
+                    while iters < 256 && state.eval_bool(n.logic.as_ref()) {
+                        iters += 1;
+                        if let Some(b) = n.on_true.as_deref() {
+                            flow = self.exec_node(b, state, out, budget);
+                            if !matches!(flow, ControlFlow::Continue) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    flow
+                }
+                SwitchCmdType::Set => {
+                    let name = n.command.trim();
+                    if !name.is_empty() {
+                        if let Some(expr) = &n.logic {
+                            let val = state.eval_float(expr);
+                            state.set_float(name, val);
+                        } else {
+                            state.unset_float(name);
+                        }
+                    }
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::SetString => {
+                    let formatted = state.format_text(&n.command, &n.params);
+                    apply_set_string(&formatted, n.logic.as_ref(), state);
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::Goto => {
+                    let target = state.format_text(&n.command, &n.params);
+                    if let Some(id) = parse_flow_id(&target) {
+                        ControlFlow::Goto(id)
+                    } else {
+                        ControlFlow::Continue
+                    }
+                }
+                SwitchCmdType::Gosub => {
+                    let target = state.format_text(&n.command, &n.params);
+                    if let Some(id) = parse_flow_id(&target) {
+                        self.exec_switch_inner(id, state, out, budget);
+                        if out.closed || out.next_window.is_some() {
+                            return if out.closed {
+                                ControlFlow::Close
+                            } else {
+                                ControlFlow::Continue
+                            };
+                        }
+                    }
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::Extern => {
+                    let formatted = state.format_text(&n.command, &n.params);
+                    if let Some(qc) = QuestCommand::parse(&formatted) {
+                        state.apply_quest_command(&qc);
+                        out.effects.push(ApeEffect::Quest(qc));
+                    } else if !formatted.is_empty() {
+                        out.effects.push(ApeEffect::Extern(formatted));
+                    }
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::Console => {
+                    let formatted = state.format_text(&n.command, &n.params);
+                    if !formatted.is_empty() {
+                        out.effects.push(ApeEffect::Console(formatted));
+                    }
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::Echo => {
+                    let formatted = state.format_text(&n.command, &n.params);
+                    out.effects.push(ApeEffect::Echo(formatted));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::PlayScene => {
+                    out.effects.push(ApeEffect::PlayScene(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::LoopScene => {
+                    out.effects.push(ApeEffect::LoopScene(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::StopScene => {
+                    out.effects.push(ApeEffect::StopScene(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::PlayAmbient => {
+                    out.effects.push(ApeEffect::PlayAmbient(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::LoopAmbient => {
+                    out.effects.push(ApeEffect::LoopAmbient(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::StopAmbient => {
+                    out.effects.push(ApeEffect::StopAmbient(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::CloseWindow => {
+                    out.effects.push(ApeEffect::CloseWindow);
+                    ControlFlow::Close
+                }
+                SwitchCmdType::LoadApe => {
+                    out.effects
+                        .push(ApeEffect::LoadApe(state.format_text(&n.command, &n.params)));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::Target => {
+                    out.effects
+                        .push(ApeEffect::Target(state.format_text(&n.command, &n.params)));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::PathTarget => {
+                    out.effects.push(ApeEffect::PathTarget(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::ChainScripts => {
+                    out.effects.push(ApeEffect::ChainScripts(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+                SwitchCmdType::SetFocus => {
+                    out.effects.push(ApeEffect::SetFocus(
+                        state.format_text(&n.command, &n.params),
+                    ));
+                    ControlFlow::Continue
+                }
+            };
+            match flow {
+                ControlFlow::Continue => cur = n.next.as_deref(),
+                other => return other,
             }
-            let id = read_u32_le(bytes, 1);
-            let command_count = read_u32_le(bytes, 5);
-            (id >= 10_000 && command_count <= 16 && referenced_ids.contains(&id)).then_some(start + i)
-        })
-        .collect();
-
-    let first_id = read_u32_le(data, start);
-    if first_id < 10_000 {
-        return Vec::new();
+        }
+        ControlFlow::Continue
     }
-    let mut records = vec![(start, first_id)];
-    for &boundary in &boundaries {
-        let id = read_u32_le(data, boundary + 1);
-        if boundary + 5 < data.len() && id >= 10_000 && records.last().is_some_and(|(previous, _)| boundary > previous + 8) {
-            records.push((boundary + 1, id));
+}
+
+enum ControlFlow {
+    Continue,
+    Goto(u32),
+    Close,
+}
+
+/// Parses a `"bank:entry"` reference (e.g. `"9:3240"` -> `93240`) or a plain
+/// numeric flow ID into its `u32` APE identifier.
+pub fn parse_flow_id(text: &str) -> Option<u32> {
+    let s = text.trim();
+    if let Some((bank, entry)) = s.split_once(':') {
+        let b: u32 = bank.trim().parse().ok()?;
+        let e: u32 = entry.trim().parse().ok()?;
+        if e < 10_000 {
+            return b.checked_mul(10_000)?.checked_add(e);
+        }
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&id| id > 0)
+}
+
+/// Evaluates `SetString` (`0x03`) commands. Retail assignments use
+/// `VARNAME$="value"`; a bare variable name unsets it unless a logic value is
+/// attached to the node.
+fn apply_set_string(command: &str, logic: Option<&LogicExpr>, state: &mut ApeState) {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some((name, val)) = trimmed.split_once('=') {
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val);
+        state.set_string(name.trim(), val);
+    } else if let Some((name, val)) = trimmed.split_once(' ') {
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val);
+        state.set_string(name.trim(), val);
+    } else if let Some(expr) = logic {
+        let val = state.eval_string(expr);
+        state.set_string(trimmed, &val);
+    } else {
+        state.unset_string(trimmed);
+    }
+}
+
+/// Runtime value produced by evaluating a [`LogicExpr`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApeValue {
+    Float(f32),
+    Str(String),
+}
+
+impl ApeValue {
+    pub fn as_float(&self) -> f32 {
+        match self {
+            ApeValue::Float(v) => *v,
+            ApeValue::Str(s) => s.trim().parse::<f32>().unwrap_or(0.0),
         }
     }
 
-    records
-        .iter()
-        .enumerate()
-        .map(|(i, &(record_start, id))| {
-            let end = boundaries.get(i).copied().unwrap_or(data.len());
-            let quest_commands = strings
-                .iter()
-                .filter(|s| s.offset >= record_start + 8 && s.offset < end)
-                .filter_map(|s| QuestCommand::parse(&s.text))
-                .collect();
-            ApeSwitch { id, quest_commands }
-        })
-        .collect()
+    pub fn as_bool(&self) -> bool {
+        match self {
+            ApeValue::Float(v) => *v != 0.0,
+            ApeValue::Str(s) => !s.is_empty(),
+        }
+    }
+
+    pub fn as_string(&self) -> String {
+        match self {
+            ApeValue::Str(s) => s.clone(),
+            ApeValue::Float(v) => {
+                if v.fract() == 0.0 {
+                    format!("{}", *v as i64)
+                } else {
+                    format!("{v}")
+                }
+            }
+        }
+    }
 }
 
-fn starts_next_block(s: &[ApeString], j: usize) -> bool {
-    j + 2 < s.len()
-        && !s[j].text.is_empty()
-        && !s[j + 1].text.is_empty()
-        && (s[j + 2].text == "left" || s[j + 2].text == "right")
+/// Evaluated player choice on an [`ActiveWindow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveChoice {
+    pub text: String,
+    pub flow_id: u32,
 }
 
-/// `"N:NNNN"`-shaped tokens like `"6:0102"`/`"5:0116"` seen between a
-/// line's picture and its choices - not decoded, just recognized well
-/// enough to skip over when grouping dialogue lines.
-fn looks_like_id_token(s: &str) -> bool {
-    let Some((a, b)) = s.split_once(':') else { return false };
-    !a.is_empty() && !b.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit())
+/// An active `#window` after evaluating conditional titles/bodies/choices and
+/// running its entry hooks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveWindow {
+    pub window_id: u32,
+    pub speaker: String,
+    pub text: String,
+    pub side: String,
+    pub picture: Option<String>,
+    pub choices: Vec<ActiveChoice>,
+    pub goto_flow: Option<u32>,
+    pub finish_console: Option<String>,
+    pub think_switch: Option<u32>,
+    pub finish_switch: Option<u32>,
+    pub effects: Vec<ApeEffect>,
+    /// Window/switch routing produced by this window's entry hooks.
+    pub next_window: Option<u32>,
+    pub closed: bool,
 }
 
-/// Returns the full token byte length (`4 + len`, including the length
-/// prefix itself) if a valid string token starts at `p`, per the
-/// confirmed framing: `u32 LE length` (body byte count including a
-/// trailing NUL), then `length` bytes with no control characters
-/// (`< 0x20`) except the mandatory final `0x00`.
-fn valid_string_len_at(data: &[u8], p: usize) -> Option<usize> {
-    let len = read_u32_le(data, p) as usize;
-    if len == 0 || len > 65536 {
-        return None;
-    }
-    if p + 4 + len > data.len() {
-        return None;
-    }
-    let body = &data[p + 4..p + 4 + len];
-    if body[len - 1] != 0x00 {
-        return None;
-    }
-    if body[..len - 1].iter().any(|&b| b < 0x20) {
-        return None;
-    }
-    Some(len)
+/// Side effect emitted while executing a `#window` or `#switch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApeEffect {
+    Quest(QuestCommand),
+    Console(String),
+    Extern(String),
+    Echo(String),
+    PlayScene(String),
+    LoopScene(String),
+    StopScene(String),
+    PlayAmbient(String),
+    LoopAmbient(String),
+    StopAmbient(String),
+    LoadApe(String),
+    Target(String),
+    PathTarget(String),
+    ChainScripts(String),
+    SetFocus(String),
+    CloseWindow,
 }
+
+/// Result of executing a switch or advancing a dialogue window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApeExecResult {
+    pub next_window: Option<u32>,
+    pub closed: bool,
+    pub effects: Vec<ApeEffect>,
+}
+
+/// Persistent APE gamevar and quest execution state (case-insensitive variable
+/// names, matching `dparse`'s lowercase variable hashing).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApeState {
+    float_vars: HashMap<String, f32>,
+    string_vars: HashMap<String, String>,
+    active_quests: Vec<String>,
+    completed_quests: HashSet<String>,
+}
+
+impl ApeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn norm_key(name: &str) -> String {
+        name.trim()
+            .trim_start_matches('@')
+            .trim_end_matches('$')
+            .to_ascii_lowercase()
+    }
+
+    pub fn get_float(&self, name: &str) -> f32 {
+        self.float_vars
+            .get(&Self::norm_key(name))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    pub fn set_float(&mut self, name: &str, value: f32) {
+        self.float_vars.insert(Self::norm_key(name), value);
+    }
+
+    pub fn set_value(&mut self, name: &str, value: ApeValue) {
+        match value {
+            ApeValue::Float(value) => self.set_float(name, value),
+            ApeValue::Str(value) => self.set_string(name, &value),
+        }
+    }
+
+    pub fn unset_float(&mut self, name: &str) {
+        self.float_vars.remove(&Self::norm_key(name));
+    }
+
+    pub fn float_vars(&self) -> &HashMap<String, f32> {
+        &self.float_vars
+    }
+
+    pub fn get_string(&self, name: &str) -> &str {
+        self.string_vars
+            .get(&Self::norm_key(name))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_string(&mut self, name: &str, value: &str) {
+        self.string_vars
+            .insert(Self::norm_key(name), value.to_string());
+    }
+
+    pub fn unset_string(&mut self, name: &str) {
+        self.string_vars.remove(&Self::norm_key(name));
+    }
+
+    pub fn string_vars(&self) -> &HashMap<String, String> {
+        &self.string_vars
+    }
+
+    pub fn active_quests(&self) -> &[String] {
+        &self.active_quests
+    }
+
+    pub fn completed_quests(&self) -> &HashSet<String> {
+        &self.completed_quests
+    }
+
+    pub fn is_quest_done(&self, name: &str) -> bool {
+        self.completed_quests
+            .iter()
+            .any(|q| q.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_quest_active(&self, name: &str) -> bool {
+        self.active_quests
+            .iter()
+            .any(|q| q.eq_ignore_ascii_case(name))
+    }
+
+    /// Synchronizes quest state from an external quest log (e.g. after loading
+    /// a save file).
+    pub fn set_quests<I1, I2>(&mut self, active: I1, completed: I2)
+    where
+        I1: IntoIterator<Item = String>,
+        I2: IntoIterator<Item = String>,
+    {
+        self.active_quests = active.into_iter().collect();
+        self.completed_quests = completed.into_iter().collect();
+    }
+
+    /// Applies one [`QuestCommand`] directly to this state (including writing
+    /// `1.0` or `0.0` into `gamevar` for `IsQuestDone`).
+    pub fn apply_quest_command(&mut self, cmd: &QuestCommand) {
+        match cmd {
+            QuestCommand::AddQuest(name) => {
+                if !self.is_quest_done(name) && !self.is_quest_active(name) {
+                    self.active_quests.push(name.clone());
+                }
+            }
+            QuestCommand::CompleteQuest(name) => {
+                self.active_quests.retain(|q| !q.eq_ignore_ascii_case(name));
+                if !self.is_quest_done(name) {
+                    self.completed_quests.insert(name.clone());
+                }
+            }
+            QuestCommand::CancelQuest(name) => {
+                self.active_quests.retain(|q| !q.eq_ignore_ascii_case(name));
+            }
+            QuestCommand::IsQuestDone { quest, gamevar } => {
+                let done = if self.is_quest_done(quest) { 1.0 } else { 0.0 };
+                self.set_float(gamevar, done);
+            }
+        }
+    }
+
+    /// Evaluates a compiled [`LogicExpr`] against the current gamevars.
+    pub fn eval_expr(&self, expr: &LogicExpr) -> ApeValue {
+        match expr {
+            LogicExpr::FloatConst(v) => ApeValue::Float(*v),
+            LogicExpr::StringConst(s) => ApeValue::Str(s.clone()),
+            LogicExpr::FloatVar(name) => ApeValue::Float(self.get_float(name)),
+            LogicExpr::StringVar(name) => ApeValue::Str(self.get_string(name).to_string()),
+            LogicExpr::Binary { op, left, right } => {
+                let lv = self.eval_expr(left);
+                let rv = self.eval_expr(right);
+                match op {
+                    LogicOp::Or => ApeValue::Float(if lv.as_bool() || rv.as_bool() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::And => ApeValue::Float(if lv.as_bool() && rv.as_bool() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Xor => ApeValue::Float(if lv.as_bool() ^ rv.as_bool() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Eq => {
+                        let eq = match (&lv, &rv) {
+                            (ApeValue::Str(a), ApeValue::Str(b)) => a.eq_ignore_ascii_case(b),
+                            _ => (lv.as_float() - rv.as_float()).abs() < 1e-5,
+                        };
+                        ApeValue::Float(if eq { 1.0 } else { 0.0 })
+                    }
+                    LogicOp::Ne => {
+                        let ne = match (&lv, &rv) {
+                            (ApeValue::Str(a), ApeValue::Str(b)) => !a.eq_ignore_ascii_case(b),
+                            _ => (lv.as_float() - rv.as_float()).abs() >= 1e-5,
+                        };
+                        ApeValue::Float(if ne { 1.0 } else { 0.0 })
+                    }
+                    LogicOp::Gt => ApeValue::Float(if lv.as_float() > rv.as_float() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Lt => ApeValue::Float(if lv.as_float() < rv.as_float() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Ge => ApeValue::Float(if lv.as_float() >= rv.as_float() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Le => ApeValue::Float(if lv.as_float() <= rv.as_float() {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                    LogicOp::Add => ApeValue::Float(lv.as_float() + rv.as_float()),
+                    LogicOp::Sub => ApeValue::Float(lv.as_float() - rv.as_float()),
+                    LogicOp::Mul => ApeValue::Float(lv.as_float() * rv.as_float()),
+                    LogicOp::Div => {
+                        let d = rv.as_float();
+                        ApeValue::Float(if d.abs() < 1e-12 {
+                            0.0
+                        } else {
+                            lv.as_float() / d
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn eval_float(&self, expr: &LogicExpr) -> f32 {
+        self.eval_expr(expr).as_float()
+    }
+
+    pub fn eval_string(&self, expr: &LogicExpr) -> String {
+        self.eval_expr(expr).as_string()
+    }
+
+    /// Evaluates an optional condition (`None` is unconditional => `true`).
+    pub fn eval_bool(&self, expr: Option<&LogicExpr>) -> bool {
+        match expr {
+            None => true,
+            Some(e) => self.eval_expr(e).as_bool(),
+        }
+    }
+
+    /// Evaluates one [`FormatParam`] into an [`ApeValue`].
+    pub fn eval_param(&self, param: &FormatParam) -> ApeValue {
+        match param {
+            FormatParam::FloatVar(name) => ApeValue::Float(self.get_float(name)),
+            FormatParam::StringVar(name) => ApeValue::Str(self.get_string(name).to_string()),
+            FormatParam::FloatConst(v) => ApeValue::Float(*v),
+            FormatParam::StringConst(s) => ApeValue::Str(s.clone()),
+            FormatParam::Expr(Some(e)) => self.eval_expr(e),
+            FormatParam::Expr(None) => ApeValue::Float(0.0),
+        }
+    }
+
+    /// Formats a printf-style APE template string using its compiled `params`.
+    pub fn format_text(&self, template: &str, params: &[FormatParam]) -> String {
+        if params.is_empty() || !template.contains('%') {
+            return template.to_string();
+        }
+        let mut out = String::with_capacity(template.len() + 16);
+        let bytes = template.as_bytes();
+        let mut i = 0usize;
+        let mut p_idx = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'%' {
+                    out.push('%');
+                    i += 2;
+                    continue;
+                }
+                // Scan optional flags/width/precision until specifier letter.
+                let mut j = i + 1;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_digit() || matches!(bytes[j], b'.' | b'-' | b'+' | b' '))
+                {
+                    j += 1;
+                }
+                if j < bytes.len() && p_idx < params.len() {
+                    let val = self.eval_param(&params[p_idx]);
+                    p_idx += 1;
+                    match bytes[j] {
+                        b's' => out.push_str(&val.as_string()),
+                        b'd' | b'i' | b'u' => out.push_str(&format!("{}", val.as_float() as i64)),
+                        b'f' | b'g' => out.push_str(&format!("{:.2}", val.as_float())),
+                        other => {
+                            out.push('%');
+                            out.push(other as char);
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            let ch = template[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact binary parsers
+// ---------------------------------------------------------------------------
+
+fn parse_logic_tree(cur: &mut Cursor<'_>) -> Result<Option<LogicExpr>, ApeError> {
+    let root_loc = cur.read_u64()?;
+    if root_loc == 0 {
+        return Ok(None);
+    }
+    if root_loc != 1 {
+        return Err(ApeError::InvalidTree {
+            offset: cur.pos - 8,
+            detail: format!("expected root treeloc 1, got {root_loc}"),
+        });
+    }
+    let expr = parse_logic_node(cur, root_loc)?;
+    let end_off = cur.pos;
+    let end_loc = cur.read_u64()?;
+    if end_loc != 0 {
+        return Err(ApeError::InvalidTree {
+            offset: end_off,
+            detail: format!("expected LogicEnd 0, got {end_loc}"),
+        });
+    }
+    Ok(Some(expr))
+}
+
+fn parse_logic_node(cur: &mut Cursor<'_>, loc: u64) -> Result<LogicExpr, ApeError> {
+    let info_off = cur.pos;
+    let info = cur.read_u16()?;
+    let op = LogicOp::from_u8((info & 0xFF) as u8, info_off)?;
+    let flags = info & 0xFF00;
+
+    // Left child (treeloc = loc * 4 + 1)
+    let left_off = cur.pos;
+    let left_loc = cur.read_u64()?;
+    let expected_left = loc.wrapping_mul(4).wrapping_add(1);
+    if left_loc != expected_left {
+        return Err(ApeError::InvalidTree {
+            offset: left_off,
+            detail: format!("expected left treeloc {expected_left}, got {left_loc}"),
+        });
+    }
+    let left = if (flags & 0x0500) == 0x0500 {
+        LogicExpr::FloatVar(cur.read_ape_str()?)
+    } else if (flags & 0x1100) == 0x1100 {
+        LogicExpr::StringVar(cur.read_ape_str()?)
+    } else if (flags & 0x0400) != 0 {
+        LogicExpr::FloatConst(cur.read_f32()?)
+    } else if (flags & 0x1000) != 0 {
+        LogicExpr::StringConst(cur.read_ape_str()?)
+    } else {
+        parse_logic_node(cur, left_loc)?
+    };
+
+    // Right child (treeloc = loc * 4 + 2)
+    let right_off = cur.pos;
+    let right_loc = cur.read_u64()?;
+    let expected_right = loc.wrapping_mul(4).wrapping_add(2);
+    if right_loc != expected_right {
+        return Err(ApeError::InvalidTree {
+            offset: right_off,
+            detail: format!("expected right treeloc {expected_right}, got {right_loc}"),
+        });
+    }
+    let right = if (flags & 0x0A00) == 0x0A00 {
+        LogicExpr::FloatVar(cur.read_ape_str()?)
+    } else if (flags & 0x2200) == 0x2200 {
+        LogicExpr::StringVar(cur.read_ape_str()?)
+    } else if (flags & 0x0800) != 0 {
+        LogicExpr::FloatConst(cur.read_f32()?)
+    } else if (flags & 0x2000) != 0 {
+        LogicExpr::StringConst(cur.read_ape_str()?)
+    } else {
+        parse_logic_node(cur, right_loc)?
+    };
+
+    Ok(LogicExpr::Binary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    })
+}
+
+fn parse_format_params(cur: &mut Cursor<'_>) -> Result<Vec<FormatParam>, ApeError> {
+    let mut params = Vec::new();
+    loop {
+        let kind = cur.read_u16()?;
+        if kind == 0xFFFF {
+            break;
+        }
+        let param = if (kind & 0x0500) == 0x0500 {
+            FormatParam::FloatVar(cur.read_ape_str()?)
+        } else if (kind & 0x1100) == 0x1100 {
+            FormatParam::StringVar(cur.read_ape_str()?)
+        } else if (kind & 0x0400) != 0 {
+            FormatParam::FloatConst(cur.read_f32()?)
+        } else if (kind & 0x1000) != 0 {
+            FormatParam::StringConst(cur.read_ape_str()?)
+        } else {
+            FormatParam::Expr(parse_logic_tree(cur)?)
+        };
+        params.push(param);
+    }
+    Ok(params)
+}
+
+fn parse_window(cur: &mut Cursor<'_>, id: u32) -> Result<ApeWindow, ApeError> {
+    let mut w = ApeWindow {
+        id,
+        titles: Vec::new(),
+        bodies: Vec::new(),
+        xyprints: Vec::new(),
+        cam: None,
+        talk: None,
+        start_console: None,
+        finish_console: None,
+        start_switch: None,
+        think_switch: None,
+        finish_switch: None,
+        win_style: None,
+        font_name: None,
+        sound_name: None,
+        flags: 0,
+        rgbas: None,
+        geometry: None,
+        set_vars: Vec::new(),
+        subwindows: Vec::new(),
+        images: Vec::new(),
+        choices: Vec::new(),
+        goto: None,
+    };
+
+    loop {
+        let tag_off = cur.pos;
+        let tag = cur.read_u8()?;
+        match tag {
+            b'E' => break,
+            b'T' => {
+                let condition = parse_logic_tree(cur)?;
+                let text = cur.read_ape_str()?;
+                let params = parse_format_params(cur)?;
+                w.titles.push(TextFragment {
+                    condition,
+                    text,
+                    params,
+                });
+            }
+            b'B' => {
+                let condition = parse_logic_tree(cur)?;
+                let text = cur.read_ape_str()?;
+                let params = parse_format_params(cur)?;
+                w.bodies.push(TextFragment {
+                    condition,
+                    text,
+                    params,
+                });
+            }
+            b'P' => {
+                let c0 = parse_logic_tree(cur)?;
+                let c1 = parse_logic_tree(cur)?;
+                let c2 = parse_logic_tree(cur)?;
+                let c3 = parse_logic_tree(cur)?;
+                let c4 = parse_logic_tree(cur)?;
+                let c5 = parse_logic_tree(cur)?;
+                let style = cur.read_ape_str()?;
+                let text = cur.read_ape_str()?;
+                let condition = parse_logic_tree(cur)?;
+                let params = parse_format_params(cur)?;
+                w.xyprints.push(XyPrintFragment {
+                    coords: [c0, c1, c2, c3, c4, c5],
+                    style,
+                    text,
+                    condition,
+                    params,
+                });
+            }
+            b'M' => {
+                let s0 = cur.read_ape_str()?;
+                let s1 = cur.read_ape_str()?;
+                let s2 = cur.read_ape_str()?;
+                let s3 = cur.read_ape_str()?;
+                let mut params = [0u16; 12];
+                for p in &mut params {
+                    *p = cur.read_u16()?;
+                }
+                w.cam = Some(CamFragment {
+                    strings: [s0, s1, s2, s3],
+                    params,
+                });
+            }
+            b'Y' => {
+                let s0 = cur.read_ape_str()?;
+                let s1 = cur.read_ape_str()?;
+                let s2 = cur.read_ape_str()?;
+                let s3 = cur.read_ape_str()?;
+                let p0 = cur.read_u32()?;
+                let p1 = cur.read_u32()?;
+                w.talk = Some(TalkFragment {
+                    strings: [s0, s1, s2, s3],
+                    params: [p0, p1],
+                });
+            }
+            b'A' => w.start_console = Some(cur.read_ape_str()?),
+            b'N' => w.finish_console = Some(cur.read_ape_str()?),
+            b'1' => w.start_switch = Some(cur.read_u32()?),
+            b'2' => w.think_switch = Some(cur.read_u32()?),
+            b'3' => w.finish_switch = Some(cur.read_u32()?),
+            b'W' => w.win_style = Some(cur.read_ape_str()?),
+            b'F' => w.font_name = Some(cur.read_ape_str()?),
+            b'S' => w.sound_name = Some(cur.read_ape_str()?),
+            b'L' => w.flags = cur.read_u32()?,
+            b'D' => {
+                w.rgbas = Some([
+                    cur.read_u32()?,
+                    cur.read_u32()?,
+                    cur.read_u32()?,
+                    cur.read_u32()?,
+                ]);
+            }
+            b'G' => {
+                let g0 = parse_logic_tree(cur)?;
+                let g1 = parse_logic_tree(cur)?;
+                let g2 = parse_logic_tree(cur)?;
+                let g3 = parse_logic_tree(cur)?;
+                w.geometry = Some([g0, g1, g2, g3]);
+            }
+            b'V' => {
+                let name = cur.read_ape_str()?;
+                let value = parse_logic_tree(cur)?;
+                w.set_vars.push(WindowSetVar { name, value });
+            }
+            b'H' => {
+                let condition = parse_logic_tree(cur)?;
+                let window_id = cur.read_u32()?;
+                w.subwindows.push(SubwindowRef {
+                    condition,
+                    window_id,
+                });
+            }
+            b'I' => {
+                let condition = parse_logic_tree(cur)?;
+                let path = cur.read_ape_str()?;
+                let g0 = parse_logic_tree(cur)?;
+                let g1 = parse_logic_tree(cur)?;
+                let g2 = parse_logic_tree(cur)?;
+                let g3 = parse_logic_tree(cur)?;
+                let flags = cur.read_u32()?;
+                w.images.push(ImageFragment {
+                    condition,
+                    path,
+                    geometry: [g0, g1, g2, g3],
+                    flags,
+                });
+            }
+            b'C' => {
+                let condition = parse_logic_tree(cur)?;
+                let (text, str_idx) = cur.read_ape_str_tracked()?;
+                let params = parse_format_params(cur)?;
+                let flow_id = cur.read_u32()?;
+                if let Some(idx) = str_idx {
+                    cur.strings[idx].flow_id = Some(flow_id);
+                }
+                w.choices.push(WindowChoice {
+                    condition,
+                    text,
+                    params,
+                    flow_id,
+                });
+            }
+            b'O' => w.goto = Some(cur.read_ape_str()?),
+            other => {
+                return Err(ApeError::InvalidWindowTag {
+                    offset: tag_off,
+                    tag: other,
+                })
+            }
+        }
+    }
+
+    Ok(w)
+}
+
+struct RawSwitchNode {
+    cmd_type: SwitchCmdType,
+    command: String,
+    params: Vec<FormatParam>,
+    logic: Option<LogicExpr>,
+}
+
+fn parse_switch(cur: &mut Cursor<'_>, id: u32) -> Result<ApeSwitch, ApeError> {
+    let mut nodes: HashMap<u64, RawSwitchNode> = HashMap::new();
+    let switch_start = cur.pos;
+    loop {
+        let loc = cur.read_u64()?;
+        if loc == 0 {
+            break;
+        }
+        let op_off = cur.pos;
+        let cmd_type = SwitchCmdType::from_u8(cur.read_u8()?, op_off)?;
+        let command = cur.read_ape_str()?;
+        let params = parse_format_params(cur)?;
+        let logic = parse_logic_tree(cur)?;
+        if nodes
+            .insert(
+                loc,
+                RawSwitchNode {
+                    cmd_type,
+                    command,
+                    params,
+                    logic,
+                },
+            )
+            .is_some()
+        {
+            return Err(ApeError::InvalidTree {
+                offset: op_off - 8,
+                detail: format!("duplicate switch treeloc {loc} in switch {id}"),
+            });
+        }
+    }
+
+    let end_off = cur.pos;
+    let end_tag = cur.read_u8()?;
+    if end_tag != b'E' {
+        return Err(ApeError::InvalidSwitchEnd {
+            offset: end_off,
+            got: end_tag,
+        });
+    }
+
+    let root = build_switch_tree(1, &mut nodes);
+    if !nodes.is_empty() {
+        return Err(ApeError::InvalidTree {
+            offset: switch_start,
+            detail: format!("{} unattached switch nodes in switch {id}", nodes.len()),
+        });
+    }
+
+    let mut quest_commands = Vec::new();
+    if let Some(r) = &root {
+        r.collect_quest_commands(&mut quest_commands);
+    }
+
+    Ok(ApeSwitch {
+        id,
+        root,
+        quest_commands,
+    })
+}
+
+fn build_switch_tree(loc: u64, map: &mut HashMap<u64, RawSwitchNode>) -> Option<SwitchNode> {
+    let raw = map.remove(&loc)?;
+    let on_true = loc
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|c| build_switch_tree(c, map))
+        .map(Box::new);
+    let on_false = loc
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(2))
+        .and_then(|c| build_switch_tree(c, map))
+        .map(Box::new);
+    let next = loc
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(3))
+        .and_then(|c| build_switch_tree(c, map))
+        .map(Box::new);
+    Some(SwitchNode {
+        cmd_type: raw.cmd_type,
+        command: raw.command,
+        params: raw.params,
+        logic: raw.logic,
+        on_true,
+        on_false,
+        next,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `GAMEFLOW.dat` `.txt` prose / glossary helpers
+// ---------------------------------------------------------------------------
 
 /// One lore entry parsed from a `GAMEFLOW.dat :: fatima\glossary*.txt` file
 /// (`@ <Term>. <Body>`).
@@ -562,38 +2077,7 @@ pub fn decode_gameflow_text(bytes: &[u8]) -> String {
         if b == b'\r' {
             continue;
         }
-        let ch = match b {
-            0x00..=0x7F | 0xA0..=0xFF => b as char,
-            0x80 => '\u{20AC}',
-            0x82 => '\u{201A}',
-            0x83 => '\u{0192}',
-            0x84 => '\u{201E}',
-            0x85 => '\u{2026}',
-            0x86 => '\u{2020}',
-            0x87 => '\u{2021}',
-            0x88 => '\u{02C6}',
-            0x89 => '\u{2030}',
-            0x8A => '\u{0160}',
-            0x8B => '\u{2039}',
-            0x8C => '\u{0152}',
-            0x8E => '\u{017D}',
-            0x91 => '\u{2018}',
-            0x92 => '\u{2019}',
-            0x93 => '\u{201C}',
-            0x94 => '\u{201D}',
-            0x95 => '\u{2022}',
-            0x96 => '\u{2013}',
-            0x97 => '\u{2014}',
-            0x98 => '\u{02DC}',
-            0x99 => '\u{2122}',
-            0x9A => '\u{0161}',
-            0x9B => '\u{203A}',
-            0x9C => '\u{0153}',
-            0x9E => '\u{017E}',
-            0x9F => '\u{0178}',
-            _ => '\u{FFFD}',
-        };
-        out.push(ch);
+        out.push(win1252_char(b));
     }
     out
 }
