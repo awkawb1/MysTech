@@ -60,7 +60,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ## Near-Term Goals (Next Up)
 
-- [x] **APE dialogue quest triggers** — `anox-game` now enters matched compiled APE windows for NPC dialogue, evaluates conditions, presents and follows player choices, runs window/switch flows (including `think_switch`), and synchronizes emitted quest state into the Fatima Quests tab. APE numeric/string gamevars and active/completed quests persist through save/load. `anox-ape` validates all 175 retail files and executes all 9,131 switches, 9,440 windows, and 1,177 choices. NPC-to-window association still uses the available speaker-name match, and non-quest engine effects are returned by the interpreter but not all implemented by the game. See `MEMORY.md`'s APE entry.
+- [x] **APE dialogue quest triggers** — `anox-game` uses each BSP NPC's `sequence` APE flow entry when present (including `npc_limp` -> switch `93201`), evaluates conditions, presents/follows player choices, runs window/switch flows (including `think_switch`), and synchronizes quest and literal inventory/money commands into live party state. APE gamevars and quest/item state persist through save/load. The retail Tours-switch -> Bricksd-Balls -> Boots quest route is exercised by `validate_ape_dialogue`; the APE corpus validator covers all 175 files, 9,131 switches, 9,440 windows, and 1,177 choices. For entities without a valid `sequence`, startup still falls back to speaker-name matching; other engine effects like shops/audio are not fully implemented. See `MEMORY.md`'s APE entry.
 
 ---
 

@@ -762,23 +762,32 @@ entries once they're no longer relevant.
   `Have Sock For Eddie`.
 
   **Game integration:** `anox-game` now loads the map's compiled `.ape`,
-  associates NPCs with speaker-matched window IDs, enters those windows,
-  shows conditional dialogue choices, and routes continue/choice input
-  through `advance_window` / `select_choice`. It also runs `think_switch`
-  while the window is active, refreshes conditional text after gamevar
-  changes, synchronizes APE quest state into the Fatima Quests tab, and
-  serializes numeric/string gamevars and active/completed quests with saves.
-  The retail `bricksd.ape` window `93235` -> switch `93240` path is covered by
-  corpus validation; game integration has a synthetic quest-choice regression,
-  a retail Zordo window/choice-flow test, and save/load regression coverage.
-  A live `--dialogue-demo` screenshot was captured and inspected to confirm
-  the real APE choice text and selection indicator render in the dialogue HUD.
+  uses a BSP entity's `sequence` bank/entry as the APE flow entry when it
+  resolves to a window/switch, and falls back to speaker-matched windows only
+  for entities without such a link. NPC dialogue shows conditional choices and
+  routes continue/choice input through `advance_window` / `select_choice`; it
+  runs `think_switch`, refreshes conditional text, and synchronizes quest state
+  into Fatima. Literal APE inventory/money commands are synchronized with the
+  party inventory too. APE numeric/string gamevars plus active/completed quests
+  and item/money state persist through save/load.
 
-  **Remaining limitations:** BSP NPCs are associated with APE windows by
-  speaker-name matching because the assets do not expose an exact
-  entity-to-window mapping. The interpreter returns non-quest `ApeEffect`s,
-  but the runtime currently applies quest effects only; inventory/shop/audio
-  actions from APE `Extern`/console commands are not generally executed.
+  `crates/anox-game/examples/validate_ape_dialogue.rs` drives a retail flow:
+  it executes Tours switch `182001` with the handoff preconditions, carries
+  `MET_CHARLIE` across maps, resolves `bricksd.bsp` `npc_limp`'s sequence
+  `9:3201` to switch `93201`, follows its conditioned route to window `93235`,
+  advances into switch `93240`, and verifies `Know About Sock` completion,
+  `Have Sock For Eddie` activation, Stinky Sock inventory, `INV_SOCK`, and a
+  save/load round trip. A retail Zordo window/choice-flow unit test and a live
+  `--dialogue-demo` screenshot verify the dialogue HUD.
+
+  **Remaining limitations:** entities with no resolvable BSP `sequence` still
+  use speaker-name fallback because no exact entity-to-window mapping is
+  present in their fields. Literal inventory/money commands work, but
+  gamevar-indirect inventory commands and shop/audio/console APE effects are
+  not generally executed by the runtime. The Tours validation seeds the
+  `briefcase_follow_mode`/`handoff` game-engine preconditions for switch
+  `182001`; implementing every non-APE engine event that sets such inputs is
+  still separate work.
   No-dialogue map-transition handling evaluates switch trees against the
   live `ApeState` and only applies quest changes from a switch branch that
   emits an actual `Console("map ...")` effect. The map-entry switch is still
