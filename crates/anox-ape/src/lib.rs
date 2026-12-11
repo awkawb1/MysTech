@@ -131,13 +131,15 @@
 //! the shipped `quest.gdb` - real evidence of content cut from the final
 //! retail game, not a parsing gap.
 //!
-//! What this does **not** resolve: which specific dialogue line or player
-//! choice fires a given command. The surrounding `.ape` control-flow
-//! structure (the `"N:NNNN"`-shaped `id` tokens, and the still-undecoded
-//! ~48-byte sub-records) isn't decoded, so a command string's *position*
-//! in the file doesn't pin down its *trigger condition* - `anox-viewer`'s
-//! `QuestLog` (Milestone 26) still uses a documented reimplementation
-//! choice instead of these real triggers (see `MEMORY.md`).
+//! The compiled stream also carries direct flow links: some string tokens
+//! are followed by `0xFFFF` and a bank-entry ID, and the control section
+//! after the dialogue terminator stores switch IDs and their command
+//! strings. [`ApeFile::switches`] associates quest commands with those
+//! switch IDs; validated against all **867/867** quest-command occurrences
+//! in switch sections across the 137 retail `GAMEFLOW.dat` scripts. This
+//! recovers direct links, but does not execute nested switches or evaluate
+//! their compiled boolean conditions. A linked command is not necessarily
+//! unconditionally executable.
 //!
 //! # What's NOT confirmed / explicitly out of scope
 //!
@@ -179,6 +181,8 @@ pub struct ApeString {
     pub offset: usize,
     /// Decoded text, with the trailing NUL already stripped. May be empty.
     pub text: String,
+    /// Bank-entry flow target stored after this token, when present.
+    pub flow_id: Option<u32>,
 }
 
 /// A best-effort grouping of consecutive [`ApeString`]s into one dialogue
@@ -202,6 +206,9 @@ pub struct DialogueLine {
     /// found) up to the next detected dialogue-line boundary or EOF -
     /// typically player dialogue-choice text.
     pub choices: Vec<String>,
+    /// Flow IDs aligned with `choices`; `None` means no direct target was
+    /// decoded for that string.
+    pub choice_flows: Vec<Option<u32>>,
 }
 
 #[derive(Debug)]
@@ -231,6 +238,10 @@ pub struct ApeFile {
     /// Every confirmed length-prefixed string token found in the file,
     /// in file order (including empty strings - see module docs).
     pub strings: Vec<ApeString>,
+    /// Compiled switch records and any quest commands they contain.
+    pub switches: Vec<ApeSwitch>,
+    /// Whether a dialogue section precedes the switch table.
+    pub has_dialogue_section: bool,
 }
 
 impl ApeFile {
@@ -258,14 +269,25 @@ impl ApeFile {
         while i + 4 <= data.len() {
             if let Some(len) = valid_string_len_at(data, i) {
                 let body = &data[i + 4..i + 4 + len - 1];
-                strings.push(ApeString { offset: i, text: decode_windows1252(body) });
+                let after = i + 4 + len;
+                let flow_id = (after + 6 <= data.len() && data[after..after + 2] == [0xff, 0xff])
+                    .then(|| read_u32_le(data, after + 2))
+                    .filter(|&id| id >= 10_000);
+                strings.push(ApeString { offset: i, text: decode_windows1252(body), flow_id });
                 i += 4 + len;
             } else {
                 i += 1;
             }
         }
 
-        Ok(Self { magic, field1, strings })
+        let dialogue_end = data
+            .get(16..)
+            .and_then(|tail| tail.windows(4).position(|w| w == [0xfe, 0xff, 0xff, 0xff]))
+            .map(|p| p + 16);
+        let has_dialogue_section = dialogue_end.is_some();
+        let switches = dialogue_end.map(|end| parse_switches(data, &strings, end + 4)).unwrap_or_default();
+
+        Ok(Self { magic, field1, strings, switches, has_dialogue_section })
     }
 
     /// Groups [`ApeFile::strings`] into best-effort [`DialogueLine`]s - see
@@ -321,14 +343,16 @@ impl ApeFile {
                     }
                 }
                 let mut choices = Vec::new();
+                let mut choice_flows = Vec::new();
                 while j < s.len() && !starts_next_block(s, j) {
                     if !s[j].text.is_empty() {
                         choices.push(s[j].text.clone());
+                        choice_flows.push(s[j].flow_id);
                     }
                     j += 1;
                 }
 
-                lines.push(DialogueLine { speaker, text, side, tags, picture, choices });
+                lines.push(DialogueLine { speaker, text, side, tags, picture, choices, choice_flows });
                 i = j.max(i + 1);
             } else {
                 i += 1;
@@ -349,6 +373,17 @@ impl ApeFile {
     pub fn quest_commands(&self) -> Vec<QuestCommand> {
         self.strings.iter().filter_map(|s| QuestCommand::parse(&s.text)).collect()
     }
+
+    /// Returns quest commands from simple level-transition scripts only.
+    /// No-dialogue global scripts are intentionally excluded: their commands
+    /// may be called by unrelated story events rather than map entry.
+    pub fn map_transition_quest_commands(&self) -> Vec<QuestCommand> {
+        let ends_in_map_transition = self.strings.iter().rev().find(|s| !s.text.is_empty()).is_some_and(|s| s.text.starts_with("map "));
+        if self.has_dialogue_section || !ends_in_map_transition {
+            return Vec::new();
+        }
+        self.quest_commands()
+    }
 }
 
 /// A real quest-state script command, confirmed embedded as a complete,
@@ -366,14 +401,11 @@ impl ApeFile {
 /// Emergency Shutoff"`, `"Decipher The Codes"`, `"Go To Whackmaster"` are
 /// all real `quest.gdb` entries).
 ///
-/// What's still **not** known: which specific dialogue line/player choice
-/// a given command fires on - the surrounding `.ape` control-flow/jump
-/// structure (the `"N:NNNN"`-shaped `id` tokens near each
-/// [`DialogueLine`], and the undecoded binary sub-records) isn't decoded,
-/// so a command string's *position* in the file doesn't yet pin down its
-/// *trigger condition*. `anox-viewer`'s `QuestLog` (Milestone 26) therefore
-/// still uses a documented reimplementation-choice progression instead of
-/// these real triggers - see `MEMORY.md`.
+/// Containing switch IDs are available through [`ApeFile::switches`], and
+/// choice tokens expose their direct flow IDs through [`ApeString::flow_id`].
+/// Nested switch/goto execution and compiled boolean conditions remain
+/// undecoded, so these records describe links without claiming the linked
+/// command is unconditionally executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestCommand {
     AddQuest(String),
@@ -406,6 +438,73 @@ impl QuestCommand {
         }
         None
     }
+}
+
+/// A compiled `.ape` switch record with its bank-entry identifier and
+/// quest-state commands. Other script commands remain available in
+/// `ApeFile::strings` but are not interpreted here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApeSwitch {
+    pub id: u32,
+    pub quest_commands: Vec<QuestCommand>,
+}
+
+fn parse_switches(data: &[u8], strings: &[ApeString], start: usize) -> Vec<ApeSwitch> {
+    if start + 8 > data.len() {
+        return Vec::new();
+    }
+
+    let mut referenced_ids: std::collections::HashSet<u32> = strings.iter().filter_map(|s| s.flow_id).collect();
+    for string in strings {
+        if let Some((bank, entry)) = string.text.trim().split_once(':') {
+            if let (Ok(bank), Ok(entry)) = (bank.parse::<u32>(), entry.trim().parse::<u32>()) {
+                if entry < 10_000 {
+                    if let Some(id) = bank.checked_mul(10_000).and_then(|id| id.checked_add(entry)) {
+                        referenced_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    let boundaries: Vec<usize> = data[start..]
+        .windows(9)
+        .enumerate()
+        .filter_map(|(i, bytes)| {
+            if bytes[0] != b'E' {
+                return None;
+            }
+            let id = read_u32_le(bytes, 1);
+            let command_count = read_u32_le(bytes, 5);
+            (id >= 10_000 && command_count <= 16 && referenced_ids.contains(&id)).then_some(start + i)
+        })
+        .collect();
+
+    let first_id = read_u32_le(data, start);
+    if first_id < 10_000 {
+        return Vec::new();
+    }
+    let mut records = vec![(start, first_id)];
+    for &boundary in &boundaries {
+        let id = read_u32_le(data, boundary + 1);
+        if boundary + 5 < data.len() && id >= 10_000 && records.last().is_some_and(|(previous, _)| boundary > previous + 8) {
+            records.push((boundary + 1, id));
+        }
+    }
+
+    records
+        .iter()
+        .enumerate()
+        .map(|(i, &(record_start, id))| {
+            let end = boundaries.get(i).copied().unwrap_or(data.len());
+            let quest_commands = strings
+                .iter()
+                .filter(|s| s.offset >= record_start + 8 && s.offset < end)
+                .filter_map(|s| QuestCommand::parse(&s.text))
+                .collect();
+            ApeSwitch { id, quest_commands }
+        })
+        .collect()
 }
 
 fn starts_next_block(s: &[ApeString], j: usize) -> bool {

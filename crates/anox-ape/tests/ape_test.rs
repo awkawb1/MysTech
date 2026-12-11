@@ -70,6 +70,82 @@ fn rowdys_dialogue_lines_extracted() {
             "Hold on to it, man. It could be worth something one day.".to_string(),
         ]
     );
+    assert_eq!(first.choice_flows, vec![Some(50_120), Some(50_125)]);
+}
+
+fn push_token(data: &mut Vec<u8>, text: &str, flow_id: Option<u32>) {
+    data.extend_from_slice(&((text.len() + 1) as u32).to_le_bytes());
+    data.extend_from_slice(text.as_bytes());
+    data.push(0);
+    if let Some(id) = flow_id {
+        data.extend_from_slice(&[0xff, 0xff]);
+        data.extend_from_slice(&id.to_le_bytes());
+    }
+}
+
+#[test]
+fn quest_command_is_associated_with_its_compiled_switch_and_choice_flow() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&317u32.to_le_bytes());
+    data.extend_from_slice(&(-1i32).to_le_bytes());
+    data.extend_from_slice(&10_001u32.to_le_bytes());
+    data.extend_from_slice(&84u32.to_le_bytes());
+    push_token(&mut data, "Take the map", Some(10_002));
+    data.extend_from_slice(&[0xfe, 0xff, 0xff, 0xff]);
+    data.extend_from_slice(&10_002u32.to_le_bytes());
+    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&[0, 0, 0, 0]);
+    push_token(&mut data, "add_quest \"Doren Report Back\"", None);
+    data.push(b'E');
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+
+    let ape = ApeFile::parse(&data).unwrap();
+    assert!(ape.has_dialogue_section);
+    assert_eq!(ape.strings.iter().find(|s| s.text == "Take the map").unwrap().flow_id, Some(10_002));
+    assert_eq!(ape.switches, vec![anox_ape::ApeSwitch {
+        id: 10_002,
+        quest_commands: vec![anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string())],
+    }]);
+}
+
+#[test]
+fn only_linear_map_transition_scripts_are_map_entry_quest_events() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&317u32.to_le_bytes());
+    data.extend_from_slice(&(-1i32).to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&(-2i32).to_le_bytes());
+    push_token(&mut data, "complete_quest \"Kill the Waugees\"", None);
+    push_token(&mut data, "add_quest \"Doren Report Back\"", None);
+    push_token(&mut data, "map doren", None);
+
+    let ape = ApeFile::parse(&data).unwrap();
+    assert!(!ape.has_dialogue_section);
+    assert_eq!(ape.map_transition_quest_commands(), vec![
+        anox_ape::QuestCommand::CompleteQuest("Kill the Waugees".to_string()),
+        anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string()),
+    ]);
+
+    let mut global = Vec::new();
+    global.extend_from_slice(&317u32.to_le_bytes());
+    global.extend_from_slice(&(-1i32).to_le_bytes());
+    global.extend_from_slice(&0u32.to_le_bytes());
+    global.extend_from_slice(&(-2i32).to_le_bytes());
+    push_token(&mut global, "add_quest \"Fatima Stop\"", None);
+    assert!(ApeFile::parse(&global).unwrap().map_transition_quest_commands().is_empty());
+}
+
+#[test]
+fn retail_greattree_transition_quest_commands_are_explicit() {
+    let ape = ApeFile::parse(&fixture("greattree.ape")).unwrap();
+    assert_eq!(
+        ape.map_transition_quest_commands(),
+        vec![
+            anox_ape::QuestCommand::CompleteQuest("Kill the Waugees".to_string()),
+            anox_ape::QuestCommand::AddQuest("Doren Report Back".to_string()),
+        ]
+    );
 }
 
 #[test]

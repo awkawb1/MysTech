@@ -53,6 +53,8 @@ fn main() {
     let mut total_strings = 0u64;
     let mut total_lines = 0u64;
     let mut total_quest_commands = 0u64;
+    let mut total_switch_quest_commands = 0u64;
+    let mut total_linear_quest_commands = 0u64;
     let mut map_name_matches = 0u64;
     let mut unknown_quest_names: Vec<String> = Vec::new();
     let mut archive = AdatArchive::open(&path).unwrap();
@@ -87,6 +89,20 @@ fn main() {
 
                 let commands = ape.quest_commands();
                 total_quest_commands += commands.len() as u64;
+                let switch_commands: usize = ape.switches.iter().map(|s| s.quest_commands.len()).sum();
+                total_switch_quest_commands += switch_commands as u64;
+                if !ape.has_dialogue_section {
+                    total_linear_quest_commands += commands.len() as u64;
+                }
+                if entry.name.eq_ignore_ascii_case("bricksd.ape") {
+                    assert!(
+                        ape.switches.iter().any(|s| {
+                            s.id == 93_240
+                                && s.quest_commands.contains(&QuestCommand::AddQuest("Have Sock For Eddie".to_string()))
+                        }),
+                        "bricksd.ape switch 9:3240 should own its real Have Sock For Eddie command"
+                    );
+                }
                 for cmd in &commands {
                     let quest = match cmd {
                         QuestCommand::AddQuest(q) | QuestCommand::CompleteQuest(q) | QuestCommand::CancelQuest(q) => q,
@@ -105,7 +121,12 @@ fn main() {
     }
 
     println!(
-        "checked={checked} problems={problems} total_strings={total_strings} total_dialogue_lines={total_lines} total_quest_commands={total_quest_commands} map_name_matches={map_name_matches}/{checked}"
+        "checked={checked} problems={problems} total_strings={total_strings} total_dialogue_lines={total_lines} total_quest_commands={total_quest_commands} switch_quest_commands={total_switch_quest_commands} linear_quest_commands={total_linear_quest_commands} map_name_matches={map_name_matches}/{checked}"
+    );
+    assert_eq!(
+        total_switch_quest_commands + total_linear_quest_commands,
+        total_quest_commands,
+        "every quest command should be assigned to a compiled switch or a no-dialogue script"
     );
     assert!(
         map_name_matches * 2 >= checked,
