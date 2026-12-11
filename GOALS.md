@@ -60,7 +60,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ## Near-Term Goals (Next Up)
 
-- [ ] **Accurate APE quest triggers** — choice flow IDs and switch ownership are now decoded and validated across the retail corpus. The viewer applies only explicit no-dialogue map-transition quest commands and no longer grants quests on arbitrary map entry or completes them on battle victory. Still needed: execute choice-to-switch chains and evaluate the compiled conditions before applying dialogue-driven `add_quest`/`complete_quest`/`cancel_quest` commands. See `MEMORY.md`'s "Open / unverified" section.
+- [ ] **Accurate APE quest triggers** — `anox-ape` now parses compiled windows, switch trees, flow IDs, logic expressions and format parameters, and exposes a stateful interpreter for conditions, gamevars, choices, switch calls, and quest commands. All 175 retail `.ape` files parse; the validator also enters all 9,440 `GAMEFLOW.dat` windows, traverses all 1,177 choices, and executes all 9,131 switches. Remaining: wire the interpreter into `anox-game`'s interactive NPC dialogue and persist/synchronize APE gamevars with save state; the current runtime still presents the legacy flattened dialogue summaries. See `MEMORY.md`'s APE entry.
 
 ---
 

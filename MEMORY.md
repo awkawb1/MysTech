@@ -737,33 +737,37 @@ entries once they're no longer relevant.
   `append_entity_combatant`, the same path `#monster` enemies already
   use) when either is fielded in battle, rendering as a static pose
   rather than a fabricated skeletal one.
-- **APE quest-trigger follow-up (partial; map-order guesses removed)**:
-  controlled compilation with the retail `dparse.exe` confirmed that
-  choice strings carry a bank-entry flow ID after the `0xFFFF` token marker,
-  and that the compiled switch table uses `0xFFFFFFFE` plus `E + next ID +
-  command count` records. `anox-ape` now exposes `ApeString::flow_id`,
-  aligned `DialogueLine::choice_flows`, and `ApeFile::switches` with quest
-  commands grouped under their switch IDs. The full-corpus validator parses
-  all **867/867** quest commands in switch sections plus **15/15** in
-  no-dialogue scripts (882 quoted-name occurrences total; the two
-  `cancel_quest @gamevar` debug forms remain intentionally skipped).
-  The viewer no longer grants the first `bricksd.ape` `add_quest` just for
-  loading `bricksd.bsp`, nor completes the current quest after any battle.
-  It applies commands only from a no-dialogue script that also has an
-  explicit `map <name>` transition. Retail `greattree.ape` is covered and
-  its real `complete_quest "Kill the Waugees"` / `add_quest "Doren Report
-  Back"` sequence is unit-tested. `global30.ape` is a counterexample to
-  treating every no-dialogue file as map entry: it also has no dialogue
-  section but contains 13 global story commands.
+- **APE parser/interpreter progress**:
+  controlled compilation with retail `dparse.exe` confirmed that choice
+  strings carry a bank-entry flow ID after the `0xFFFF` format-parameter
+  terminator. `anox-ape` now strictly parses the complete compiled window
+  section, `-2` switch section, all 22 switch opcodes, logic-expression
+  trees, and formatted parameters. Its `ApeState` / `ApeFile` interpreter
+  evaluates conditions and `While` loops, applies numeric/string gamevar
+  operations and quest commands, routes choice/goto/gosub/switch flows,
+  runs window entry/think/finish hooks, and returns engine-facing effects
+  without executing engine actions itself. `SetString` retail syntax is
+  `name$="value"` (not whitespace-delimited); variable lookup normalizes
+  the optional `@` and trailing `$` markers.
 
-  **Still open:** direct choice-to-switch metadata is indexed, but the
-  viewer does not execute the full APE graph. Nested `goto`/switch paths
-  and compiled boolean conditions (including `is_quest_done` and gamevar
-  conditions such as `INV_SOCK`, `know_cuisine`, and
-  `BREBS_EXPLAIN_SOCK`) are not evaluated. Dialogue-driven quest changes
-  therefore remain unapplied; accurate behavior requires the APE flow
-  interpreter and choice selection, not another heuristic based on file
-  order, map entry, or combat outcome.
+  Validation now parses and executes all **9,131** retail switch trees,
+  enters all **9,440** `GAMEFLOW.dat` windows, and follows all **1,177**
+  available dialogue choices across `GAMEFLOW.dat` + `BATTLE.dat`. The
+  175 files parse with zero problems; all **882** static quest-command
+  occurrences are indexed under their owning switch, 817 names match a
+  shipped `quest.gdb` object and 65 are cut-content quest references.
+  A real path was verified in `bricksd.ape`: window `93235`'s `goto` enters
+  switch `93240`, which sets `INV_SOCK`, `know_cuisine`, and
+  `BREBS_EXPLAIN_SOCK`, completes `Know About Sock`, and adds
+  `Have Sock For Eddie`.
+
+  **Still open:** `anox-game` has not yet migrated its interactive NPC
+  dialogue from flattened `DialogueLine` summaries to `enter_window` /
+  `select_choice` / `advance_window`, and it does not persist/synchronize
+  APE gamevars with its save state. The library interpreter and corpus
+  validation are ready, but dialogue-driven quest changes therefore are
+  not yet applied in live gameplay. Keep the existing safeguard: do not
+  restore quest changes based on map/file order or battle outcome.
 
 ## Workflow conventions
 
