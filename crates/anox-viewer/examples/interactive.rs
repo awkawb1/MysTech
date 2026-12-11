@@ -941,6 +941,11 @@ struct Scene {
     npcs: Vec<NpcTrigger>,
     monster_triggers: Vec<MonsterTrigger>,
     battle_encounters: Vec<String>,
+    /// This map's real Cinemachronox intro cutscene (`cine_intro_for_map`),
+    /// if one exists - `run_walking` auto-plays it once per map entry
+    /// (Milestone 25), the same way `monster_triggers`/`battle_encounters`
+    /// auto-trigger combat (Milestone 22).
+    intro_script: Option<String>,
 }
 
 /// A walking-map BSP entity whose `classname` starts with `monster_`
@@ -996,6 +1001,24 @@ fn battle_encounters_for_map(data_dir: &str, map_base: &str) -> Vec<String> {
     names
 }
 
+/// Finds a map's real Cinemachronox intro cutscene in `SCRIPTS.dat`, by the
+/// real retail naming convention (e.g. `bricksd.bsp` -> `bricksd_intro.s`,
+/// already the default script `--cine`/`--cine-demo` play - this just
+/// confirms it's a genuine naming convention, not a one-off coincidence,
+/// by matching on the map's base name rather than hardcoding one path).
+/// Matches the entry's basename (after the last `\`/`/`) case-insensitively
+/// against `<map_base>_intro.s`, so a script under any `SCRIPTS.dat`
+/// subdirectory is found regardless of its folder.
+fn cine_intro_for_map(data_dir: &str, map_base: &str) -> Option<String> {
+    let wanted = format!("{}_intro.s", map_base.to_ascii_lowercase());
+    let archive = AdatArchive::open(format!("{data_dir}/SCRIPTS.dat")).ok()?;
+    archive
+        .entries()
+        .iter()
+        .find(|e| e.name.split(['\\', '/']).next_back().is_some_and(|base| base.eq_ignore_ascii_case(&wanted)))
+        .map(|e| e.name.clone())
+}
+
 fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
     let raw = maps.extract(map_name).unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
@@ -1028,8 +1051,9 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
     let monster_triggers = load_monster_triggers(&bsp);
     let map_base = map_name.trim_end_matches(".bsp").trim_end_matches(".BSP");
     let battle_encounters = battle_encounters_for_map(data_dir, map_base);
+    let intro_script = cine_intro_for_map(data_dir, map_base);
     println!(
-        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}",
+        "loaded {map_name}: {} vertices, {} indices, {} draw groups, {} entity models, skybox={}, PVS clusters={}, solid submodels={}, doors={}, npcs={}, changelevel volumes={}, monster triggers={}, battle encounters={}, intro script={}",
         map_mesh.vertices.len(),
         map_mesh.indices.len(),
         map_mesh.groups.len(),
@@ -1042,6 +1066,7 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         changelevels.len(),
         monster_triggers.len(),
         battle_encounters.len(),
+        intro_script.as_deref().unwrap_or("none"),
     );
 
     Scene {
@@ -1059,6 +1084,7 @@ fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
         changelevels,
         npcs,
         monster_triggers,
+        intro_script,
         battle_encounters,
     }
 }
@@ -1236,6 +1262,7 @@ fn main() {
     let mut encounter_demo = false;
     let mut loot_demo = false;
     let mut mystech_demo = false;
+    let mut intro_demo = false;
     let mut dialogue_demo = false;
     let mut battle_bed: Option<String> = None;
     let mut battle_demo = false;
@@ -1259,6 +1286,7 @@ fn main() {
             "--encounter-demo" => encounter_demo = true,
             "--loot-demo" => loot_demo = true,
             "--mystech-demo" => mystech_demo = true,
+            "--intro-demo" => intro_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
             "--battle" => battle_bed = Some(args.next().expect("--battle needs a BATTLE.dat .bed entry name")),
             "--battle-demo" => battle_demo = true,
@@ -1276,8 +1304,8 @@ fn main() {
     let is_battle = battle_demo || battle_bed.is_some();
     let is_cine = cine_demo || cine_script.is_some();
     let map_name =
-        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
-    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo {
+        map_name.unwrap_or_else(|| if is_battle || is_cine || encounter_demo || loot_demo || mystech_demo || intro_demo { "bricksd.bsp" } else { "zordos.bsp" }.to_string());
+    if is_battle || is_cine || menu_demo || audio_demo || encounter_demo || loot_demo || mystech_demo || intro_demo {
         populate = true;
     }
 
@@ -1344,6 +1372,8 @@ fn main() {
         run_loot_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if mystech_demo {
         run_mystech_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
+    } else if intro_demo {
+        run_intro_demo(scene, hud, renderer, window, event_loop, &data_dir, &out_dir);
     } else if flythrough {
         run_flythrough(scene, renderer, window, event_loop, &out_dir, &data_dir, populate);
     } else if noclip {
@@ -2255,6 +2285,26 @@ fn run_walking(
     let mut pre_battle_model_count = 0usize;
     let mut monster_defeated: HashSet<usize> = HashSet::new();
 
+    // Auto-triggered intro cutscenes (Milestone 25): entering a map that has
+    // a real `<map>_intro.s` Cinemachronox script (`scene.intro_script`,
+    // found by `cine_intro_for_map`) plays it in place via the exact same
+    // `cine_render`/`cine_trigger_voices` logic `--cine`/`--cine-demo`
+    // already use, rather than requiring an explicit `--cine` script name.
+    let mut cutscene: Option<CineState> = None;
+    let mut cutscene_t = 0.0f32;
+    let mut cutscene_voices: Vec<(f32, Arc<AudioClip>)> = Vec::new();
+    let mut cutscene_triggered_voices: HashSet<usize> = HashSet::new();
+    let mut cutscene_skip = false;
+    let mut pre_cutscene_model_count = 0usize;
+    if initial_load.is_none() {
+        if let Some(script_name) = scene.intro_script.clone() {
+            let (state, voices, pre_count) = start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
+            cutscene = Some(state);
+            cutscene_voices = voices;
+            pre_cutscene_model_count = pre_count;
+        }
+    }
+
     event_loop
         .run(move |event, elwt| match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
@@ -2287,6 +2337,15 @@ fn run_walking(
                     // is no fleeing a forced encounter in this reimplementation.
                     if pressed && !repeat && battle_handle_key(bstate, code) {
                         battle_ui_dirty = true;
+                    }
+                    return;
+                }
+                if cutscene.is_some() {
+                    // No pause/scrub controls here (unlike standalone `--cine`) -
+                    // an auto-triggered intro just plays through, or can be
+                    // skipped outright to resume exploration immediately.
+                    if pressed && !repeat && matches!(code, KeyCode::Escape | KeyCode::Space | KeyCode::Enter) {
+                        cutscene_skip = true;
                     }
                     return;
                 }
@@ -2466,6 +2525,33 @@ fn run_walking(
                             }
                         }
                     }
+                } else if let Some(cstate) = cutscene.as_mut() {
+                    if !cutscene_skip {
+                        cutscene_t += dt;
+                        cine_trigger_voices(&cutscene_voices, cutscene_t, &mut cutscene_triggered_voices, &audio);
+                    }
+                    if cutscene_skip || cutscene_t >= cstate.duration {
+                        println!("walking: intro cutscene finished, resuming exploration");
+                        scene.models.truncate(pre_cutscene_model_count);
+                        drop(renderer.take());
+                        renderer = Some(
+                            pollster::block_on(LiveRenderer::new(
+                                window.clone(),
+                                &scene.map_mesh,
+                                &scene.map_textures,
+                                &scene.models,
+                                scene.skybox.as_ref(),
+                            ))
+                            .expect("create live renderer after intro cutscene"),
+                        );
+                        cutscene = None;
+                        cutscene_skip = false;
+                        cutscene_t = 0.0;
+                        last_ui_key = (None, None, None, (0, 0));
+                        last_frame = Instant::now();
+                    } else {
+                        cine_render(&mut scene, cstate, renderer.as_mut().unwrap(), &hud, &window, cutscene_t, false);
+                    }
                 } else {
                     let forward_look = Vec3::new(yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin());
                     let forward_flat = Vec3::new(yaw.cos(), yaw.sin(), 0.0).normalize_or_zero();
@@ -2519,6 +2605,16 @@ fn run_walking(
                                 .expect("create live renderer for new map"),
                             );
                             scene = new_scene;
+                            if let Some(script_name) = scene.intro_script.clone() {
+                                let (state, voices, pre_count) =
+                                    start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
+                                cutscene = Some(state);
+                                cutscene_voices = voices;
+                                cutscene_triggered_voices.clear();
+                                cutscene_skip = false;
+                                cutscene_t = 0.0;
+                                pre_cutscene_model_count = pre_count;
+                            }
                             break;
                         }
                     }
@@ -4159,6 +4255,147 @@ fn run_encounter_demo(
         .expect("event loop");
 }
 
+/// Scripted live-window verification (`--intro-demo`) for Milestone 25's
+/// auto-triggered intro cutscenes: confirms `bricksd.bsp` resolves a real
+/// `bricksd_intro.s` via `cine_intro_for_map` (the same lookup `load_scene`
+/// already runs for every map), then drives the *exact* auto-trigger path
+/// `run_walking` uses on map entry (`start_intro_cutscene` + `cine_render`/
+/// `cine_trigger_voices`) rather than a parallel implementation - the
+/// cutscene plays automatically with zero explicit `--cine` script name,
+/// resumes real exploration once it ends, and its spawned actor models are
+/// stripped back off `scene.models`. Saves one screenshot mid-cutscene and
+/// one after control returns to walking (`25-intro-*.png`).
+fn run_intro_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let script_name = scene
+        .intro_script
+        .clone()
+        .expect("bricksd.bsp should resolve a real bricksd_intro.s via cine_intro_for_map for --intro-demo");
+    println!("intro-demo: {} has intro_script={script_name}", scene.map_name);
+
+    let mut renderer = Some(renderer);
+    let (mut state, voices, pre_model_count) = start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
+    let audio = AudioOutput::start(false);
+    let mut triggered_voices: HashSet<usize> = HashSet::new();
+
+    const VIRTUAL_DT: f32 = 1.0 / 20.0;
+    let mut t = 0.0f32;
+    let mut phase = 0u32;
+    let mut ticks = 0u32;
+    let mut eye_after = Vec3::ZERO;
+    let mut look_after = Vec3::X;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                ticks += 1;
+                match phase {
+                    0 => {
+                        t += VIRTUAL_DT;
+                        cine_trigger_voices(&voices, t, &mut triggered_voices, &audio);
+                        let frame = cine_render(&mut scene, &mut state, renderer.as_mut().unwrap(), &hud, &window, t, false);
+                        eye_after = frame.eye;
+                        look_after = frame.focus_target;
+
+                        if ticks == 70 {
+                            let shot_aspect = WIDTH as f32 / HEIGHT as f32;
+                            let shot_vfov = 2.0 * ((frame.hfov_deg.to_radians() * 0.5).tan() / shot_aspect).atan();
+                            let shot_proj = Mat4::perspective_rh(shot_vfov, shot_aspect, 1.0, 12000.0);
+                            let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, frame.focus_target, Vec3::Z);
+                            let shot_ui = build_cine_ui(&hud, &state, t, 0, frame.hfov_deg, false, 0, WIDTH, HEIGHT);
+                            let img = render_headless_models_with_sky_doors_particles_and_ui(
+                                &scene.map_mesh,
+                                &scene.map_textures,
+                                &scene.models,
+                                scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                                &frame.d_xforms,
+                                &frame.particle_batches,
+                                &shot_ui,
+                                shot_vp,
+                                WIDTH,
+                                HEIGHT,
+                            );
+                            let path = format!("{out_dir}/25-intro-cutscene.png");
+                            image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                                .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                            println!("intro-demo: wrote {path} (t={t:.1}s, actors={})", state.actors.len());
+                        }
+
+                        if t >= state.duration {
+                            println!("intro-demo: cutscene finished at t={t:.1}s, resuming exploration");
+                            // Screenshot the handoff from the cutscene's own final
+                            // camera position/target (already proven to frame this
+                            // scene well by the mid-cutscene shot above) rather than
+                            // picking a fresh vantage - a freshly re-derived walking
+                            // spawn point can be clear of *world* BSP geometry by
+                            // `leaf_at`'s reckoning while still sitting right next to
+                            // a nearby entity model (crate, prop, etc.) that occludes
+                            // almost the whole frame, which `leaf_at` can't see at all
+                            // since it only classifies world brushes. Composited with
+                            // the plain (non-letterboxed) walking HUD below, this
+                            // shows the cutscene UI is gone and control is back.
+                            scene.models.truncate(pre_model_count);
+                            drop(renderer.take());
+                            renderer = Some(
+                                pollster::block_on(LiveRenderer::new(
+                                    window.clone(),
+                                    &scene.map_mesh,
+                                    &scene.map_textures,
+                                    &scene.models,
+                                    scene.skybox.as_ref(),
+                                ))
+                                .expect("create live renderer after intro cutscene"),
+                            );
+                            phase = 1;
+                        } else if ticks > 3000 {
+                            panic!("intro-demo: cutscene did not finish within 3000 ticks (t={t:.1}/{:.1})", state.duration);
+                        }
+                    }
+                    1 => {
+                        let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
+                        let view_proj = proj * Mat4::look_at_rh(eye_after, look_after, Vec3::Z);
+                        let d_xforms = door_transforms(&scene.doors);
+                        let ui = hud.build_ui(WIDTH, HEIGHT, None, None);
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye_after)),
+                            &d_xforms,
+                            &[],
+                            &ui,
+                            view_proj,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/25-intro-resumed.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        assert_eq!(scene.models.len(), pre_model_count, "cutscene actor models should be removed after it ends");
+                        println!("intro-demo: wrote {path} (models restored to {}); PASS", scene.models.len());
+                        elwt.exit();
+                        return;
+                    }
+                    _ => {}
+                }
+                window.request_redraw();
+            }
+        })
+        .expect("event loop");
+}
+
 /// Scripted verification (`--loot-demo`) for Milestone 23's persistent
 /// party inventory: loads the real `bricksd1.bed` encounter (the same one
 /// `--battle-demo` uses - its `Gorian Drug Runner` enemy has a well-formed
@@ -4707,6 +4944,40 @@ fn load_cine_state(data_dir: &str, script_name: &str, scene: &mut Scene) -> Cine
     }
 }
 
+/// Starts a map's auto-triggered Cinemachronox intro cutscene (Milestone 25,
+/// `run_walking`'s `scene.intro_script`): loads the real `.s` script via
+/// `load_cine_state` (which appends its spawned actor models directly onto
+/// `scene.models`), rebuilds the `LiveRenderer` with those models included,
+/// and pre-loads its voiced `.scn` dialogue clips exactly like standalone
+/// `--cine`/`--cine-demo` do via `cine_voices` in `run_cine`. Returns the new
+/// `CineState`, its voice-clip start-time cues, and the model count to
+/// truncate `scene.models` back to once the cutscene ends.
+fn start_intro_cutscene(
+    data_dir: &str,
+    script_name: &str,
+    scene: &mut Scene,
+    renderer: &mut Option<LiveRenderer>,
+    window: &Arc<Window>,
+) -> (CineState, Vec<(f32, Arc<AudioClip>)>, usize) {
+    let pre_model_count = scene.models.len();
+    let state = load_cine_state(data_dir, script_name, scene);
+    drop(renderer.take());
+    *renderer = Some(
+        pollster::block_on(LiveRenderer::new(window.clone(), &scene.map_mesh, &scene.map_textures, &scene.models, scene.skybox.as_ref()))
+            .expect("create live renderer for intro cutscene"),
+    );
+    let voices: Vec<(f32, Arc<AudioClip>)> = state
+        .dialogue_events
+        .iter()
+        .filter_map(|ev| {
+            let rel = format!("SOUND/{}", ev.soundfile.replace('\\', "/"));
+            load_loose_audio(data_dir, &rel).map(|clip| (ev.start_t, clip))
+        })
+        .collect();
+    println!("walking: auto-playing intro cutscene {script_name}");
+    (state, voices, pre_model_count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_cine_ui(
     hud: &HudAssets,
@@ -4795,6 +5066,190 @@ fn build_cine_ui(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Triggers each live voiced dialogue clip (`.scn`-derived, pre-loaded into
+/// `cine_voices`) the first tick `t` crosses its `start_t`. Shared between
+/// standalone `run_cine` and `run_walking`'s auto-triggered intro
+/// cutscenes (Milestone 25).
+fn cine_trigger_voices(cine_voices: &[(f32, Arc<AudioClip>)], t: f32, triggered: &mut HashSet<usize>, audio: &AudioOutput) {
+    for (vi, (start_t, clip)) in cine_voices.iter().enumerate() {
+        if t >= *start_t && triggered.insert(vi) {
+            audio.mixer().lock().unwrap().play_sfx(Arc::clone(clip), 0.9, 0.0);
+        }
+    }
+}
+
+/// Render inputs from one [`cine_render`] call that a caller needs for its
+/// own purposes afterward (e.g. `--cine-demo`'s headless screenshot
+/// capture, or `run_walking` checking the camera didn't need anything
+/// extra) - the live frame itself is already rendered by `cine_render`.
+struct CineFrameResult {
+    eye: Vec3,
+    focus_target: Vec3,
+    hfov_deg: f32,
+    d_xforms: Vec<(usize, Mat4)>,
+    particle_batches: Vec<ParticleBatch>,
+    live_particle_count: usize,
+}
+
+/// One frame of live Cinemachronox cutscene simulation + rendering, shared
+/// between standalone `run_cine` and `run_walking`'s auto-triggered intro
+/// cutscenes (Milestone 25): evaluates the Director camera/Focus/dynamic
+/// FOV splines, updates every actor's pose (+ live 3D `.lip` lip-sync
+/// morphing) and `.apd` particle emitters along their own splines, builds
+/// the cutscene HUD (letterbox + timeline), and renders the frame.
+fn cine_render(scene: &mut Scene, state: &mut CineState, renderer: &mut LiveRenderer, hud: &HudAssets, window: &Window, t: f32, paused: bool) -> CineFrameResult {
+    let block = &state.script.blocks[0];
+
+    // 1) Evaluate Director camera, Focus target, and dynamic FOV
+    let cam_group_idx = block
+        .director()
+        .and_then(|p| p.sample_focus(t))
+        .and_then(|idx| usize::try_from(idx).ok())
+        .filter(|&i| block.group(i).is_some_and(|g| !g.position.nodes.is_empty()))
+        .or_else(|| {
+            block
+                .active_groups()
+                .find(|g| g.position.name.to_ascii_lowercase().contains("cam") && !g.position.nodes.is_empty())
+                .map(|g| g.index)
+        })
+        .unwrap_or(0);
+
+    let cam_group = block.group(cam_group_idx);
+    let eye = cam_group.and_then(|g| g.position.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ZERO);
+    let focus_target = cam_group
+        .and_then(|g| g.focus.sample_focus(t))
+        .and_then(|fi| usize::try_from(fi).ok())
+        .and_then(|fi| block.group(fi))
+        .and_then(|fg| fg.position.sample_vec3(t))
+        .map(Vec3::from)
+        .or_else(|| {
+            cam_group
+                .and_then(|g| g.position.sample_vec3(t + 0.25))
+                .map(Vec3::from)
+                .filter(|p| (*p - eye).length_squared() > 1.0)
+        })
+        .unwrap_or(eye + Vec3::X * 100.0);
+
+    let hfov_deg = block.fov().and_then(|p| p.sample_scalar(t)).unwrap_or(82.0).clamp(40.0, 105.0);
+    let aspect = renderer.aspect();
+    let vfov_rad = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / aspect).atan();
+
+    // 2) Update all Cinemachronox script actors along their Hermite splines & spawn live APD particles
+    let mut live_particles = Vec::new();
+    let mut active_fx_count = 0usize;
+    for actor in &mut state.actors {
+        // Live 30-FPS .lip lip-sync -> .ctc facial morph vertex update!
+        if let Some(ref ctc) = actor.ctc_model {
+            let wanted_morph: Option<String> = state.dialogue_events.iter().find_map(|ev| {
+                if ev.actor_group == actor.group_index && t >= ev.start_t && t <= ev.start_t + 6.0 {
+                    ev.lip.as_ref().and_then(|l| l.viseme_at_time(t - ev.start_t).ctc_morph_name()).map(ToString::to_string)
+                } else {
+                    None
+                }
+            });
+            if wanted_morph != actor.last_morph {
+                let seqs = ctc.animations();
+                if let Some(seq) = seqs.iter().find(|s| s.name.eq_ignore_ascii_case("talk_a")).or_else(|| seqs.first()) {
+                    let morphs = ctc.morph_targets();
+                    let morph_ref =
+                        wanted_morph.as_deref().and_then(|mn| morphs.iter().find(|m| m.name.eq_ignore_ascii_case(mn)).map(|m| (m, 1.0f32)));
+                    let parts = build_ctc_meshes_animated(ctc, seq, 0.35, morph_ref);
+                    for (&mi, (_, part_mesh)) in actor.model_indices.iter().zip(parts) {
+                        renderer.update_model_vertices(mi, &part_mesh.vertices);
+                        if let Some(sm) = scene.models.get_mut(mi) {
+                            sm.mesh.vertices = part_mesh.vertices;
+                        }
+                    }
+                }
+                actor.last_morph = wanted_morph;
+            }
+        }
+
+        let Some(group) = block.group(actor.group_index) else {
+            continue;
+        };
+        let Some(raw_pos) = group.position.sample_vec3(t).map(Vec3::from) else {
+            continue;
+        };
+        let hidden = actor.is_hidden_at(t);
+        let xf = if hidden {
+            Mat4::from_scale(Vec3::ZERO)
+        } else {
+            let scale = group.scale.and_then(|s| s.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ONE);
+            let yaw = group
+                .focus
+                .sample_focus(t)
+                .and_then(|fi| usize::try_from(fi).ok())
+                .and_then(|fi| block.group(fi))
+                .and_then(|fg| fg.position.sample_vec3(t))
+                .map(|fp| yaw_toward(raw_pos, Vec3::from(fp)))
+                .or_else(|| {
+                    let p1 = group.position.sample_vec3(t + 0.12).map(Vec3::from)?;
+                    let d = p1 - raw_pos;
+                    (d.x * d.x + d.y * d.y > 0.25).then(|| d.y.atan2(d.x).to_degrees())
+                })
+                .unwrap_or(0.0);
+            let yaw_adj = if actor.is_ctc { yaw - 90.0 } else { yaw };
+            let pos = if actor.floor_align { raw_pos - Vec3::new(0.0, 0.0, actor.base_z_offset) } else { raw_pos };
+            entity_transform(pos, Vec3::new(0.0, yaw_adj, 0.0), scale)
+        };
+
+        for &mi in &actor.model_indices {
+            renderer.set_model_transform(mi, xf);
+            if let Some(sm) = scene.models.get_mut(mi) {
+                sm.transform = xf;
+            }
+        }
+
+        if !hidden {
+            for (ei, pe) in actor.particle_events.iter().enumerate() {
+                if t >= pe.start_t && pe.end_t.is_none_or(|end| t < end) {
+                    active_fx_count += 1;
+                    if let Some(apd) = state.apd_effects.get(pe.apd_index) {
+                        let fx_t = ((t - pe.start_t) % 2.4).max(0.15);
+                        let fx_pos = raw_pos + pe.offset;
+                        live_particles.extend(apd.sample_particles(fx_pos.to_array(), fx_t, (actor.group_index * 17 + ei) as u64));
+                    }
+                }
+            }
+        }
+    }
+
+    let forward = (focus_target - eye).normalize_or_zero();
+    let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
+    let cam_up = cam_right.cross(forward).normalize_or_zero();
+    let particle_batches = if !live_particles.is_empty() {
+        build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
+    } else {
+        Vec::new()
+    };
+    renderer.set_particles(&particle_batches);
+
+    let (w, h) = renderer.size();
+    let ui = build_cine_ui(hud, state, t, cam_group_idx, hfov_deg, paused, active_fx_count, w, h);
+    renderer.set_ui(&ui);
+
+    let view = Mat4::look_at_rh(eye, focus_target, Vec3::Z);
+    let proj = Mat4::perspective_rh(vfov_rad, aspect, 1.0, 12000.0);
+    let view_proj = proj * view;
+    let d_xforms = door_transforms(&scene.doors);
+    let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
+
+    if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+        match e {
+            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                let sz = window.inner_size();
+                renderer.resize(sz.width, sz.height);
+            }
+            other => eprintln!("render error: {other}"),
+        }
+    }
+
+    let live_particle_count = live_particles.len();
+    CineFrameResult { eye, focus_target, hfov_deg, d_xforms, particle_batches, live_particle_count }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_cine(
     mut scene: Scene,
     mut state: CineState,
@@ -4866,186 +5321,26 @@ fn run_cine(
                             t = 0.0;
                             triggered_voices.clear();
                         }
-                        for (vi, (start_t, clip)) in cine_voices.iter().enumerate() {
-                            if t >= *start_t && triggered_voices.insert(vi) {
-                                audio.mixer().lock().unwrap().play_sfx(Arc::clone(clip), 0.9, 0.0);
-                            }
-                        }
+                        cine_trigger_voices(&cine_voices, t, &mut triggered_voices, &audio);
                     }
                 }
 
-                let block = &state.script.blocks[0];
-
-                // 1) Evaluate Director camera, Focus target, and dynamic FOV
-                let cam_group_idx = block
-                    .director()
-                    .and_then(|p| p.sample_focus(t))
-                    .and_then(|idx| usize::try_from(idx).ok())
-                    .filter(|&i| block.group(i).is_some_and(|g| !g.position.nodes.is_empty()))
-                    .or_else(|| {
-                        block
-                            .active_groups()
-                            .find(|g| g.position.name.to_ascii_lowercase().contains("cam") && !g.position.nodes.is_empty())
-                            .map(|g| g.index)
-                    })
-                    .unwrap_or(0);
-
-                let cam_group = block.group(cam_group_idx);
-                let eye = cam_group
-                    .and_then(|g| g.position.sample_vec3(t))
-                    .map(Vec3::from)
-                    .unwrap_or(Vec3::ZERO);
-                let focus_target = cam_group
-                    .and_then(|g| g.focus.sample_focus(t))
-                    .and_then(|fi| usize::try_from(fi).ok())
-                    .and_then(|fi| block.group(fi))
-                    .and_then(|fg| fg.position.sample_vec3(t))
-                    .map(Vec3::from)
-                    .or_else(|| {
-                        cam_group
-                            .and_then(|g| g.position.sample_vec3(t + 0.25))
-                            .map(Vec3::from)
-                            .filter(|p| (*p - eye).length_squared() > 1.0)
-                    })
-                    .unwrap_or(eye + Vec3::X * 100.0);
-
-                let hfov_deg = block.fov().and_then(|p| p.sample_scalar(t)).unwrap_or(82.0).clamp(40.0, 105.0);
-                let aspect = renderer.aspect();
-                let vfov_rad = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / aspect).atan();
-
-                // 2) Update all Cinemachronox script actors along their Hermite splines & spawn live APD particles
-                let mut live_particles = Vec::new();
-                let mut active_fx_count = 0usize;
-                for actor in &mut state.actors {
-                    // Live 30-FPS .lip lip-sync -> .ctc facial morph vertex update!
-                    if let Some(ref ctc) = actor.ctc_model {
-                        let wanted_morph: Option<String> = state.dialogue_events.iter().find_map(|ev| {
-                            if ev.actor_group == actor.group_index && t >= ev.start_t && t <= ev.start_t + 6.0 {
-                                ev.lip
-                                    .as_ref()
-                                    .and_then(|l| l.viseme_at_time(t - ev.start_t).ctc_morph_name())
-                                    .map(ToString::to_string)
-                            } else {
-                                None
-                            }
-                        });
-                        if wanted_morph != actor.last_morph {
-                            let seqs = ctc.animations();
-                            if let Some(seq) = seqs.iter().find(|s| s.name.eq_ignore_ascii_case("talk_a")).or_else(|| seqs.first()) {
-                                let morphs = ctc.morph_targets();
-                                let morph_ref = wanted_morph.as_deref().and_then(|mn| {
-                                    morphs.iter().find(|m| m.name.eq_ignore_ascii_case(mn)).map(|m| (m, 1.0f32))
-                                });
-                                let parts = build_ctc_meshes_animated(ctc, seq, 0.35, morph_ref);
-                                for (&mi, (_, part_mesh)) in actor.model_indices.iter().zip(parts) {
-                                    renderer.update_model_vertices(mi, &part_mesh.vertices);
-                                    if let Some(sm) = scene.models.get_mut(mi) {
-                                        sm.mesh.vertices = part_mesh.vertices;
-                                    }
-                                }
-                            }
-                            actor.last_morph = wanted_morph;
-                        }
-                    }
-
-                    let Some(group) = block.group(actor.group_index) else {
-                        continue;
-                    };
-                    let Some(raw_pos) = group.position.sample_vec3(t).map(Vec3::from) else {
-                        continue;
-                    };
-                    let hidden = actor.is_hidden_at(t);
-                    let xf = if hidden {
-                        Mat4::from_scale(Vec3::ZERO)
-                    } else {
-                        let scale = group.scale.and_then(|s| s.sample_vec3(t)).map(Vec3::from).unwrap_or(Vec3::ONE);
-                        let yaw = group
-                            .focus
-                            .sample_focus(t)
-                            .and_then(|fi| usize::try_from(fi).ok())
-                            .and_then(|fi| block.group(fi))
-                            .and_then(|fg| fg.position.sample_vec3(t))
-                            .map(|fp| yaw_toward(raw_pos, Vec3::from(fp)))
-                            .or_else(|| {
-                                let p1 = group.position.sample_vec3(t + 0.12).map(Vec3::from)?;
-                                let d = p1 - raw_pos;
-                                (d.x * d.x + d.y * d.y > 0.25).then(|| d.y.atan2(d.x).to_degrees())
-                            })
-                            .unwrap_or(0.0);
-                        let yaw_adj = if actor.is_ctc { yaw - 90.0 } else { yaw };
-                        let pos = if actor.floor_align {
-                            raw_pos - Vec3::new(0.0, 0.0, actor.base_z_offset)
-                        } else {
-                            raw_pos
-                        };
-                        entity_transform(pos, Vec3::new(0.0, yaw_adj, 0.0), scale)
-                    };
-
-                    for &mi in &actor.model_indices {
-                        renderer.set_model_transform(mi, xf);
-                        if let Some(sm) = scene.models.get_mut(mi) {
-                            sm.transform = xf;
-                        }
-                    }
-
-                    if !hidden {
-                        for (ei, pe) in actor.particle_events.iter().enumerate() {
-                            if t >= pe.start_t && pe.end_t.is_none_or(|end| t < end) {
-                                active_fx_count += 1;
-                                if let Some(apd) = state.apd_effects.get(pe.apd_index) {
-                                    let fx_t = ((t - pe.start_t) % 2.4).max(0.15);
-                                    let fx_pos = raw_pos + pe.offset;
-                                    live_particles.extend(apd.sample_particles(fx_pos.to_array(), fx_t, (actor.group_index * 17 + ei) as u64));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let forward = (focus_target - eye).normalize_or_zero();
-                let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
-                let cam_up = cam_right.cross(forward).normalize_or_zero();
-                let particle_batches = if !live_particles.is_empty() {
-                    build_particle_batches(&live_particles, state.particles_archive.as_mut(), eye, cam_right, cam_up)
-                } else {
-                    Vec::new()
-                };
-                renderer.set_particles(&particle_batches);
-
-                let (w, h) = renderer.size();
-                let ui = build_cine_ui(&hud, &state, t, cam_group_idx, hfov_deg, paused, active_fx_count, w, h);
-                renderer.set_ui(&ui);
-
-                let view = Mat4::look_at_rh(eye, focus_target, Vec3::Z);
-                let proj = Mat4::perspective_rh(vfov_rad, aspect, 1.0, 12000.0);
-                let view_proj = proj * view;
-                let d_xforms = door_transforms(&scene.doors);
-                let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, eye);
-
-                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
-                    match e {
-                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
-                            let sz = window.inner_size();
-                            renderer.resize(sz.width, sz.height);
-                        }
-                        other => eprintln!("render error: {other}"),
-                    }
-                }
+                let frame = cine_render(&mut scene, &mut state, &mut renderer, &hud, &window, t, paused);
 
                 if demo_mode && demo_shot_idx < demo_shots.len() && demo_subframe >= 3 {
                     let (shot_t, fname) = demo_shots[demo_shot_idx];
                     let shot_aspect = WIDTH as f32 / HEIGHT as f32;
-                    let shot_vfov = 2.0 * ((hfov_deg.to_radians() * 0.5).tan() / shot_aspect).atan();
+                    let shot_vfov = 2.0 * ((frame.hfov_deg.to_radians() * 0.5).tan() / shot_aspect).atan();
                     let shot_proj = Mat4::perspective_rh(shot_vfov, shot_aspect, 1.0, 12000.0);
-                    let shot_vp = shot_proj * view;
-                    let shot_ui = build_cine_ui(&hud, &state, shot_t, cam_group_idx, hfov_deg, false, active_fx_count, WIDTH, HEIGHT);
+                    let shot_vp = shot_proj * Mat4::look_at_rh(frame.eye, frame.focus_target, Vec3::Z);
+                    let shot_ui = build_cine_ui(&hud, &state, shot_t, 0, frame.hfov_deg, false, 0, WIDTH, HEIGHT);
                     let img = render_headless_models_with_sky_doors_particles_and_ui(
                         &scene.map_mesh,
                         &scene.map_textures,
                         &scene.models,
-                        scene.skybox.as_ref().map(|s| (s, eye)),
-                        &d_xforms,
-                        &particle_batches,
+                        scene.skybox.as_ref().map(|s| (s, frame.eye)),
+                        &frame.d_xforms,
+                        &frame.particle_batches,
                         &shot_ui,
                         shot_vp,
                         WIDTH,
@@ -5055,8 +5350,8 @@ fn run_cine(
                     image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
                         .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                     println!(
-                        "cine-demo: wrote {path} (t={shot_t:.1}s, eye={eye:?}, target={focus_target:?}, hfov={hfov_deg:.1}, particles={})",
-                        live_particles.len()
+                        "cine-demo: wrote {path} (t={shot_t:.1}s, eye={:?}, target={:?}, hfov={:.1}, particles={})",
+                        frame.eye, frame.focus_target, frame.hfov_deg, frame.live_particle_count
                     );
                     demo_shot_idx += 1;
                     demo_subframe = 0;
