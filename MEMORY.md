@@ -401,6 +401,10 @@ entries once they're no longer relevant.
      `MIN_STEP_NORMAL = 0.7`) to `step_physics` in `examples/interactive.rs`,
      which cleanly steps over door sills, curbs, and stairs on both
      `onegatestn.bsp` and `ballotine.bsp` (`crossed_doorway=true` on both).
+- **Milestone 27 (`anox-md2` 96-byte extended header, multi-skin surface groups & tagged-surface attachments) — SOLVED**:
+  1. **Extended 96-byte header (`ofs_skins == 96` on all 1,953/1,953 retail `.md2` files across v12, v14, and v15)**: `[68..72)` `num_surfaces` (always `== num_skins`, 1,953/1,953), `[72..76)` `ofs_surfaces` (always `== ofs_glcmds + num_glcmds * 4`, 1,953/1,953), `[76..88)` `resolution: [f32; 3]` (finite positive export/quantization scale on 1,953/1,953 files, e.g. `[1.3; 3]` on 1,595 files, `[0.01, 3.0, 3.0]` on flat card `npcs\gor_dancer.md2`), `[88..92)` `num_tags` (`0..=28`), `[92..96)` `ofs_tags`.
+  2. **Per-skin `glcmds` strip counts (`skin_strip_counts`, 349 multi-skin models, 2,812 surface groups)**: `num_surfaces` × `u16` LE at `ofs_surfaces`, whose sum equals the exact total number of strips/fans in `glcmds` (0 mismatches, 0 zero-count skins). Partitioning `glcmds` by `skin_strip_counts` via `Md2Model::surface_groups()` gives each skin's triangles with exact winding (`same=100%`) AND full-precision float UVs — which also fixes severe 32×32 `i16` `texcoords` quantization on models with small `skinwidth`/`skinheight` like `newface\stiletto\model\stiletto.md2` (`32×32`, where `skin[0]` = hair and `skin[1]` = face/body). Cross-checking all 138 retail `.mda` files confirmed 259/260 `profile` blocks have `mda_skins.len() == md2.skins.len()` (sole exception: `newface\rictus\rictus.mda` provides 1 shared skin for `kraptonguy.md2`'s two identical `"kraptonguy.bmp"` slots).
+  3. **Tagged surfaces & weapon attachment (`tags`, 3,656 tags across 1,923 files; 0 OOB, 0 duplicate names/file)**: `num_tags` × 12-byte `{ name: [u8; 8], tri_index: u32 }` (no NUL when name is 8 bytes, e.g. `"Auto_1_1"`, `"muzzle_1"`). The exact 30 files previously noted as `data.len() == ofs_end + 1` are precisely the 30 `num_tags == 0, ofs_tags == 0` files where the exporter wrote `ofs_end` 1 byte before the end of the `u16` strip-count array (30/30 explained). Confirmed `Weap_A` on `newface\boots\model\boots_com.md2` (combat frames like frame 222 `atak5_b_066`, edges `3.22/5.78/4.25`) is the exact congruent scalene right triangle of `glue_a` on `boots\gun_a.md2` (edges `3.32/5.93/4.37`, identical vertex order `0,1,2`), so `TagFrame::from_triangle` (`x = normalize(p1-p0)`, `z = normalize(x × (p2-p0))`, `y = z × x`) + `TagFrame::attach_transform` locks the pistol cleanly into Boots's right hand (visually verified in `screenshots/27-md2-multiskin-and-tags.png`). Note: on exploration `newface\boots\model\boots.md2` and unarmed frames of `boots_com.md2` (e.g. `a2wait_a_001`), the unused `Weap_A` triangle is collapsed to a point or parked off-body at `(35, -62, -19)`.
 - **Milestone 21 `--save-demo` hit a Wayland `wp_linux_drm_syncobj_manager_v1`
   protocol error ("the surface already has a syncobj_surface object
   associated") the first time a map switch was actually exercised live on
@@ -658,7 +662,6 @@ entries once they're no longer relevant.
   (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
   remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
   the `.mda` head-attachment entry below for what was found there.
-- **`.mda` multi-skin `.md2` v15 surface groups**: `newface\boots\model\boots.md2` (v15) appends per-skin `glcmds` strip counts (`u16` `[279, 14]` at `ofs_gl + ngl*4`) and 12-byte tag/surface records (`Hand_L`, `Hand_R`, `Weap_A`, `Boots1`, `Boots2`, `Foot_L`, `Foot_R`). `anox-viewer` currently renders `.md2` with a single skin (skin 0 = `boots1.atd`, covering 279/293 strips including the full head/face/coat/hands); splitting v15 `.md2` by per-skin strip counts would also map skin 1 (`boots_torso.tga`) onto Boots's small inner-shirt chest patch and `stiletto1.atd` onto Stiletto's body (skin 0 on `stiletto.mda` is hair).
 - **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
   encoding (digit-first base64-style alphabet) was fully cracked and
   validated on 152/153 real blobs across 54 files - this one specific
@@ -734,42 +737,33 @@ entries once they're no longer relevant.
   `append_entity_combatant`, the same path `#monster` enemies already
   use) when either is fielded in battle, rendering as a static pose
   rather than a fabricated skeletal one.
-- **`QuestLog` (Milestone 26) now grants real per-map quest names, but
-  still can't branch on real player choices**: after Milestone 26
-  shipped, a focused re-investigation of `.ape`'s "what drives quest
-  state" question found that real `add_quest`/`complete_quest`/
-  `cancel_quest`/`is_quest_done` calls are embedded as complete, plain
-  string tokens - not inside the undecoded ~48-byte sub-record as
-  originally suspected, and needing no new binary decoding at all
-  (`anox-ape`'s existing confirmed string-scan already finds them; see
-  `ApeFile::quest_commands`). 891 real occurrences across all 137
-  `GAMEFLOW.dat` files, 92.5% of which name a real `quest.gdb` entry
-  exactly. A follow-up find then confirmed `.ape` files are per-map
-  scripts far more often than the module docs previously described:
-  96/137 (70%) share their base name with a real `.bsp` map exactly
-  (`greattree.bsp` <-> `greattree.ape`, `bricksd.bsp` <-> `bricksd.ape`,
-  etc.), and a hand-inspected small example (`greattree.ape`, 563 bytes)
-  turned out to be a linear level-enter event script
-  (`applylevelconfiguration greattree`, `playlevelmusic ...`,
-  `complete_quest "Kill the Waugees"`, `add_quest "Doren Report Back"`,
-  `map doren`) - not dialogue at all. `quest_commands_for_map` resolves
-  this per the current map, and `QuestLog::on_map_entered` now prefers a
-  real `add_quest` name from the *current map's own* `.ape` (e.g.
-  `bricksd.bsp` really does grant `"Have Sock For Eddie"` then
-  `"Go To Whackmaster"`, both real `bricksd.ape` quest names, confirmed
-  via `--progress-demo`) over the old generic file-order-through-the-
-  whole-catalog fallback, which now only applies to maps with no real
-  quest commands in their own `.ape` (like `zordos.bsp`). What's still
-  missing is *trigger-condition* linkage for the larger multi-NPC `.ape`
-  files: which specific dialogue line/player choice fires a given
-  command, since the surrounding control-flow structure (jump/`id`
-  tokens, the sub-records) remains undecoded - so for a big file like
-  `bricksd.ape` (187KB, 8 quest commands scattered through real NPC
-  dialogue) `QuestLog` still just grants the map's first not-yet-
-  completed `add_quest` name unconditionally rather than gating it behind
-  the real conversation/choice, a documented reimplementation choice
-  extending Milestone 22's precedent, not reverse-engineered retail
-  behavior.
+- **APE quest-trigger follow-up (partial; map-order guesses removed)**:
+  controlled compilation with the retail `dparse.exe` confirmed that
+  choice strings carry a bank-entry flow ID after the `0xFFFF` token marker,
+  and that the compiled switch table uses `0xFFFFFFFE` plus `E + next ID +
+  command count` records. `anox-ape` now exposes `ApeString::flow_id`,
+  aligned `DialogueLine::choice_flows`, and `ApeFile::switches` with quest
+  commands grouped under their switch IDs. The full-corpus validator parses
+  all **867/867** quest commands in switch sections plus **15/15** in
+  no-dialogue scripts (882 quoted-name occurrences total; the two
+  `cancel_quest @gamevar` debug forms remain intentionally skipped).
+  The viewer no longer grants the first `bricksd.ape` `add_quest` just for
+  loading `bricksd.bsp`, nor completes the current quest after any battle.
+  It applies commands only from a no-dialogue script that also has an
+  explicit `map <name>` transition. Retail `greattree.ape` is covered and
+  its real `complete_quest "Kill the Waugees"` / `add_quest "Doren Report
+  Back"` sequence is unit-tested. `global30.ape` is a counterexample to
+  treating every no-dialogue file as map entry: it also has no dialogue
+  section but contains 13 global story commands.
+
+  **Still open:** direct choice-to-switch metadata is indexed, but the
+  viewer does not execute the full APE graph. Nested `goto`/switch paths
+  and compiled boolean conditions (including `is_quest_done` and gamevar
+  conditions such as `INV_SOCK`, `know_cuisine`, and
+  `BREBS_EXPLAIN_SOCK`) are not evaluated. Dialogue-driven quest changes
+  therefore remain unapplied; accurate behavior requires the APE flow
+  interpreter and choice selection, not another heuristic based on file
+  order, map entry, or combat outcome.
 
 ## Workflow conventions
 
@@ -877,7 +871,11 @@ entries once they're no longer relevant.
   active-party swapping and live quest tracking (`--progress-demo`): the
   Fatima Party tab swapping Dr. Rho Bowman into real battle with his own
   `rho\rho.ctc` model, and the Fatima Quests tab showing `QuestLog`'s live
-  `[DONE]`/`[ACTIVE]` state over the real 73-entry root quest catalog)
+  `[DONE]`/`[ACTIVE]` state over the real 73-entry root quest catalog, `27-`
+  v15 `.md2` multi-skin surface groups & tagged-surface weapon attachment
+  (`newface\grumpos\grumpos.mda`, `newface\stiletto\stiletto.mda`, and combat
+  `newface\boots\model\boots_com.md2` holding `boots\gun_a.md2` via
+  `Weap_A` <-> `glue_a` inside populated `zordos.bsp`))
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
