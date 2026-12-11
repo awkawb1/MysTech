@@ -6,13 +6,16 @@ use anox_ape::{
 };
 use anox_bsp::BspFile;
 use anox_game::{
-    advance_ape_dialogue, apply_battle_rewards, changelevel_volumes, drop_to_floor, load_game,
-    load_map_npcs, parse_doors, party_member_spec, pick_waypoints, save_game, solid_submodels,
-    start_ape_dialogue, step_physics, swap_in_party_member, sync_ape_inventory_state,
-    sync_ape_quest_state, sync_ape_state_from_inventory, sync_ape_state_from_quest_log,
-    update_doors, BattleCombatant, LootRng, PartyInventory, QuestLog, SaveGame, PLAYER_MAXS,
-    PLAYER_MINS, WALK_SPEED,
+    advance_ape_dialogue, apply_battle_rewards, apply_party_ape_action, changelevel_volumes,
+    classify_ape_effects, drop_to_floor, load_game, load_map_npcs, parse_doors, party_member_spec,
+    pick_waypoints, process_ape_effects, resolve_battlestart_bed, save_game, shop_buy_selected,
+    shop_rows, shop_sell_selected, solid_submodels, split_ape_command, start_ape_dialogue,
+    step_physics, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, ApeEffectRuntime,
+    ApeEngineAction, BattleCombatant, LootRng, PartyInventory, QuestLog, SaveGame, ShopCatalogItem,
+    ShopMode, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
 };
+use anox_sound::AudioOutput;
 use anox_gdb::DropEntry;
 use glam::Vec3;
 
@@ -248,6 +251,193 @@ fn retail_zordos_dialogue_follows_window_and_choice_flows() {
     assert!(effects.contains(&anox_ape::ApeEffect::Extern(
         "shop_start 6:0110".to_string()
     )));
+}
+
+#[test]
+fn ape_command_splitting_honors_quoted_arguments() {
+    let (verb, args) = split_ape_command("shop_add_object \"Vistin ThreeBeam\" 100");
+    assert_eq!(verb, "shop_add_object");
+    assert_eq!(args, vec!["Vistin ThreeBeam".to_string(), "100".to_string()]);
+
+    let (verb, args) = split_ape_command("set_party_leader boots");
+    assert_eq!(verb, "set_party_leader");
+    assert_eq!(args, vec!["boots".to_string()]);
+
+    let (verb, args) = split_ape_command("playlevelmusic \"mp3/bricks/bricksjazzyfinal.mp3\"");
+    assert_eq!(verb, "playlevelmusic");
+    assert_eq!(args, vec!["mp3/bricks/bricksjazzyfinal.mp3".to_string()]);
+}
+
+#[test]
+fn ape_effects_classify_into_engine_actions() {
+    use anox_ape::ApeEffect;
+
+    let actions = classify_ape_effects(&[
+        ApeEffect::Extern("shop_create \"Zordo's Gun Palace\"".to_string()),
+        ApeEffect::Extern("shop_add_object \"HealGrease\" 100".to_string()),
+        ApeEffect::Extern("shop_start 6:0110".to_string()),
+        ApeEffect::Extern("shop_start sell".to_string()),
+        ApeEffect::Extern("playsound player/pal_hurt.wav".to_string()),
+        ApeEffect::Extern("chainscripts bricksb_elev_4a bricksb_elev_3b_down".to_string()),
+        ApeEffect::Extern("add_npc_to_party pal".to_string()),
+        ApeEffect::Extern("some_future_verb with args".to_string()),
+        ApeEffect::Console("map whitecaves-a fromwhitendon".to_string()),
+        ApeEffect::Console("battlestart 0 ambush;invoke 12:3020".to_string()),
+        ApeEffect::Target("backdoor".to_string()),
+        ApeEffect::PlayScene("ballotine_factoryintro".to_string()),
+        ApeEffect::LoopAmbient("ambi_bricksb".to_string()),
+        // Already applied to ApeState by the interpreter: no engine action.
+        ApeEffect::Quest(QuestCommand::AddQuest("Have Sock For Eddie".to_string())),
+        ApeEffect::CloseWindow,
+    ]);
+    assert!(actions.contains(&ApeEngineAction::ShopCreate { name: "Zordo's Gun Palace".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::ShopAddObject { name: "HealGrease".to_string(), quantity: 100 }));
+    assert!(actions.contains(&ApeEngineAction::OpenShop { return_flow: Some(60_110), sell_only: false }));
+    assert!(actions.contains(&ApeEngineAction::OpenShop { return_flow: None, sell_only: true }));
+    assert!(actions.contains(&ApeEngineAction::PlaySound { path: "player/pal_hurt.wav".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::ChainScripts {
+        scripts: vec!["bricksb_elev_4a".to_string(), "bricksb_elev_3b_down".to_string()],
+    }));
+    assert!(actions.contains(&ApeEngineAction::AddNpcToParty { name: "pal".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::Ignored { verb: "some_future_verb".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::ChangeMap {
+        map: "whitecaves-a".to_string(),
+        spawn_target: Some("fromwhitendon".to_string()),
+    }));
+    assert!(actions.contains(&ApeEngineAction::StartBattle { number: 0 }));
+    assert!(actions.contains(&ApeEngineAction::Ignored { verb: "invoke".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::FireTarget { name: "backdoor".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::PlayCine { script: "ballotine_factoryintro".to_string() }));
+    assert!(actions.contains(&ApeEngineAction::LoopAmbient { script: "ambi_bricksb".to_string() }));
+}
+
+#[test]
+fn retail_zordos_shop_switch_builds_shop_and_trades() {
+    let ape_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-ape/tests/fixtures/zordos.ape");
+    let Ok(bytes) = std::fs::read(&ape_path) else {
+        eprintln!("skipping: fixture {} not present", ape_path.display());
+        return;
+    };
+    let ape = ApeFile::parse(&bytes).expect("parse retail zordos.ape fixture");
+    let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture"))
+        .expect("parse zordos.bsp fixture");
+    let mut doors = parse_doors(&bsp);
+
+    // Synthetic catalog with HealGrease's real prices (buy 12, no sell_value).
+    let mut catalog = std::collections::HashMap::new();
+    catalog.insert(
+        "healgrease".to_string(),
+        ShopCatalogItem {
+            name: "HealGrease".to_string(),
+            object_type: "item".to_string(),
+            buy_value: 12,
+            sell_value: None,
+            desc: "Heals user 100 HP.".to_string(),
+            is_mystech_attack: false,
+        },
+    );
+
+    let mut state = ApeState::new();
+    let result = ape.execute_switch(60_105, &mut state);
+    let mut runtime = ApeEffectRuntime::default();
+    let mut inventory = PartyInventory { credits: 500, ..Default::default() };
+    let audio = AudioOutput::start(false);
+    process_ape_effects(
+        &result.effects,
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+    );
+
+    let shop = runtime.shops.active_shop().expect("switch 60105 activates Zordo's Gun Palace");
+    assert_eq!(shop.name, "Zordo's Gun Palace");
+    assert!(shop.stock.iter().any(|e| e.name.eq_ignore_ascii_case("HealGrease") && e.quantity == 100));
+    assert_eq!(shop.picture.as_deref(), Some("zordo.png"));
+    assert_eq!(shop.slogan, "Fine fares at fair prices");
+    let session = runtime.shop_session.as_ref().expect("shop_start opens the session");
+    assert_eq!(session.return_flow, Some(60_110));
+    assert_eq!(session.mode, ShopMode::Buy);
+
+    let heal_idx = shop_rows(session, &runtime.shops, &catalog, &inventory)
+        .iter()
+        .position(|r| r.name.eq_ignore_ascii_case("HealGrease"))
+        .expect("HealGrease in stock rows");
+
+    let session = runtime.shop_session.as_mut().unwrap();
+    session.selected = heal_idx;
+    let message = shop_buy_selected(session, &mut runtime.shops, &catalog, &mut inventory);
+    assert!(message.contains("Bought HealGrease for 12 credits"), "{message}");
+    assert_eq!(inventory.credits, 488);
+    assert_eq!(inventory.items.get("HealGrease"), Some(&1));
+
+    let session = runtime.shop_session.as_mut().unwrap();
+    session.mode = ShopMode::Sell;
+    session.selected = 0;
+    let message = shop_sell_selected(session, &catalog, &mut inventory);
+    assert!(message.contains("Sold HealGrease for 6 credits"), "{message}");
+    assert_eq!(inventory.credits, 494, "half-buy sell fallback (no retail sell_value)");
+    assert!(!inventory.items.contains_key("HealGrease"));
+}
+
+#[test]
+fn battlestart_number_resolves_by_bed_suffix_then_modulo() {
+    let encounters: Vec<String> = [
+        "basement\\basement1\\basement1.bed",
+        "basement\\basement10\\basement10.bed",
+        "basement\\basement2\\basement2.bed",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(
+        resolve_battlestart_bed(&encounters, 10).as_deref(),
+        Some("basement\\basement10\\basement10.bed"),
+        "filename suffix wins over list position"
+    );
+    assert_eq!(
+        resolve_battlestart_bed(&encounters, 2).as_deref(),
+        Some("basement\\basement2\\basement2.bed")
+    );
+    assert_eq!(
+        resolve_battlestart_bed(&encounters, 7).as_deref(),
+        Some(encounters[7 % 3].as_str()),
+        "unmatched numbers fall back to modulo index (documented choice)"
+    );
+    assert_eq!(resolve_battlestart_bed(&[], 1), None);
+}
+
+#[test]
+fn ape_party_verbs_mutate_active_party() {
+    let mut inv = PartyInventory::default();
+    assert!(apply_party_ape_action(
+        &mut inv,
+        &ApeEngineAction::AddNpcToParty { name: "pal".to_string() },
+    ));
+    assert_eq!(inv.active_party, ["PAL", "BOOTS", "STILETTO"]);
+
+    assert!(apply_party_ape_action(
+        &mut inv,
+        &ApeEngineAction::SetPartyLeader { name: "stiletto".to_string() },
+    ));
+    assert_eq!(inv.active_party, ["STILETTO", "PAL", "BOOTS"]);
+
+    assert!(apply_party_ape_action(
+        &mut inv,
+        &ApeEngineAction::RemoveNpcFromParty { name: "Pal".to_string() },
+    ));
+    assert!(!inv.active_party.iter().any(|p| p.eq_ignore_ascii_case("pal")));
+    assert_eq!(inv.active_party.len(), 3, "fixed 3-slot party backfills (documented)");
+
+    assert!(!apply_party_ape_action(
+        &mut inv,
+        &ApeEngineAction::AddNpcToParty { name: "zordo".to_string() },
+    ));
 }
 
 #[test]
