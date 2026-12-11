@@ -108,6 +108,7 @@ name = "anox-ape"
 version = "0.1.0"
 dependencies = [
  "anox-adat",
+ "anox-gdb",
 ]
 
 [[package]]

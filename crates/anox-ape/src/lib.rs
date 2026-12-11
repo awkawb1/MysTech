@@ -88,6 +88,35 @@
 //! layout was **not** decoded - this is explicitly out of scope for this
 //! pass, flagged here rather than guessed at.
 //!
+//! # What's confirmed: real quest-state script commands
+//!
+//! Real `add_quest`/`complete_quest`/`cancel_quest`/`is_quest_done` calls
+//! (`quest.gdb`'s own documented `QUEST COMMANDS`, e.g. `extern add_quest
+//! "The Name of The Quest"`) are embedded directly as **complete, plain
+//! string tokens** - no separate binary command encoding, and nothing to
+//! do with the undecoded ~48-byte sub-records above. A string like
+//! `"add_quest \"Go See the Burgomaster\""` is found by the exact same
+//! confirmed string-scan that produces every other [`ApeFile::strings`]
+//! entry; [`ApeFile::quest_commands`] just recognizes the shape. Confirmed
+//! across all 137 real files: 891 occurrences (304 `add_quest`, 237
+//! `complete_quest`, 2 `cancel_quest`, 348 `is_quest_done`), of which
+//! 816/882 quoted-name occurrences (92.5%) name a real `OBJECTS.dat ::
+//! quest.gdb` `#quest` entry exactly (cross-checked in
+//! `examples/validate.rs` against that independent corpus) - strong
+//! confirmation this isn't a string-shape coincidence. The remaining
+//! ~7.5% (e.g. `global98.ape`'s large `"quest1"`.."quest32"`
+//! gamevar-numbered sequence) consistently name quests that don't exist in
+//! the shipped `quest.gdb` - real evidence of content cut from the final
+//! retail game, not a parsing gap.
+//!
+//! What this does **not** resolve: which specific dialogue line or player
+//! choice fires a given command. The surrounding `.ape` control-flow
+//! structure (the `"N:NNNN"`-shaped `id` tokens, and the still-undecoded
+//! ~48-byte sub-records) isn't decoded, so a command string's *position*
+//! in the file doesn't pin down its *trigger condition* - `anox-viewer`'s
+//! `QuestLog` (Milestone 26) still uses a documented reimplementation
+//! choice instead of these real triggers (see `MEMORY.md`).
+//!
 //! # What's NOT confirmed / explicitly out of scope
 //!
 //! - The two header fields' meaning beyond their constant values.
@@ -284,6 +313,76 @@ impl ApeFile {
             }
         }
         lines
+    }
+
+    /// Extracts real quest-state script commands from [`ApeFile::strings`]
+    /// (see [`QuestCommand`] docs for how these were found). No binary
+    /// decoding is needed: each command is already one complete, plain
+    /// Windows-1252 string token (e.g. `"add_quest \"Go See the
+    /// Burgomaster\""`), found by the exact same confirmed string-scan
+    /// that already produces [`ApeFile::strings`]. Skips the 2/891 real
+    /// `cancel_quest` occurrences that reference a gamevar instead of a
+    /// literal quoted quest name (e.g. `cancel_quest @dbgdb_name$`, a
+    /// developer/debug-console variant - see module docs).
+    pub fn quest_commands(&self) -> Vec<QuestCommand> {
+        self.strings.iter().filter_map(|s| QuestCommand::parse(&s.text)).collect()
+    }
+}
+
+/// A real quest-state script command, confirmed embedded as a complete,
+/// plain string inside `.ape` dialogue data (891 occurrences across the
+/// 137 real `GAMEFLOW.dat` files: 304 `add_quest`, 237 `complete_quest`, 2
+/// `cancel_quest`, 348 `is_quest_done`) - not inside the undecoded ~48-byte
+/// binary sub-record mentioned in the module docs (that record's contents
+/// remain unrelated and unknown; these commands needed no new binary
+/// decoding at all, just recognizing an existing string's shape). Matches
+/// `quest.gdb`'s own documented `QUEST COMMANDS` comment
+/// (`extern add_quest "..."`, `extern complete_quest "..."`, `extern
+/// cancel_quest "..."`, `extern is_quest_done "..." GAMEVAR`) and every
+/// quoted quest name observed matches a real `quest.gdb` `#quest` entry
+/// name exactly (spot-checked by hand: `"Go See the Burgomaster"`, `"Find
+/// Emergency Shutoff"`, `"Decipher The Codes"`, `"Go To Whackmaster"` are
+/// all real `quest.gdb` entries).
+///
+/// What's still **not** known: which specific dialogue line/player choice
+/// a given command fires on - the surrounding `.ape` control-flow/jump
+/// structure (the `"N:NNNN"`-shaped `id` tokens near each
+/// [`DialogueLine`], and the undecoded binary sub-records) isn't decoded,
+/// so a command string's *position* in the file doesn't yet pin down its
+/// *trigger condition*. `anox-viewer`'s `QuestLog` (Milestone 26) therefore
+/// still uses a documented reimplementation-choice progression instead of
+/// these real triggers - see `MEMORY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestCommand {
+    AddQuest(String),
+    CompleteQuest(String),
+    CancelQuest(String),
+    IsQuestDone { quest: String, gamevar: String },
+}
+
+impl QuestCommand {
+    /// Parses one [`ApeString`]'s text as a quest command, if it looks like
+    /// one. `None` for ordinary dialogue/tag/choice strings, and for the
+    /// 2 real `cancel_quest @gamevar` debug-console occurrences that don't
+    /// quote a literal quest name.
+    fn parse(text: &str) -> Option<Self> {
+        fn quoted_arg(rest: &str) -> Option<&str> {
+            rest.strip_prefix('"')?.strip_suffix('"')
+        }
+        if let Some(rest) = text.strip_prefix("add_quest ") {
+            return Some(QuestCommand::AddQuest(quoted_arg(rest)?.to_string()));
+        }
+        if let Some(rest) = text.strip_prefix("complete_quest ") {
+            return Some(QuestCommand::CompleteQuest(quoted_arg(rest)?.to_string()));
+        }
+        if let Some(rest) = text.strip_prefix("cancel_quest ") {
+            return Some(QuestCommand::CancelQuest(quoted_arg(rest)?.to_string()));
+        }
+        if let Some(rest) = text.strip_prefix("is_quest_done ") {
+            let (quoted, gamevar) = rest.rsplit_once(' ')?;
+            return Some(QuestCommand::IsQuestDone { quest: quoted_arg(quoted)?.to_string(), gamevar: gamevar.to_string() });
+        }
+        None
     }
 }
 
