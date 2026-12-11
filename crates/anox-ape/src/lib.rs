@@ -949,11 +949,19 @@ impl ApeFile {
             let res = self.execute_switch(sw_id, state);
             effects.extend(res.effects);
             let next_window = res.next_window;
+            let goto_target = res.goto_target;
             let closed = res.closed;
-            return Some(self.build_active_window(w, state, effects, next_window, closed));
+            return Some(self.build_active_window(
+                w,
+                state,
+                effects,
+                next_window,
+                goto_target,
+                closed,
+            ));
         }
 
-        Some(self.build_active_window(w, state, effects, None, false))
+        Some(self.build_active_window(w, state, effects, None, None, false))
     }
 
     fn build_active_window(
@@ -962,6 +970,7 @@ impl ApeFile {
         state: &ApeState,
         effects: Vec<ApeEffect>,
         next_window: Option<u32>,
+        goto_target: Option<u32>,
         closed: bool,
     ) -> ActiveWindow {
         let speaker = w
@@ -1034,6 +1043,7 @@ impl ApeFile {
             finish_switch: w.finish_switch,
             effects,
             next_window,
+            goto_target,
             closed,
         }
     }
@@ -1080,7 +1090,7 @@ impl ApeFile {
     /// re-running its entry hooks.
     pub fn refresh_window(&self, window_id: u32, state: &ApeState) -> Option<ActiveWindow> {
         self.window(window_id)
-            .map(|window| self.build_active_window(window, state, Vec::new(), None, false))
+            .map(|window| self.build_active_window(window, state, Vec::new(), None, None, false))
     }
 
     fn run_window_finish(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {
@@ -1095,6 +1105,9 @@ impl ApeFile {
             out.effects.extend(res.effects);
             if res.next_window.is_some() {
                 out.next_window = res.next_window;
+            }
+            if res.goto_target.is_some() {
+                out.goto_target = res.goto_target;
             }
             if res.closed {
                 out.closed = true;
@@ -1119,9 +1132,11 @@ impl ApeFile {
             let res = self.execute_switch(target_id, state);
             out.effects.extend(res.effects);
             out.next_window = res.next_window;
-            out.closed = res.next_window.is_none();
+            out.goto_target = res.goto_target;
+            out.closed = res.next_window.is_none() && res.goto_target.is_none();
         } else {
-            out.closed = true;
+            out.goto_target = Some(target_id);
+            out.closed = false;
         }
     }
 
@@ -1166,6 +1181,8 @@ impl ApeFile {
                         current_switch = target_id;
                         continue;
                     } else {
+                        out.goto_target = Some(target_id);
+                        out.closed = false;
                         return;
                     }
                 }
@@ -1241,9 +1258,16 @@ impl ApeFile {
                 SwitchCmdType::Gosub => {
                     let target = state.format_text(&n.command, &n.params);
                     if let Some(id) = parse_flow_id(&target) {
+                        if self.window(id).is_none() && self.switch(id).is_none() {
+                            out.goto_target = Some(id);
+                            return ControlFlow::Goto(id);
+                        }
                         self.exec_switch_inner(id, state, out, budget);
                         if let Some(next_window) = out.next_window {
                             return ControlFlow::Goto(next_window);
+                        }
+                        if out.goto_target.is_some() {
+                            return ControlFlow::Continue;
                         }
                     }
                     ControlFlow::Continue
@@ -1462,6 +1486,13 @@ pub struct ActiveWindow {
     pub effects: Vec<ApeEffect>,
     /// Window/switch routing produced by this window's entry hooks.
     pub next_window: Option<u32>,
+    /// A `Goto`/`follow_flow` target this file does not contain (no such
+    /// window or switch here) - the Milestone 29 cross-file routing case:
+    /// `LoadApe`d mini-game files own windows like `500000001` that the
+    /// loading file's switches `Goto` into (`global98.ape` switch `16708`:
+    /// `loadape pooper`, then `goto 50000:1`). `None` whenever routing
+    /// resolved inside this file.
+    pub goto_target: Option<u32>,
     pub closed: bool,
 }
 
@@ -1491,6 +1522,9 @@ pub enum ApeEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApeExecResult {
     pub next_window: Option<u32>,
+    /// Cross-file `Goto` target not present in the executing file (see
+    /// [`ActiveWindow::goto_target`]).
+    pub goto_target: Option<u32>,
     pub closed: bool,
     pub effects: Vec<ApeEffect>,
 }
