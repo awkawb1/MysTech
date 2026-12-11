@@ -58,7 +58,8 @@ pub struct Vertex {
 }
 
 impl Vertex {
-    const ATTRIBS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    const ATTRIBS: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
 
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
@@ -80,9 +81,9 @@ const AMBIENT: f32 = 0.25;
 
 /// Returns `(model_index, origin_offset)` for every visible brush submodel
 /// (`models[1..]`) referenced by `"model" "*N"` in `bsp.entities`, excluding
-/// animated doors (`func_door` / `func_door_rotating`), which are handled
-/// separately via [`parse_doors`] so they can move independently of the static
-/// world mesh.
+/// animated doors (`func_door` / `func_door_rotating`, handled separately via
+/// [`parse_doors`]) and animated trains (`func_train`, via [`parse_trains`]),
+/// which can move independently of the static world mesh.
 ///
 /// Also skips invisible volume entities (`trigger_*`, `func_fog`,
 /// `func_particle`) and `func_wall` brushes with `spawnflags & 1`
@@ -92,28 +93,44 @@ const AMBIENT: f32 = 0.25;
 pub fn visible_brush_submodels(bsp: &BspFile) -> Vec<(usize, Vec3)> {
     let mut out = Vec::new();
     for ent in parse_entities(&bsp.entities) {
-        let Some(model_str) = ent.get("model") else { continue };
-        let Some(rest) = model_str.strip_prefix('*') else { continue };
-        let Ok(model_idx) = rest.parse::<usize>() else { continue };
+        let Some(model_str) = ent.get("model") else {
+            continue;
+        };
+        let Some(rest) = model_str.strip_prefix('*') else {
+            continue;
+        };
+        let Ok(model_idx) = rest.parse::<usize>() else {
+            continue;
+        };
         if model_idx == 0 || model_idx >= bsp.models.len() {
             continue;
         }
-        let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
+        let classname = ent
+            .get("classname")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
         if classname.starts_with("trigger_")
             || classname == "func_fog"
             || classname == "func_particle"
             || classname == "func_door"
             || classname == "func_door_rotating"
+            || classname == "func_train"
         {
             continue;
         }
         if classname == "func_wall" {
-            let spawnflags = ent.get("spawnflags").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+            let spawnflags = ent
+                .get("spawnflags")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
             if (spawnflags & 1) != 0 {
                 continue;
             }
         }
-        let offset = ent.get("origin").and_then(|s| parse_vec3_field(s)).unwrap_or(Vec3::ZERO);
+        let offset = ent
+            .get("origin")
+            .and_then(|s| parse_vec3_field(s))
+            .unwrap_or(Vec3::ZERO);
         out.push((model_idx, offset));
     }
     out
@@ -128,7 +145,11 @@ pub enum DoorKind {
     Slide { dir: Vec3, travel: f32 },
     /// Hinged rotating door (`func_door_rotating`): rotates around `pivot`
     /// about `axis` by up to `angle_deg` degrees.
-    Rotate { pivot: Vec3, axis: Vec3, angle_deg: f32 },
+    Rotate {
+        pivot: Vec3,
+        axis: Vec3,
+        angle_deg: f32,
+    },
 }
 
 /// Lifecycle phase of an animated BSP door.
@@ -186,8 +207,14 @@ impl DoorState {
             return Mat4::IDENTITY;
         }
         match self.kind {
-            DoorKind::Slide { dir, travel } => Mat4::from_translation(dir * (travel * self.open_fraction)),
-            DoorKind::Rotate { pivot, axis, angle_deg } => {
+            DoorKind::Slide { dir, travel } => {
+                Mat4::from_translation(dir * (travel * self.open_fraction))
+            }
+            DoorKind::Rotate {
+                pivot,
+                axis,
+                angle_deg,
+            } => {
                 Mat4::from_translation(pivot)
                     * Mat4::from_axis_angle(axis, (angle_deg * self.open_fraction).to_radians())
                     * Mat4::from_translation(-pivot)
@@ -206,7 +233,9 @@ impl DoorState {
     /// `BspFile::trace_box` operates in axis-aligned space).
     pub fn current_collision_offset(&self) -> Option<Vec3> {
         match self.kind {
-            DoorKind::Slide { dir, travel } => Some(self.base_offset + dir * (travel * self.open_fraction)),
+            DoorKind::Slide { dir, travel } => {
+                Some(self.base_offset + dir * (travel * self.open_fraction))
+            }
             DoorKind::Rotate { .. } => {
                 if self.open_fraction < 0.45 {
                     Some(self.base_offset)
@@ -220,7 +249,14 @@ impl DoorState {
     /// Returns `true` if the player's world AABB (`[eye + mins, eye + maxs]`)
     /// overlaps this door's closed AABB expanded by `xy_margin` horizontally
     /// and `z_margin` vertically.
-    pub fn player_near(&self, eye: Vec3, player_mins: Vec3, player_maxs: Vec3, xy_margin: f32, z_margin: f32) -> bool {
+    pub fn player_near(
+        &self,
+        eye: Vec3,
+        player_mins: Vec3,
+        player_maxs: Vec3,
+        xy_margin: f32,
+        z_margin: f32,
+    ) -> bool {
         let pmin = eye + player_mins;
         let pmax = eye + player_maxs;
         pmax.x >= self.closed_mins.x - xy_margin
@@ -251,29 +287,54 @@ impl DoorState {
 pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
     let mut out = Vec::new();
     for ent in parse_entities(&bsp.entities) {
-        let Some(model_str) = ent.get("model") else { continue };
-        let Some(rest) = model_str.strip_prefix('*') else { continue };
-        let Ok(model_idx) = rest.parse::<usize>() else { continue };
+        let Some(model_str) = ent.get("model") else {
+            continue;
+        };
+        let Some(rest) = model_str.strip_prefix('*') else {
+            continue;
+        };
+        let Ok(model_idx) = rest.parse::<usize>() else {
+            continue;
+        };
         if model_idx == 0 || model_idx >= bsp.models.len() {
             continue;
         }
-        let classname = ent.get("classname").map(|s| s.to_lowercase()).unwrap_or_default();
+        let classname = ent
+            .get("classname")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
         if classname != "func_door" && classname != "func_door_rotating" {
             continue;
         }
 
         let m = &bsp.models[model_idx];
-        let base_offset = ent.get("origin").and_then(|s| parse_vec3_field(s)).unwrap_or(Vec3::ZERO);
+        let base_offset = ent
+            .get("origin")
+            .and_then(|s| parse_vec3_field(s))
+            .unwrap_or(Vec3::ZERO);
         let closed_mins = Vec3::new(m.mins.x, m.mins.y, m.mins.z) + base_offset;
         let closed_maxs = Vec3::new(m.maxs.x, m.maxs.y, m.maxs.z) + base_offset;
-        let spawnflags = ent.get("spawnflags").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
-        let speed = ent.get("speed").and_then(|s| s.trim().parse::<f32>().ok()).filter(|&v| v > 1.0).unwrap_or(100.0);
-        let wait = ent.get("wait").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(3.0);
+        let spawnflags = ent
+            .get("spawnflags")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let speed = ent
+            .get("speed")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v > 1.0)
+            .unwrap_or(100.0);
+        let wait = ent
+            .get("wait")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(3.0);
         let team = ent.get("team").filter(|s| !s.is_empty()).cloned();
         let targetname = ent.get("targetname").filter(|s| !s.is_empty()).cloned();
 
         let kind = if classname == "func_door" {
-            let angle = ent.get("angle").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
+            let angle = ent
+                .get("angle")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(0.0);
             let dir = if (angle - (-1.0)).abs() < 0.01 {
                 Vec3::Z
             } else if (angle - (-2.0)).abs() < 0.01 {
@@ -282,7 +343,10 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
                 let rad = angle.to_radians();
                 Vec3::new(rad.cos(), rad.sin(), 0.0)
             };
-            let lip = ent.get("lip").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(8.0);
+            let lip = ent
+                .get("lip")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(8.0);
             let size = closed_maxs - closed_mins;
             let extent = dir.x.abs() * size.x + dir.y.abs() * size.y + dir.z.abs() * size.z;
             let travel = (extent - lip).max(0.0);
@@ -295,11 +359,18 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
             } else {
                 Vec3::Z
             };
-            let mut distance = ent.get("distance").and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(90.0);
+            let mut distance = ent
+                .get("distance")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(90.0);
             if (spawnflags & 2) != 0 {
                 distance = -distance;
             }
-            DoorKind::Rotate { pivot: base_offset, axis, angle_deg: distance }
+            DoorKind::Rotate {
+                pivot: base_offset,
+                axis,
+                angle_deg: distance,
+            }
         };
 
         let start_open = (spawnflags & 1) != 0;
@@ -316,7 +387,11 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
             speed,
             wait,
             open_fraction: if start_open { 1.0 } else { 0.0 },
-            phase: if start_open { DoorPhase::Open } else { DoorPhase::Closed },
+            phase: if start_open {
+                DoorPhase::Open
+            } else {
+                DoorPhase::Closed
+            },
             wait_timer: if start_open { wait.max(0.0) } else { 0.0 },
         });
     }
@@ -335,7 +410,11 @@ pub fn parse_doors(bsp: &BspFile) -> Vec<DoorState> {
 pub fn fire_door_target(doors: &mut [DoorState], name: &str) -> usize {
     let mut fired = 0;
     for door in doors.iter_mut() {
-        if door.targetname.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name.trim())) {
+        if door
+            .targetname
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(name.trim()))
+        {
             door.extern_open = !door.extern_open;
             fired += 1;
         }
@@ -348,14 +427,21 @@ pub fn fire_door_target(doors: &mut [DoorState], name: &str) -> usize {
 /// opens it and any partner doors sharing the same Quake II `"team"` name;
 /// doors wait `wait` seconds before closing and immediately reopen if the
 /// player approaches again while closing.
-pub fn update_doors(doors: &mut [DoorState], eye: Vec3, player_mins: Vec3, player_maxs: Vec3, dt: f32) {
+pub fn update_doors(
+    doors: &mut [DoorState],
+    eye: Vec3,
+    player_mins: Vec3,
+    player_maxs: Vec3,
+    dt: f32,
+) {
     const PROXIMITY_XY: f32 = 64.0;
     const PROXIMITY_Z: f32 = 16.0;
 
     let mut triggered = vec![false; doors.len()];
     let mut active_teams: HashSet<String> = HashSet::new();
     for (i, d) in doors.iter().enumerate() {
-        if d.extern_open || d.player_near(eye, player_mins, player_maxs, PROXIMITY_XY, PROXIMITY_Z) {
+        if d.extern_open || d.player_near(eye, player_mins, player_maxs, PROXIMITY_XY, PROXIMITY_Z)
+        {
             triggered[i] = true;
             if let Some(team) = &d.team {
                 active_teams.insert(team.clone());
@@ -410,6 +496,276 @@ pub fn update_doors(doors: &mut [DoorState], eye: Vec3, player_mins: Vec3, playe
     }
 }
 
+/// One destination a [`TrainState`] (`func_train`) can occupy: a named
+/// `path_corner` (or the train's rest/home pose, `name == None`) plus the
+/// world-space offset delta from the train's rest pose that puts it there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainStop {
+    pub name: Option<String>,
+    pub delta: Vec3,
+}
+
+/// Runtime state for one animated BSP brush train (`func_train`, Milestone
+/// 29: 125 retail entities across the 98 maps - dock elevators, slime-pit
+/// platforms, cine1's 25 bobbing plates, temple's button movers).
+///
+/// Geometry convention, confirmed against real maps by hand: a train's
+/// submodel `mins` (plus its entity `"origin"` offset, when present) is its
+/// rest pose, and each `path_corner`'s `"origin"` is the desired rest-`mins`
+/// position when the train sits at that corner - e.g. `bricksb.bsp`'s
+/// `dockelevator` model `mins` is `(-1264, 192, 0)`, exactly `corner1`'s
+/// origin, with `corner2`/`corner3`/`corner4` stacked 512 units apart in Z.
+/// So a stop's render/collision delta is simply
+/// `corner.origin - (model.mins + base_offset)`.
+///
+/// Retail trains have no `target` link on most corners (single-destination
+/// elevators toggle between home and their one corner), so stops ping-pong:
+/// firing advances to the next stop in the current direction, reversing at
+/// the ends of the chain. APE `PathTarget` overrides this - it names an
+/// alternate corner (e.g. `slimepit2c2`, not the train's static `c1`
+/// target) that the *next* fired train travels to instead; that pending
+/// corner is resolved by the caller and passed to [`fire_train`].
+#[derive(Debug, Clone)]
+pub struct TrainState {
+    pub model_idx: usize,
+    pub head_node: i32,
+    pub targetname: Option<String>,
+    /// Raw entity `"sequence"` flow id (`"90:1200"`), fired on arrival at a
+    /// stop (temple's hand/eye/... button trains). Executed by the game
+    /// layer, which owns the APE interpreter.
+    pub sequence: Option<String>,
+    pub base_offset: Vec3,
+    /// World-space rest-pose bounding box (`model.mins/maxs + base_offset`).
+    pub closed_mins: Vec3,
+    pub closed_maxs: Vec3,
+    /// Rest-pose world `mins` - the anchor corner origins are measured from.
+    pub rest_mins: Vec3,
+    pub speed: f32,
+    pub stops: Vec<TrainStop>,
+    /// Index into `stops` the train currently occupies.
+    pub current_stop: usize,
+    /// Index into `stops` the train is travelling toward (== `current_stop`
+    /// when idle).
+    pub dest_stop: usize,
+    /// Ping-pong travel direction (`+1` toward higher stop indices).
+    pub direction: i32,
+    /// Current animated delta from the rest pose (render transform).
+    pub current_offset: Vec3,
+    pub moving: bool,
+}
+
+impl TrainState {
+    /// World-space delta transform for this train's mesh/collision at its
+    /// current animated position.
+    pub fn transform(&self) -> Mat4 {
+        Mat4::from_translation(self.current_offset)
+    }
+
+    /// World-space submodel offset for BSP box-trace collision (entity
+    /// `"origin"` plus the live animated delta, mirroring
+    /// [`DoorState::current_collision_offset`]).
+    pub fn collision_offset(&self) -> Vec3 {
+        self.base_offset + self.current_offset
+    }
+
+    /// Finds (or appends) the stop for a named `path_corner` at world
+    /// `corner_origin`, returning its index into `stops`. Used for APE
+    /// `PathTarget` alternate destinations that are not part of the train's
+    /// static corner chain.
+    pub fn stop_for_corner(&mut self, name: &str, corner_origin: Vec3) -> usize {
+        if let Some(i) = self.stops.iter().position(|s| {
+            s.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }) {
+            return i;
+        }
+        let delta = corner_origin - self.rest_mins;
+        self.stops.push(TrainStop {
+            name: Some(name.to_string()),
+            delta,
+        });
+        self.stops.len() - 1
+    }
+
+    fn begin_travel(&mut self, dest: usize) {
+        self.dest_stop = dest;
+        self.moving = dest != self.current_stop
+            || self.current_offset.distance_squared(self.stops[dest].delta) > 1e-6;
+    }
+}
+
+/// Parses every `func_train` entity in `bsp.entities` into a [`TrainState`],
+/// resolving each train's static `path_corner` chain by following corner
+/// `"target"` links (most retail corners have none - the chain is then just
+/// `[home, static target]` and firing ping-pongs between the two).
+pub fn parse_trains(bsp: &BspFile) -> Vec<TrainState> {
+    use std::collections::HashMap;
+    // targetname (lowercase) -> (origin, next corner targetname)
+    let mut corners: HashMap<String, (Vec3, Option<String>)> = HashMap::new();
+    for ent in parse_entities(&bsp.entities) {
+        if ent.get("classname").map(|s| s.to_lowercase()).as_deref() != Some("path_corner") {
+            continue;
+        }
+        let Some(name) = ent.get("targetname") else {
+            continue;
+        };
+        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else {
+            continue;
+        };
+        corners.insert(
+            name.to_ascii_lowercase(),
+            (origin, ent.get("target").filter(|s| !s.is_empty()).cloned()),
+        );
+    }
+
+    let mut out = Vec::new();
+    for ent in parse_entities(&bsp.entities) {
+        let Some(model_str) = ent.get("model") else {
+            continue;
+        };
+        let Some(rest) = model_str.strip_prefix('*') else {
+            continue;
+        };
+        let Ok(model_idx) = rest.parse::<usize>() else {
+            continue;
+        };
+        if model_idx == 0 || model_idx >= bsp.models.len() {
+            continue;
+        }
+        if ent.get("classname").map(|s| s.to_lowercase()).as_deref() != Some("func_train") {
+            continue;
+        }
+        let m = &bsp.models[model_idx];
+        let base_offset = ent
+            .get("origin")
+            .and_then(|s| parse_vec3_field(s))
+            .unwrap_or(Vec3::ZERO);
+        let rest_mins = Vec3::new(m.mins.x, m.mins.y, m.mins.z) + base_offset;
+        let closed_maxs = Vec3::new(m.maxs.x, m.maxs.y, m.maxs.z) + base_offset;
+        let speed = ent
+            .get("speed")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v > 1.0)
+            .unwrap_or(100.0);
+
+        let mut stops = vec![TrainStop {
+            name: None,
+            delta: Vec3::ZERO,
+        }];
+        let mut current = ent.get("target").filter(|s| !s.is_empty()).cloned();
+        let mut guard = 0;
+        while let Some(name) = current {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some((origin, next)) = corners.get(&name.to_ascii_lowercase()).cloned() else {
+                break;
+            };
+            if stops
+                .iter()
+                .any(|s| s.name.as_deref() == Some(name.as_str()))
+            {
+                break;
+            }
+            stops.push(TrainStop {
+                name: Some(name.clone()),
+                delta: origin - rest_mins,
+            });
+            current = next;
+        }
+
+        out.push(TrainState {
+            model_idx,
+            head_node: m.head_node,
+            targetname: ent.get("targetname").filter(|s| !s.is_empty()).cloned(),
+            sequence: ent.get("sequence").filter(|s| !s.is_empty()).cloned(),
+            base_offset,
+            closed_mins: rest_mins,
+            closed_maxs,
+            rest_mins,
+            speed,
+            stops,
+            current_stop: 0,
+            dest_stop: 0,
+            direction: 1,
+            current_offset: Vec3::ZERO,
+            moving: false,
+        });
+    }
+    out
+}
+
+/// Fires the train whose entity `"targetname"` matches `name`
+/// (case-insensitive - the name a `trigger_elevator`'s `"target"` or an APE
+/// `Target` command carries), sending it to its next stop. When
+/// `pending_corner` is `Some((name, origin))` (an APE `PathTarget` awaiting
+/// consumption), the train travels to that corner instead and ping-pong
+/// direction resumes from there. Returns `true` when a train was fired.
+pub fn fire_train(
+    trains: &mut [TrainState],
+    name: &str,
+    pending_corner: Option<(String, Vec3)>,
+) -> bool {
+    let Some(train) = trains.iter_mut().find(|t| {
+        t.targetname
+            .as_deref()
+            .is_some_and(|tn| tn.eq_ignore_ascii_case(name.trim()))
+    }) else {
+        return false;
+    };
+    if let Some((corner_name, corner_origin)) = pending_corner {
+        let dest = train.stop_for_corner(&corner_name, corner_origin);
+        train.direction = if dest > train.current_stop { 1 } else { -1 };
+        train.begin_travel(dest);
+        return true;
+    }
+    if train.stops.len() < 2 {
+        return false;
+    }
+    let from = if train.moving {
+        train.dest_stop
+    } else {
+        train.current_stop
+    };
+    let mut next = from as i32 + train.direction;
+    if next < 0 || next as usize >= train.stops.len() {
+        train.direction = -train.direction;
+        next = from as i32 + train.direction;
+    }
+    if next < 0 || next as usize >= train.stops.len() {
+        return false;
+    }
+    train.begin_travel(next as usize);
+    true
+}
+
+/// Advances every moving train by `dt` seconds, returning the indices of
+/// trains that arrived at their destination stop this tick (their
+/// `"sequence"` flow, if any, is for the caller to fire).
+pub fn update_trains(trains: &mut [TrainState], dt: f32) -> Vec<usize> {
+    let mut arrived = Vec::new();
+    for (i, t) in trains.iter_mut().enumerate() {
+        if !t.moving {
+            continue;
+        }
+        let dest = t.stops[t.dest_stop].delta;
+        let to_dest = dest - t.current_offset;
+        let dist = to_dest.length();
+        let step = t.speed * dt;
+        if dist <= step.max(1e-4) {
+            t.current_offset = dest;
+            t.current_stop = t.dest_stop;
+            t.moving = false;
+            arrived.push(i);
+        } else {
+            t.current_offset += to_dest / dist * step;
+        }
+    }
+    arrived
+}
+
 /// Triangulates every visible static worldspawn face (`models[0]`) and visible
 /// brush submodel face (`models[1..]`) into a flat, per-vertex-lit mesh. Each
 /// face's vertex loop is walked via its `SURFEDGES` run (signed edge indices -
@@ -420,7 +776,8 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
-    let mut face_entries: Vec<(usize, Vec3)> = bsp.world_face_range().map(|fi| (fi, Vec3::ZERO)).collect();
+    let mut face_entries: Vec<(usize, Vec3)> =
+        bsp.world_face_range().map(|fi| (fi, Vec3::ZERO)).collect();
     for (model_idx, offset) in visible_brush_submodels(bsp) {
         let m = &bsp.models[model_idx];
         let start = m.first_face as usize;
@@ -437,10 +794,22 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
             face_entries.push((fi, door.base_offset));
         }
     }
+    for train in parse_trains(bsp) {
+        let m = &bsp.models[train.model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        for fi in start..end {
+            face_entries.push((fi, train.base_offset));
+        }
+    }
 
     for (face_index, offset) in face_entries {
         let face = &bsp.faces[face_index];
-        if face.texinfo >= 0 && (bsp.texinfo[face.texinfo as usize].flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
+        if face.texinfo >= 0
+            && (bsp.texinfo[face.texinfo as usize].flags
+                & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY))
+                != 0
+        {
             continue;
         }
         let plane = &bsp.planes[face.plane_num as usize];
@@ -457,7 +826,11 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
         let mut loop_positions = Vec::with_capacity(n);
         for i in 0..n {
             let se = bsp.surf_edges[face.first_edge as usize + i];
-            let vi = if se >= 0 { bsp.edges[se as usize].v[0] } else { bsp.edges[(-se) as usize].v[1] };
+            let vi = if se >= 0 {
+                bsp.edges[se as usize].v[0]
+            } else {
+                bsp.edges[(-se) as usize].v[1]
+            };
             let v = bsp.vertices[vi as usize];
             loop_positions.push(Vec3::new(v.x, v.y, v.z) + offset);
         }
@@ -467,7 +840,10 @@ pub fn build_mesh(bsp: &BspFile) -> Mesh {
 
         let base_index = vertices.len() as u32;
         for p in &loop_positions {
-            vertices.push(Vertex { position: p.to_array(), color });
+            vertices.push(Vertex {
+                position: p.to_array(),
+                color,
+            });
         }
         for i in 1..n - 1 {
             indices.push(base_index);
@@ -491,7 +867,11 @@ impl LoadedTexture {
     /// A 1x1 opaque white texture, used as a neutral placeholder for untextured
     /// draw groups or un-lightmapped draws (e.g. `.md2` models).
     pub fn white_1x1() -> Self {
-        Self { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }
+        Self {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        }
     }
 }
 
@@ -502,9 +882,15 @@ impl LoadedTexture {
 /// an optional footer signature, so `image`'s format auto-detection
 /// cannot identify it from a byte prefix the way it can PNG/BMP.
 pub fn decode_texture(bytes: &[u8], format: image::ImageFormat) -> Result<LoadedTexture, String> {
-    let img = image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?.to_rgba8();
+    let img = image::load_from_memory_with_format(bytes, format)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
     let (width, height) = img.dimensions();
-    Ok(LoadedTexture { width, height, rgba: img.into_raw() })
+    Ok(LoadedTexture {
+        width,
+        height,
+        rgba: img.into_raw(),
+    })
 }
 
 /// Maps a resolved `TEXTURES.dat` entry name's extension to the
@@ -533,7 +919,11 @@ fn upload_gpu_texture(
     let (w, h) = (tex.width, tex.height);
     let gpu_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -542,10 +932,23 @@ fn upload_gpu_texture(
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::ImageCopyTexture { texture: &gpu_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::ImageCopyTexture {
+            texture: &gpu_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &tex.rgba,
-        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::ImageDataLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
     (gpu_texture, view)
@@ -562,13 +965,20 @@ fn upload_texture(
     texture_bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
-    let (_gpu_texture, view) = upload_gpu_texture(device, queue, tex, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (_gpu_texture, view) =
+        upload_gpu_texture(device, queue, tex, wgpu::TextureFormat::Rgba8UnormSrgb);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("texture bg"),
         layout: texture_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
         ],
     })
 }
@@ -576,20 +986,31 @@ fn upload_texture(
 /// Builds a case-insensitive `TEXTURES.dat` entry-name lookup: lowercased
 /// name -> canonical (on-disk) name.
 pub fn texture_lookup<'a>(entry_names: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
-    entry_names.map(|n| (n.to_lowercase(), n.to_string())).collect()
+    entry_names
+        .map(|n| (n.to_lowercase(), n.to_string()))
+        .collect()
 }
 
 /// Resolves a BSP `texinfo.texture` name to the real `TEXTURES.dat` entry
 /// name, if one exists. See the module docs for the confirmed rule.
-pub fn resolve_texture_name(texinfo_name: &str, lookup: &HashMap<String, String>) -> Option<String> {
+pub fn resolve_texture_name(
+    texinfo_name: &str,
+    lookup: &HashMap<String, String>,
+) -> Option<String> {
     let key = texinfo_name.replace('/', "\\").to_lowercase();
-    ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{key}.{ext}")).cloned())
+    ["tga", "png", "bmp"]
+        .iter()
+        .find_map(|ext| lookup.get(&format!("{key}.{ext}")).cloned())
 }
 
 /// Decodes an image referenced inside an `.atd` definition (stripping a
 /// leading `"textures\\"` / `"models\\"` / `"graphics\\"` prefix if present)
 /// from `archive`.
-fn decode_atd_image(path: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive) -> Option<LoadedTexture> {
+fn decode_atd_image(
+    path: &str,
+    lookup: &HashMap<String, String>,
+    archive: &mut AdatArchive,
+) -> Option<LoadedTexture> {
     let norm = path.replace('/', "\\");
     let trimmed = norm.trim_start_matches('\\');
     let mut candidates = vec![trimmed.to_lowercase()];
@@ -601,7 +1022,9 @@ fn decode_atd_image(path: &str, lookup: &HashMap<String, String>, archive: &mut 
     let resolved = candidates.iter().find_map(|c| {
         lookup.get(c).cloned().or_else(|| {
             let stem = c.rsplit_once('.').map(|(b, _)| b).unwrap_or(c);
-            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+            ["tga", "png", "bmp"]
+                .iter()
+                .find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
         })
     })?;
     let format = image_format_for(&resolved)?;
@@ -640,7 +1063,10 @@ pub fn evaluate_atd_texture(
             // sub-patch frames (`x`, `y`) onto the base canvas until the first
             // frame with `wait >= 0` (e.g. `boots1.atd` blits open eye patches
             // `boots_1a.png`/`boots_1b.png` onto `boots_body.png`).
-            let first_wait = first_frame.and_then(|f| f.get("wait")).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let first_wait = first_frame
+                .and_then(|f| f.get("wait"))
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0);
             if first_wait < 0.0 && frames.len() > 1 {
                 for f in frames.iter().skip(1) {
                     let f_bm = f
@@ -664,12 +1090,16 @@ pub fn evaluate_atd_texture(
                                     }
                                     let src = ((row * patch.width + col) * 4) as usize;
                                     let dst = ((dy * img.width + dx) * 4) as usize;
-                                    img.rgba[dst..dst + 4].copy_from_slice(&patch.rgba[src..src + 4]);
+                                    img.rgba[dst..dst + 4]
+                                        .copy_from_slice(&patch.rgba[src..src + 4]);
                                 }
                             }
                         }
                     }
-                    let w = f.get("wait").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                    let w = f
+                        .get("wait")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
                     if w >= 0.0 {
                         break;
                     }
@@ -678,8 +1108,12 @@ pub fn evaluate_atd_texture(
             }
 
             // If frame 0 specifies an (x, y) sub-rectangle crop with target dimensions, apply it.
-            let crop_x = first_frame.and_then(|f| f.get("x")).and_then(|s| s.parse::<u32>().ok());
-            let crop_y = first_frame.and_then(|f| f.get("y")).and_then(|s| s.parse::<u32>().ok());
+            let crop_x = first_frame
+                .and_then(|f| f.get("x"))
+                .and_then(|s| s.parse::<u32>().ok());
+            let crop_y = first_frame
+                .and_then(|f| f.get("y"))
+                .and_then(|s| s.parse::<u32>().ok());
             if let (Some(cx), Some(cy), Some(tw), Some(th)) = (crop_x, crop_y, target_w, target_h) {
                 if tw > 0 && th > 0 && cx + tw <= img.width && cy + th <= img.height {
                     let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
@@ -687,7 +1121,11 @@ pub fn evaluate_atd_texture(
                         let start = (((cy + row) * img.width + cx) * 4) as usize;
                         rgba.extend_from_slice(&img.rgba[start..start + (tw * 4) as usize]);
                     }
-                    return Some(LoadedTexture { width: tw, height: th, rgba });
+                    return Some(LoadedTexture {
+                        width: tw,
+                        height: th,
+                        rgba,
+                    });
                 }
             }
             Some(img)
@@ -716,7 +1154,11 @@ pub fn evaluate_atd_texture(
                     rgba[dst..dst + 4].copy_from_slice(&palette.rgba[p_off..p_off + 4]);
                 }
             }
-            Some(LoadedTexture { width: w, height: h, rgba })
+            Some(LoadedTexture {
+                width: w,
+                height: h,
+                rgba,
+            })
         }
         "whitenoise" => {
             let w = target_w.unwrap_or(64).max(1);
@@ -731,7 +1173,11 @@ pub fn evaluate_atd_texture(
                 px[2] = v;
                 px[3] = 255;
             }
-            Some(LoadedTexture { width: w, height: h, rgba })
+            Some(LoadedTexture {
+                width: w,
+                height: h,
+                rgba,
+            })
         }
         _ => None,
     }
@@ -754,7 +1200,10 @@ pub struct Skybox {
 pub fn load_skybox_for_bsp(bsp: &BspFile, graphics_archive: &mut AdatArchive) -> Option<Skybox> {
     let sky_name = parse_entities(&bsp.entities)
         .into_iter()
-        .find(|e| e.get("classname").is_some_and(|c| c.eq_ignore_ascii_case("worldspawn")))
+        .find(|e| {
+            e.get("classname")
+                .is_some_and(|c| c.eq_ignore_ascii_case("worldspawn"))
+        })
         .and_then(|e| e.get("sky").cloned())?;
     if sky_name.is_empty() {
         return None;
@@ -774,7 +1223,10 @@ pub fn load_skybox_for_bsp(bsp: &BspFile, graphics_archive: &mut AdatArchive) ->
         loaded.push(tex);
     }
     let faces: [LoadedTexture; 6] = loaded.try_into().ok()?;
-    Some(Skybox { faces, name: sky_name })
+    Some(Skybox {
+        faces,
+        name: sky_name,
+    })
 }
 
 /// Loads and decodes every real texture referenced by `bsp`'s `texinfo`
@@ -785,7 +1237,10 @@ pub fn load_skybox_for_bsp(bsp: &BspFile, graphics_archive: &mut AdatArchive) ->
 /// animated/procedural texture definitions (`anox-atd`). Names that still
 /// don't resolve or fail to decode are silently omitted; callers treat an
 /// absent key as "no texture, fall back to flat lighting only".
-pub fn load_textures_for_bsp(bsp: &BspFile, archive: &mut AdatArchive) -> HashMap<String, LoadedTexture> {
+pub fn load_textures_for_bsp(
+    bsp: &BspFile,
+    archive: &mut AdatArchive,
+) -> HashMap<String, LoadedTexture> {
     let lookup = texture_lookup(archive.entries().iter().map(|e| e.name.as_str()));
 
     let mut unique_names: Vec<&str> = bsp.texinfo.iter().map(|t| t.texture.as_str()).collect();
@@ -883,6 +1338,12 @@ pub struct TexturedMesh {
     /// from `groups`/`face_ranges` so each door can slide or rotate with its
     /// own transform while sharing the map's baked lightmap atlas.
     pub doors: Vec<DoorMesh>,
+    /// Dynamic train submodels (`func_train`, Milestone 29), separated the
+    /// same way as `doors` so each train can travel between `path_corner`
+    /// stops with its own transform. Callers pass combined
+    /// `(model_idx, Mat4)` transforms (doors + trains) to the
+    /// `render_with_doors` family.
+    pub trains: Vec<DoorMesh>,
 }
 
 /// Packs all lightmapped faces in `face_indices` into a single shelf-packed
@@ -892,7 +1353,10 @@ pub struct TexturedMesh {
 ///
 /// Returns `(atlas_texture, placements)` where `placements[face_index]` gives
 /// the interior `(x, y)` origin of that face's lightmap inside the atlas.
-fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture, HashMap<usize, (u32, u32)>) {
+fn pack_lightmap_atlas(
+    bsp: &BspFile,
+    face_indices: &[usize],
+) -> (LoadedTexture, HashMap<usize, (u32, u32)>) {
     let mut entries: Vec<(usize, u32, u32, Vec<u8>)> = Vec::new();
     let mut total_padded_area: u64 = 4; // 2x2 white fallback block at (0, 0)
     let mut max_pw: u32 = 2;
@@ -908,11 +1372,22 @@ fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture,
     }
 
     if entries.is_empty() {
-        return (LoadedTexture { width: 2, height: 2, rgba: vec![255u8; 2 * 2 * 4] }, HashMap::new());
+        return (
+            LoadedTexture {
+                width: 2,
+                height: 2,
+                rgba: vec![255u8; 2 * 2 * 4],
+            },
+            HashMap::new(),
+        );
     }
 
     // Taller blocks first for tight shelf packing.
-    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
+    entries.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     let target_side = ((total_padded_area as f64 * 1.35).sqrt().ceil() as u32).max(max_pw + 2);
     let atlas_w = target_side.next_power_of_two().clamp(256, 4096);
@@ -969,7 +1444,14 @@ fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture,
         }
     }
 
-    (LoadedTexture { width: atlas_w, height: atlas_h, rgba }, placements)
+    (
+        LoadedTexture {
+            width: atlas_w,
+            height: atlas_h,
+            rgba,
+        },
+        placements,
+    )
 }
 
 /// Builds a textured, lightmapped mesh from the BSP's static worldspawn faces
@@ -983,7 +1465,10 @@ fn pack_lightmap_atlas(bsp: &BspFile, face_indices: &[usize]) -> (LoadedTexture,
 /// baked RGB lightmap from [`TexturedMesh::lightmap`] with `lighting = 1.0`;
 /// unlit faces sample the atlas's reserved white block at `(0, 0)` and fall
 /// back to directional per-vertex lighting.
-pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTexture>) -> TexturedMesh {
+pub fn build_textured_mesh(
+    bsp: &BspFile,
+    textures: &HashMap<String, LoadedTexture>,
+) -> TexturedMesh {
     let light_dir = LIGHT_DIR.normalize();
     let mut vertices = Vec::new();
     // Group by `(texture_name, alpha_bucket)` where alpha_bucket is 100 (opaque),
@@ -998,23 +1483,31 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
     type GroupKey = (Option<String>, u8);
     let mut group_face_ranges: HashMap<GroupKey, Vec<(usize, u32, u32)>> = HashMap::new();
 
-    // `(face_index, offset, door_slot)` where `door_slot == None` means static
-    // world / `func_wall`, and `Some(di)` belongs to `door_defs[di]`.
+    // `(face_index, offset, slot)` where `slot == None` means static world /
+    // `func_wall`, `Some(Door(di))` belongs to `door_defs[di]`, and
+    // `Some(Train(ti))` belongs to `train_defs[ti]`.
+    #[derive(Clone, Copy)]
+    enum AnimatedSlot {
+        Door(usize),
+        Train(usize),
+    }
     let door_defs = parse_doors(bsp);
-    let mut visible_face_entries: Vec<(usize, Vec3, Option<usize>)> = Vec::new();
-    let mut push_model_faces = |range: std::ops::Range<usize>, offset: Vec3, door_slot: Option<usize>| {
-        for fi in range {
-            let face = &bsp.faces[fi];
-            if face.num_edges < 3 || face.texinfo < 0 {
-                continue;
+    let train_defs = parse_trains(bsp);
+    let mut visible_face_entries: Vec<(usize, Vec3, Option<AnimatedSlot>)> = Vec::new();
+    let mut push_model_faces =
+        |range: std::ops::Range<usize>, offset: Vec3, door_slot: Option<AnimatedSlot>| {
+            for fi in range {
+                let face = &bsp.faces[fi];
+                if face.num_edges < 3 || face.texinfo < 0 {
+                    continue;
+                }
+                let ti = &bsp.texinfo[face.texinfo as usize];
+                if (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
+                    continue;
+                }
+                visible_face_entries.push((fi, offset, door_slot));
             }
-            let ti = &bsp.texinfo[face.texinfo as usize];
-            if (ti.flags & (anox_bsp::SURF_NODRAW | anox_bsp::SURF_SKY)) != 0 {
-                continue;
-            }
-            visible_face_entries.push((fi, offset, door_slot));
-        }
-    };
+        };
     push_model_faces(bsp.world_face_range(), Vec3::ZERO, None);
     for (model_idx, offset) in visible_brush_submodels(bsp) {
         let m = &bsp.models[model_idx];
@@ -1026,7 +1519,13 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         let m = &bsp.models[door.model_idx];
         let start = m.first_face as usize;
         let end = (start + m.num_faces as usize).min(bsp.faces.len());
-        push_model_faces(start..end, door.base_offset, Some(di));
+        push_model_faces(start..end, door.base_offset, Some(AnimatedSlot::Door(di)));
+    }
+    for (ti, train) in train_defs.iter().enumerate() {
+        let m = &bsp.models[train.model_idx];
+        let start = m.first_face as usize;
+        let end = (start + m.num_faces as usize).min(bsp.faces.len());
+        push_model_faces(start..end, train.base_offset, Some(AnimatedSlot::Train(ti)));
     }
 
     let visible_faces: Vec<usize> = visible_face_entries.iter().map(|&(fi, _, _)| fi).collect();
@@ -1036,7 +1535,11 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
     let white_lm_uv = [1.0 / atlas_w, 1.0 / atlas_h];
 
     let mut door_group_orders: Vec<Vec<GroupKey>> = vec![Vec::new(); door_defs.len()];
-    let mut door_group_indices: Vec<HashMap<GroupKey, Vec<u32>>> = vec![HashMap::new(); door_defs.len()];
+    let mut door_group_indices: Vec<HashMap<GroupKey, Vec<u32>>> =
+        vec![HashMap::new(); door_defs.len()];
+    let mut train_group_orders: Vec<Vec<GroupKey>> = vec![Vec::new(); train_defs.len()];
+    let mut train_group_indices: Vec<HashMap<GroupKey, Vec<u32>>> =
+        vec![HashMap::new(); train_defs.len()];
 
     for (face_index, offset, door_slot) in visible_face_entries {
         let face = &bsp.faces[face_index];
@@ -1056,13 +1559,20 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         } else {
             100
         };
-        let key: (Option<String>, u8) = (resolved_tex.map(|_| texinfo.texture.clone()), alpha_bucket);
-        let (tex_w, tex_h) = resolved_tex.map(|t| (t.width as f32, t.height as f32)).unwrap_or((1.0, 1.0));
+        let key: (Option<String>, u8) =
+            (resolved_tex.map(|_| texinfo.texture.clone()), alpha_bucket);
+        let (tex_w, tex_h) = resolved_tex
+            .map(|t| (t.width as f32, t.height as f32))
+            .unwrap_or((1.0, 1.0));
 
         let mut loop_positions = Vec::with_capacity(n);
         for i in 0..n {
             let se = bsp.surf_edges[face.first_edge as usize + i];
-            let vi = if se >= 0 { bsp.edges[se as usize].v[0] } else { bsp.edges[(-se) as usize].v[1] };
+            let vi = if se >= 0 {
+                bsp.edges[se as usize].v[0]
+            } else {
+                bsp.edges[(-se) as usize].v[1]
+            };
             let v = bsp.vertices[vi as usize];
             loop_positions.push(Vec3::new(v.x, v.y, v.z));
         }
@@ -1070,8 +1580,13 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
         let face_lm = lm_placements
             .get(&face_index)
             .and_then(|&origin| bsp.face_lightmap(face_index).map(|lm| (origin, lm)));
-        let fallback_intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
-        let lighting = if face_lm.is_some() { 1.0 } else { fallback_intensity };
+        let fallback_intensity =
+            (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
+        let lighting = if face_lm.is_some() {
+            1.0
+        } else {
+            fallback_intensity
+        };
 
         let base_index = vertices.len() as u32;
         for p in &loop_positions {
@@ -1081,7 +1596,11 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             let vecs = texinfo.vecs;
             let raw_s = p.x * vecs[0][0] + p.y * vecs[0][1] + p.z * vecs[0][2] + vecs[0][3];
             let raw_t = p.x * vecs[1][0] + p.y * vecs[1][1] + p.z * vecs[1][2] + vecs[1][3];
-            let uv = if resolved_tex.is_some() { [raw_s / tex_w, raw_t / tex_h] } else { [0.0, 0.0] };
+            let uv = if resolved_tex.is_some() {
+                [raw_s / tex_w, raw_t / tex_h]
+            } else {
+                [0.0, 0.0]
+            };
             let lm_uv = match face_lm {
                 Some(((ox, oy), lm)) => {
                     let [lu, lv] = lm.texel_coords(raw_s, raw_t);
@@ -1089,33 +1608,60 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
                 }
                 None => white_lm_uv,
             };
-            vertices.push(TexturedVertex { position: (*p + offset).to_array(), uv, lm_uv, lighting });
+            vertices.push(TexturedVertex {
+                position: (*p + offset).to_array(),
+                uv,
+                lm_uv,
+                lighting,
+            });
         }
 
-        if let Some(di) = door_slot {
-            let idx_vec = door_group_indices[di].entry(key.clone()).or_insert_with(|| {
-                door_group_orders[di].push(key.clone());
-                Vec::new()
-            });
-            for i in 1..n - 1 {
-                idx_vec.push(base_index);
-                idx_vec.push(base_index + i as u32);
-                idx_vec.push(base_index + i as u32 + 1);
+        match door_slot {
+            Some(AnimatedSlot::Door(di)) => {
+                let idx_vec = door_group_indices[di]
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        door_group_orders[di].push(key.clone());
+                        Vec::new()
+                    });
+                for i in 1..n - 1 {
+                    idx_vec.push(base_index);
+                    idx_vec.push(base_index + i as u32);
+                    idx_vec.push(base_index + i as u32 + 1);
+                }
             }
-        } else {
-            let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
-                group_order.push(key.clone());
-                Vec::new()
-            });
-            let local_start = idx_vec.len() as u32;
-            for i in 1..n - 1 {
-                idx_vec.push(base_index);
-                idx_vec.push(base_index + i as u32);
-                idx_vec.push(base_index + i as u32 + 1);
+            Some(AnimatedSlot::Train(ti)) => {
+                let idx_vec = train_group_indices[ti]
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        train_group_orders[ti].push(key.clone());
+                        Vec::new()
+                    });
+                for i in 1..n - 1 {
+                    idx_vec.push(base_index);
+                    idx_vec.push(base_index + i as u32);
+                    idx_vec.push(base_index + i as u32 + 1);
+                }
             }
-            let local_count = idx_vec.len() as u32 - local_start;
-            if local_count > 0 {
-                group_face_ranges.entry(key).or_default().push((face_index, local_start, local_count));
+            None => {
+                let idx_vec = group_indices.entry(key.clone()).or_insert_with(|| {
+                    group_order.push(key.clone());
+                    Vec::new()
+                });
+                let local_start = idx_vec.len() as u32;
+                for i in 1..n - 1 {
+                    idx_vec.push(base_index);
+                    idx_vec.push(base_index + i as u32);
+                    idx_vec.push(base_index + i as u32 + 1);
+                }
+                let local_count = idx_vec.len() as u32 - local_start;
+                if local_count > 0 {
+                    group_face_ranges.entry(key).or_default().push((
+                        face_index,
+                        local_start,
+                        local_count,
+                    ));
+                }
             }
         }
     }
@@ -1132,8 +1678,15 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
             66 => 0.66,
             _ => 1.0,
         };
-        groups.push(DrawGroup { texture: key.0.clone(), alpha, index_start: start, index_count: idxs.len() as u32 });
-        for &(face_index, local_start, local_count) in group_face_ranges.get(&key).into_iter().flatten() {
+        groups.push(DrawGroup {
+            texture: key.0.clone(),
+            alpha,
+            index_start: start,
+            index_count: idxs.len() as u32,
+        });
+        for &(face_index, local_start, local_count) in
+            group_face_ranges.get(&key).into_iter().flatten()
+        {
             face_ranges.push((face_index, start + local_start, local_count));
         }
     }
@@ -1153,14 +1706,60 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
                 66 => 0.66,
                 _ => 1.0,
             };
-            dgroups.push(DrawGroup { texture: key.0.clone(), alpha, index_start: start, index_count: idxs.len() as u32 });
+            dgroups.push(DrawGroup {
+                texture: key.0.clone(),
+                alpha,
+                index_start: start,
+                index_count: idxs.len() as u32,
+            });
         }
         if !dgroups.is_empty() {
-            doors.push(DoorMesh { model_idx: door.model_idx, groups: dgroups });
+            doors.push(DoorMesh {
+                model_idx: door.model_idx,
+                groups: dgroups,
+            });
         }
     }
 
-    TexturedMesh { vertices, indices, groups, lightmap, face_ranges, doors }
+    let mut trains = Vec::with_capacity(train_defs.len());
+    for (ti, train) in train_defs.iter().enumerate() {
+        let mut tgroups = Vec::new();
+        for key in &train_group_orders[ti] {
+            let idxs = &train_group_indices[ti][key];
+            if idxs.is_empty() {
+                continue;
+            }
+            let start = indices.len() as u32;
+            indices.extend_from_slice(idxs);
+            let alpha = match key.1 {
+                33 => 0.33,
+                66 => 0.66,
+                _ => 1.0,
+            };
+            tgroups.push(DrawGroup {
+                texture: key.0.clone(),
+                alpha,
+                index_start: start,
+                index_count: idxs.len() as u32,
+            });
+        }
+        if !tgroups.is_empty() {
+            trains.push(DoorMesh {
+                model_idx: train.model_idx,
+                groups: tgroups,
+            });
+        }
+    }
+
+    TexturedMesh {
+        vertices,
+        indices,
+        groups,
+        lightmap,
+        face_ranges,
+        doors,
+        trains,
+    }
 }
 
 /// Resolves a `.md2` model's skin reference (e.g. `"healthbox.bmp"`,
@@ -1176,18 +1775,28 @@ pub fn build_textured_mesh(bsp: &BspFile, textures: &HashMap<String, LoadedTextu
 /// directory, the skin string's base filename with its extension
 /// stripped, and try real extensions in the same priority order as the
 /// map-texture rule (`.tga`/`.png`/`.bmp`), case-insensitively.
-pub fn resolve_md2_skin_name(model_entry_name: &str, skin: &str, lookup: &HashMap<String, String>) -> Option<String> {
+pub fn resolve_md2_skin_name(
+    model_entry_name: &str,
+    skin: &str,
+    lookup: &HashMap<String, String>,
+) -> Option<String> {
     let dir = &model_entry_name[..model_entry_name.rfind('\\').unwrap_or(0)];
     let base = skin.rsplit(['/', '\\']).next().unwrap_or(skin);
     let base_noext = base.rsplit_once('.').map(|(b, _)| b).unwrap_or(base);
     let key_prefix = format!("{dir}\\{base_noext}").to_lowercase();
-    ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{key_prefix}.{ext}")).cloned())
+    ["tga", "png", "bmp"]
+        .iter()
+        .find_map(|ext| lookup.get(&format!("{key_prefix}.{ext}")).cloned())
 }
 
 /// Loads and decodes a `.md2` model's first skin out of a live
 /// `MODELS.dat` archive, using [`resolve_md2_skin_name`]. Returns `None`
 /// if there's no skin, it doesn't resolve, or it fails to decode.
-pub fn load_md2_skin(model_entry_name: &str, model: &Md2Model, archive: &mut AdatArchive) -> Option<LoadedTexture> {
+pub fn load_md2_skin(
+    model_entry_name: &str,
+    model: &Md2Model,
+    archive: &mut AdatArchive,
+) -> Option<LoadedTexture> {
     let skin = model.skins.first()?;
     let lookup = texture_lookup(archive.entries().iter().map(|e| e.name.as_str()));
     let resolved = resolve_md2_skin_name(model_entry_name, skin, &lookup)?;
@@ -1209,14 +1818,22 @@ pub fn load_md2_skins(
     let mut out = HashMap::new();
     let mut decoded_cache: HashMap<String, LoadedTexture> = HashMap::new();
     for (i, skin) in model.skins.iter().enumerate() {
-        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else { continue };
+        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else {
+            continue;
+        };
         if let Some(cached) = decoded_cache.get(&resolved) {
             out.insert(i, cached.clone());
             continue;
         }
-        let Some(format) = image_format_for(&resolved) else { continue };
-        let Ok(bytes) = archive.extract(&resolved) else { continue };
-        let Ok(tex) = decode_texture(&bytes, format) else { continue };
+        let Some(format) = image_format_for(&resolved) else {
+            continue;
+        };
+        let Ok(bytes) = archive.extract(&resolved) else {
+            continue;
+        };
+        let Ok(tex) = decode_texture(&bytes, format) else {
+            continue;
+        };
         decoded_cache.insert(resolved, tex.clone());
         out.insert(i, tex);
     }
@@ -1229,7 +1846,11 @@ pub fn load_md2_skins(
 /// falls back to the shortest matching basename anywhere in `MODELS.dat`
 /// (needed for models like `grumpos\boots.ctc` whose skins live under
 /// `boots\boots1.png` / `boots\boots2.tga`).
-pub fn resolve_ctc_skin_name(model_entry_name: &str, skin: &str, lookup: &HashMap<String, String>) -> Option<String> {
+pub fn resolve_ctc_skin_name(
+    model_entry_name: &str,
+    skin: &str,
+    lookup: &HashMap<String, String>,
+) -> Option<String> {
     if skin.is_empty() {
         return None;
     }
@@ -1237,7 +1858,11 @@ pub fn resolve_ctc_skin_name(model_entry_name: &str, skin: &str, lookup: &HashMa
         return Some(hit);
     }
     let base = skin.rsplit(['/', '\\']).next().unwrap_or(skin);
-    let base_noext = base.rsplit_once('.').map(|(b, _)| b).unwrap_or(base).to_lowercase();
+    let base_noext = base
+        .rsplit_once('.')
+        .map(|(b, _)| b)
+        .unwrap_or(base)
+        .to_lowercase();
     for ext in ["tga", "png", "bmp"] {
         let exact = format!("{base_noext}.{ext}");
         if let Some(hit) = lookup.get(&exact) {
@@ -1266,14 +1891,22 @@ pub fn load_ctc_skins(
     let mut out = HashMap::new();
     let mut decoded_cache: HashMap<String, LoadedTexture> = HashMap::new();
     for (i, skin) in model.skins.iter().enumerate() {
-        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else { continue };
+        let Some(resolved) = resolve_ctc_skin_name(model_entry_name, skin, &lookup) else {
+            continue;
+        };
         if let Some(cached) = decoded_cache.get(&resolved) {
             out.insert(i, cached.clone());
             continue;
         }
-        let Some(format) = image_format_for(&resolved) else { continue };
-        let Ok(bytes) = archive.extract(&resolved) else { continue };
-        let Ok(tex) = decode_texture(&bytes, format) else { continue };
+        let Some(format) = image_format_for(&resolved) else {
+            continue;
+        };
+        let Ok(bytes) = archive.extract(&resolved) else {
+            continue;
+        };
+        let Ok(tex) = decode_texture(&bytes, format) else {
+            continue;
+        };
         decoded_cache.insert(resolved, tex.clone());
         out.insert(i, tex);
     }
@@ -1293,7 +1926,9 @@ pub fn load_ctc_skins(
 /// lighting, falling back to triangle face normals if any normal is zero or
 /// non-finite (e.g. `objects\commbaseflare1.ctc`).
 pub fn build_ctc_meshes_at_frame(model: &CtcModel, frame_index: usize) -> Vec<(usize, ModelMesh)> {
-    let verts = model.skin_frame(frame_index).unwrap_or_else(|| ctc_bind_pose_fallback(model));
+    let verts = model
+        .skin_frame(frame_index)
+        .unwrap_or_else(|| ctc_bind_pose_fallback(model));
     build_ctc_meshes_from_verts(model, verts)
 }
 
@@ -1323,7 +1958,9 @@ pub fn build_ctc_meshes_animated(
     morph: Option<(&anox_ctc::MorphTarget, f32)>,
 ) -> Vec<(usize, ModelMesh)> {
     let verts = match morph {
-        Some((morph_target, weight)) => model.skin_at_sequence_time_morphed(seq, t, &[(morph_target, weight)]),
+        Some((morph_target, weight)) => {
+            model.skin_at_sequence_time_morphed(seq, t, &[(morph_target, weight)])
+        }
         None => model.skin_at_sequence_time(seq, t),
     }
     .unwrap_or_else(|| ctc_bind_pose_fallback(model));
@@ -1341,19 +1978,26 @@ fn ctc_bind_pose_fallback(model: &CtcModel) -> Vec<anox_ctc::CtcVertex> {
         .collect()
 }
 
-fn build_ctc_meshes_from_verts(model: &CtcModel, verts: Vec<anox_ctc::CtcVertex>) -> Vec<(usize, ModelMesh)> {
+fn build_ctc_meshes_from_verts(
+    model: &CtcModel,
+    verts: Vec<anox_ctc::CtcVertex>,
+) -> Vec<(usize, ModelMesh)> {
     let light_dir = LIGHT_DIR.normalize();
     let tris = model.triangles();
 
-    let mut per_skin: Vec<(Vec<TexturedVertex>, Vec<u32>)> =
-        (0..model.skins.len().max(1)).map(|_| (Vec::new(), Vec::new())).collect();
+    let mut per_skin: Vec<(Vec<TexturedVertex>, Vec<u32>)> = (0..model.skins.len().max(1))
+        .map(|_| (Vec::new(), Vec::new()))
+        .collect();
 
     for tri in &tris {
         let skin_idx = tri.skin_index.min(per_skin.len() - 1);
         let (out_verts, out_indices) = &mut per_skin[skin_idx];
 
-        let positions: [Vec3; 3] = std::array::from_fn(|i| Vec3::from(verts[tri.vertex_indices[i] as usize].position));
-        let face_normal = (positions[1] - positions[0]).cross(positions[2] - positions[0]).normalize_or_zero();
+        let positions: [Vec3; 3] =
+            std::array::from_fn(|i| Vec3::from(verts[tri.vertex_indices[i] as usize].position));
+        let face_normal = (positions[1] - positions[0])
+            .cross(positions[2] - positions[0])
+            .normalize_or_zero();
 
         for (i, position) in positions.iter().enumerate() {
             let raw_n = Vec3::from(verts[tri.vertex_indices[i] as usize].normal);
@@ -1367,7 +2011,12 @@ fn build_ctc_meshes_from_verts(model: &CtcModel, verts: Vec<anox_ctc::CtcVertex>
             let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
             let uv = tri.uvs[i];
             out_indices.push(out_verts.len() as u32);
-            out_verts.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
+            out_verts.push(TexturedVertex {
+                position: position.to_array(),
+                uv,
+                lm_uv: [0.5, 0.5],
+                lighting: intensity,
+            });
         }
     }
 
@@ -1411,10 +2060,26 @@ pub fn build_ctc_textured_mesh(
         } else {
             None
         };
-        groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
+        groups.push(DrawGroup {
+            texture,
+            alpha: 1.0,
+            index_start,
+            index_count,
+        });
     }
 
-    (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new() }, textures)
+    (
+        TexturedMesh {
+            vertices,
+            indices,
+            groups,
+            lightmap: LoadedTexture::white_1x1(),
+            face_ranges: Vec::new(),
+            doors: Vec::new(),
+            trains: Vec::new(),
+        },
+        textures,
+    )
 }
 
 /// Computes the combined axis-aligned bounding box of a slice of [`ModelMesh`] parts.
@@ -1519,7 +2184,9 @@ fn find_mda_profile_maps(mda: &MdaFile, profile_name: Option<&str>) -> Vec<Optio
                         continue;
                     }
                     for dir in &pass.body {
-                        if dir.name.eq_ignore_ascii_case("map") || dir.name.eq_ignore_ascii_case("clampmap") {
+                        if dir.name.eq_ignore_ascii_case("map")
+                            || dir.name.eq_ignore_ascii_case("clampmap")
+                        {
                             if let Some(path) = dir.args.first() {
                                 return Some(path.clone());
                             }
@@ -1534,7 +2201,10 @@ fn find_mda_profile_maps(mda: &MdaFile, profile_name: Option<&str>) -> Vec<Optio
     if let Some(wanted) = profile_name {
         for stmt in &mda.statements {
             if stmt.name.eq_ignore_ascii_case("profile")
-                && stmt.args.first().is_some_and(|a| a.eq_ignore_ascii_case(wanted))
+                && stmt
+                    .args
+                    .first()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(wanted))
             {
                 let maps = extract_maps(stmt);
                 if maps.iter().any(Option::is_some) {
@@ -1555,7 +2225,10 @@ fn find_mda_profile_maps(mda: &MdaFile, profile_name: Option<&str>) -> Vec<Optio
 }
 
 fn find_mda_profile_map(mda: &MdaFile, profile_name: Option<&str>) -> Option<String> {
-    find_mda_profile_maps(mda, profile_name).into_iter().flatten().next()
+    find_mda_profile_maps(mda, profile_name)
+        .into_iter()
+        .flatten()
+        .next()
 }
 
 fn resolve_mda_map_texture(
@@ -1565,11 +2238,16 @@ fn resolve_mda_map_texture(
     textures_lookup: &HashMap<String, String>,
     textures_archive: &mut AdatArchive,
 ) -> Option<LoadedTexture> {
-    let try_archive = |rel: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive| -> Option<LoadedTexture> {
+    let try_archive = |rel: &str,
+                       lookup: &HashMap<String, String>,
+                       archive: &mut AdatArchive|
+     -> Option<LoadedTexture> {
         let lower = rel.to_lowercase();
         let resolved = lookup.get(&lower).cloned().or_else(|| {
             let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
-            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+            ["tga", "png", "bmp"]
+                .iter()
+                .find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
         });
         if let Some(res) = resolved {
             if let Some(fmt) = image_format_for(&res) {
@@ -1616,11 +2294,16 @@ pub fn load_mda_skins(
         .as_deref()
         .map(|ta| texture_lookup(ta.entries().iter().map(|e| e.name.as_str())));
 
-    let try_one = |rel: &str, lookup: &HashMap<String, String>, archive: &mut AdatArchive| -> Option<LoadedTexture> {
+    let try_one = |rel: &str,
+                   lookup: &HashMap<String, String>,
+                   archive: &mut AdatArchive|
+     -> Option<LoadedTexture> {
         let lower = rel.to_lowercase();
         let resolved = lookup.get(&lower).cloned().or_else(|| {
             let stem = lower.rsplit_once('.').map(|(b, _)| b).unwrap_or(&lower);
-            ["tga", "png", "bmp"].iter().find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
+            ["tga", "png", "bmp"]
+                .iter()
+                .find_map(|ext| lookup.get(&format!("{stem}.{ext}")).cloned())
         });
         if let Some(res) = resolved {
             if let Some(fmt) = image_format_for(&res) {
@@ -1666,7 +2349,10 @@ pub fn load_mda_skin(
     textures_archive: Option<&mut AdatArchive>,
 ) -> Option<LoadedTexture> {
     let _ = find_mda_profile_map;
-    load_mda_skins(mda, profile, models_archive, textures_archive).into_iter().flatten().next()
+    load_mda_skins(mda, profile, models_archive, textures_archive)
+        .into_iter()
+        .flatten()
+        .next()
 }
 
 /// Resolves and loads every renderable `.md2` and `.mda`-backed entity listed
@@ -1684,7 +2370,8 @@ pub fn load_map_entities(
     textures_archive: &mut AdatArchive,
 ) -> Vec<SceneModel> {
     let models_lookup = texture_lookup(models_archive.entries().iter().map(|e| e.name.as_str()));
-    let textures_lookup = texture_lookup(textures_archive.entries().iter().map(|e| e.name.as_str()));
+    let textures_lookup =
+        texture_lookup(textures_archive.entries().iter().map(|e| e.name.as_str()));
 
     // Per-skin cached meshes and default `.md2` skins.
     type CachedMd2Parts = Vec<(usize, ModelMesh, LoadedTexture)>;
@@ -1696,9 +2383,15 @@ pub fn load_map_entities(
     let mut out = Vec::new();
 
     for ent in &entities {
-        let Some(classname) = ent.get("classname") else { continue };
-        let Some(def) = table.get(classname) else { continue };
-        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else { continue };
+        let Some(classname) = ent.get("classname") else {
+            continue;
+        };
+        let Some(def) = table.get(classname) else {
+            continue;
+        };
+        let Some(origin) = ent.get("origin").and_then(|s| parse_vec3_field(s)) else {
+            continue;
+        };
 
         let angles = if let Some(s) = ent.get("angles") {
             parse_vec3_field(s).unwrap_or(Vec3::ZERO)
@@ -1709,7 +2402,10 @@ pub fn load_map_entities(
         };
 
         let def_scale = Vec3::from(def.scale);
-        let ent_scale = ent.get("scale").and_then(|s| parse_scale_field(s)).unwrap_or(Vec3::ONE);
+        let ent_scale = ent
+            .get("scale")
+            .and_then(|s| parse_scale_field(s))
+            .unwrap_or(Vec3::ONE);
         let scale = def_scale * ent_scale;
 
         let light_bias = if let Some(rgb) = ent.get("rgb").and_then(|s| parse_vec3_field(s)) {
@@ -1737,7 +2433,9 @@ pub fn load_map_entities(
                 }
                 let mut skins = HashMap::new();
                 for (i, skin_name) in model.skins.iter().enumerate() {
-                    if let Some(resolved) = resolve_ctc_skin_name(&entry_name, skin_name, &models_lookup) {
+                    if let Some(resolved) =
+                        resolve_ctc_skin_name(&entry_name, skin_name, &models_lookup)
+                    {
                         if let Some(fmt) = image_format_for(&resolved) {
                             if let Ok(tex_bytes) = models_archive.extract(&resolved) {
                                 if let Ok(tex) = decode_texture(&tex_bytes, fmt) {
@@ -1750,7 +2448,10 @@ pub fn load_map_entities(
                 let out_parts = parts
                     .into_iter()
                     .map(|(skin_idx, mesh)| {
-                        let tex = skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1);
+                        let tex = skins
+                            .get(&skin_idx)
+                            .cloned()
+                            .unwrap_or_else(LoadedTexture::white_1x1);
                         (mesh, tex)
                     })
                     .collect();
@@ -1759,7 +2460,13 @@ pub fn load_map_entities(
             if let Some(parts) = cached_parts.clone() {
                 let transform = entity_transform(origin, angles, scale);
                 for (mesh, texture) in parts {
-                    out.push(SceneModel { mesh, texture, transform, tint, light_bias });
+                    out.push(SceneModel {
+                        mesh,
+                        texture,
+                        transform,
+                        tint,
+                        light_bias,
+                    });
                 }
             }
             continue;
@@ -1767,10 +2474,18 @@ pub fn load_map_entities(
             let Some(mda_entry) = models_lookup.get(&archive_rel.to_lowercase()).cloned() else {
                 continue;
             };
-            let Ok(mda_bytes) = models_archive.extract(&mda_entry) else { continue };
-            let Ok(mda_text) = std::str::from_utf8(&mda_bytes) else { continue };
-            let Ok(mda) = MdaFile::parse(mda_text) else { continue };
-            let Some(base) = mda.basemodel.as_deref() else { continue };
+            let Ok(mda_bytes) = models_archive.extract(&mda_entry) else {
+                continue;
+            };
+            let Ok(mda_text) = std::str::from_utf8(&mda_bytes) else {
+                continue;
+            };
+            let Ok(mda) = MdaFile::parse(mda_text) else {
+                continue;
+            };
+            let Some(base) = mda.basemodel.as_deref() else {
+                continue;
+            };
             let base_rel = strip_archive_prefix(base, "models\\");
             let profile_maps = find_mda_profile_maps(&mda, profile);
             (base_rel, profile_maps)
@@ -1816,7 +2531,9 @@ pub fn load_map_entities(
             Some(out_parts)
         });
 
-        let Some(parts) = cached.clone() else { continue };
+        let Some(parts) = cached.clone() else {
+            continue;
+        };
         let transform = entity_transform(origin, angles, scale);
 
         for (skin_idx, mesh, default_skin) in parts {
@@ -1836,13 +2553,25 @@ pub fn load_map_entities(
             let texture = if let Some(map_path) = mda_map {
                 let pkey = map_path.to_lowercase();
                 let ptex = profile_tex_cache.entry(pkey).or_insert_with(|| {
-                    resolve_mda_map_texture(map_path, &models_lookup, models_archive, &textures_lookup, textures_archive)
+                    resolve_mda_map_texture(
+                        map_path,
+                        &models_lookup,
+                        models_archive,
+                        &textures_lookup,
+                        textures_archive,
+                    )
                 });
                 ptex.clone().unwrap_or(default_skin)
             } else {
                 default_skin
             };
-            out.push(SceneModel { mesh, texture, transform, tint, light_bias });
+            out.push(SceneModel {
+                mesh,
+                texture,
+                transform,
+                tint,
+                light_bias,
+            });
         }
     }
 
@@ -1853,7 +2582,12 @@ pub fn load_map_entities(
 /// caller-supplied frame vertex positions, using exact floating-point `glcmds`
 /// UVs (avoiding coarse `i16` `texcoords` quantization on small `skinwidth`/
 /// `skinheight` models such as `stiletto.md2`).
-fn build_model_meshes_from_positions(model: &Md2Model, positions: &[[f32; 3]], light_dir: Vec3, ambient: f32) -> Vec<(usize, ModelMesh)> {
+fn build_model_meshes_from_positions(
+    model: &Md2Model,
+    positions: &[[f32; 3]],
+    light_dir: Vec3,
+    ambient: f32,
+) -> Vec<(usize, ModelMesh)> {
     let groups = model.surface_groups();
     let mut out = Vec::with_capacity(groups.len());
     for group in groups {
@@ -1863,9 +2597,12 @@ fn build_model_meshes_from_positions(model: &Md2Model, positions: &[[f32; 3]], l
         let mut vertices = Vec::with_capacity(group.triangles.len() * 3);
         let mut indices = Vec::with_capacity(group.triangles.len() * 3);
         for tri in &group.triangles {
-            let tri_pos: [Vec3; 3] =
-                std::array::from_fn(|i| Vec3::from(positions[tri.corners[i].vertex_index as usize]));
-            let normal = (tri_pos[1] - tri_pos[0]).cross(tri_pos[2] - tri_pos[0]).normalize_or_zero();
+            let tri_pos: [Vec3; 3] = std::array::from_fn(|i| {
+                Vec3::from(positions[tri.corners[i].vertex_index as usize])
+            });
+            let normal = (tri_pos[1] - tri_pos[0])
+                .cross(tri_pos[2] - tri_pos[0])
+                .normalize_or_zero();
             let intensity = (ambient + (1.0 - ambient) * normal.dot(light_dir).max(0.0)).min(1.0);
             for (i, position) in tri_pos.iter().enumerate() {
                 indices.push(vertices.len() as u32);
@@ -1904,7 +2641,12 @@ pub fn build_model_meshes_with_mda_morphs(
     for &(tag, weight) in morphs {
         let _ = mda.apply_morph(frame_index, tag, weight, &mut positions);
     }
-    build_model_meshes_from_positions(model, &positions, Vec3::new(0.4, 0.7, 0.9).normalize(), 0.35)
+    build_model_meshes_from_positions(
+        model,
+        &positions,
+        Vec3::new(0.4, 0.7, 0.9).normalize(),
+        0.35,
+    )
 }
 
 /// Computes the local-to-parent rigid transform [`Mat4`] aligning `child`'s
@@ -1922,7 +2664,9 @@ pub fn tag_attach_mat4(
 ) -> Option<Mat4> {
     let p_frame = parent.tag_frame(parent_frame, parent_tag)?;
     let c_frame = child.tag_frame(child_frame, child_tag)?;
-    Some(Mat4::from_cols_array_2d(&TagFrame::attach_transform(p_frame, c_frame)))
+    Some(Mat4::from_cols_array_2d(&TagFrame::attach_transform(
+        p_frame, c_frame,
+    )))
 }
 
 /// Builds a flat-shaded mesh from one frame of a `.md2` model. Each
@@ -1936,22 +2680,33 @@ pub fn tag_attach_mat4(
 pub fn build_model_mesh(model: &Md2Model, frame_index: usize) -> ModelMesh {
     let light_dir = LIGHT_DIR.normalize();
     let frame = &model.frames[frame_index];
-    let (skinw, skinh) = (model.header.skinwidth as f32, model.header.skinheight as f32);
+    let (skinw, skinh) = (
+        model.header.skinwidth as f32,
+        model.header.skinheight as f32,
+    );
 
     let mut vertices = Vec::with_capacity(model.triangles.len() * 3);
     let mut indices = Vec::with_capacity(model.triangles.len() * 3);
 
     for tri in &model.triangles {
-        let positions: [Vec3; 3] =
-            std::array::from_fn(|i| Vec3::from(frame.vertices[tri.vertex_indices[i] as usize].position));
-        let normal = (positions[1] - positions[0]).cross(positions[2] - positions[0]).normalize_or_zero();
+        let positions: [Vec3; 3] = std::array::from_fn(|i| {
+            Vec3::from(frame.vertices[tri.vertex_indices[i] as usize].position)
+        });
+        let normal = (positions[1] - positions[0])
+            .cross(positions[2] - positions[0])
+            .normalize_or_zero();
         let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
 
         for (i, position) in positions.iter().enumerate() {
             let tc = model.texcoords[tri.st_indices[i] as usize];
             let uv = [tc.s as f32 / skinw, tc.t as f32 / skinh];
             indices.push(vertices.len() as u32);
-            vertices.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
+            vertices.push(TexturedVertex {
+                position: position.to_array(),
+                uv,
+                lm_uv: [0.5, 0.5],
+                lighting: intensity,
+            });
         }
     }
 
@@ -1975,21 +2730,32 @@ pub fn build_model_mesh_with_mda_morphs(
 
     let light_dir = Vec3::new(0.4, 0.7, 0.9).normalize();
     const AMBIENT: f32 = 0.35;
-    let (skinw, skinh) = (model.header.skinwidth as f32, model.header.skinheight as f32);
+    let (skinw, skinh) = (
+        model.header.skinwidth as f32,
+        model.header.skinheight as f32,
+    );
 
     let mut vertices = Vec::with_capacity(model.triangles.len() * 3);
     let mut indices = Vec::with_capacity(model.triangles.len() * 3);
 
     for tri in &model.triangles {
-        let tri_pos: [Vec3; 3] = std::array::from_fn(|i| Vec3::from(positions[tri.vertex_indices[i] as usize]));
-        let normal = (tri_pos[1] - tri_pos[0]).cross(tri_pos[2] - tri_pos[0]).normalize_or_zero();
+        let tri_pos: [Vec3; 3] =
+            std::array::from_fn(|i| Vec3::from(positions[tri.vertex_indices[i] as usize]));
+        let normal = (tri_pos[1] - tri_pos[0])
+            .cross(tri_pos[2] - tri_pos[0])
+            .normalize_or_zero();
         let intensity = (AMBIENT + (1.0 - AMBIENT) * normal.dot(light_dir).max(0.0)).min(1.0);
 
         for (i, position) in tri_pos.iter().enumerate() {
             let tc = model.texcoords[tri.st_indices[i] as usize];
             let uv = [tc.s as f32 / skinw, tc.t as f32 / skinh];
             indices.push(vertices.len() as u32);
-            vertices.push(TexturedVertex { position: position.to_array(), uv, lm_uv: [0.5, 0.5], lighting: intensity });
+            vertices.push(TexturedVertex {
+                position: position.to_array(),
+                uv,
+                lm_uv: [0.5, 0.5],
+                lighting: intensity,
+            });
         }
     }
 
@@ -2001,7 +2767,10 @@ pub fn build_model_mesh_with_mda_morphs(
 /// the whole static level geometry).
 pub fn bounding_box(bsp: &BspFile) -> (Vec3, Vec3) {
     let model = &bsp.models[0];
-    (Vec3::new(model.mins.x, model.mins.y, model.mins.z), Vec3::new(model.maxs.x, model.maxs.y, model.maxs.z))
+    (
+        Vec3::new(model.mins.x, model.mins.y, model.mins.z),
+        Vec3::new(model.maxs.x, model.maxs.y, model.maxs.z),
+    )
 }
 
 /// Builds a view-projection matrix for a camera placed outside the given
@@ -2066,7 +2835,11 @@ pub fn place_on_floor(model_mesh: &ModelMesh, origin: Vec3) -> Mat4 {
 /// in practice: the same vantage point that nicely frames a small prop
 /// put the camera almost inside a much larger one.
 pub fn find_vantage(bsp: &BspFile, target: Vec3, min_distance: f32) -> Option<Vec3> {
-    let to_bspvec = |v: Vec3| anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z };
+    let to_bspvec = |v: Vec3| anox_bsp::Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    };
     let is_open = |p: Vec3| bsp.leaf_at(to_bspvec(p)).contents & anox_bsp::CONTENTS_SOLID == 0;
 
     if !is_open(target) {
@@ -2095,7 +2868,9 @@ pub fn find_vantage(bsp: &BspFile, target: Vec3, min_distance: f32) -> Option<Ve
                 if !is_open(eye) {
                     continue;
                 }
-                let path_clear = [0.25, 0.5, 0.75].iter().all(|&t| is_open(eye.lerp(target, t)));
+                let path_clear = [0.25, 0.5, 0.75]
+                    .iter()
+                    .all(|&t| is_open(eye.lerp(target, t)));
                 if path_clear {
                     return Some(eye);
                 }
@@ -2110,7 +2885,8 @@ pub fn find_vantage(bsp: &BspFile, target: Vec3, min_distance: f32) -> Option<Ve
     // the closest open spot in the *first* direction tried wins regardless
     // of how close it is (confirmed in practice: an earlier per-direction
     // version did exactly that, undermining the whole size-based bias).
-    let (far_enough, too_close): (Vec<f32>, Vec<f32>) = DISTANCES.iter().partition(|&&d| d >= min_distance);
+    let (far_enough, too_close): (Vec<f32>, Vec<f32>) =
+        DISTANCES.iter().partition(|&&d| d >= min_distance);
     try_candidates(&far_enough).or_else(|| try_candidates(&too_close))
 }
 
@@ -2141,13 +2917,24 @@ impl RenderedImage {
         if total == 0 {
             return 0.0;
         }
-        let diff = self.rgba.as_chunks::<4>().0.iter().filter(|px| **px != bg).count();
+        let diff = self
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != bg)
+            .count();
         diff as f32 / total as f32
     }
 }
 
 const SHADER_SRC: &str = include_str!("shader.wgsl");
-pub const BACKGROUND: wgpu::Color = wgpu::Color { r: 0.05, g: 0.05, b: 0.2, a: 1.0 };
+pub const BACKGROUND: wgpu::Color = wgpu::Color {
+    r: 0.05,
+    g: 0.05,
+    b: 0.2,
+    a: 1.0,
+};
 
 /// Renders `mesh` with `view_proj` into an off-screen `width`x`height`
 /// RGBA8 target using a headless (windowless) wgpu device, and reads the
@@ -2161,7 +2948,12 @@ pub fn render_headless(mesh: &Mesh, view_proj: Mat4, width: u32, height: u32) ->
 
 /// Same as [`render_headless`], but returns an error message instead of
 /// panicking if no usable wgpu adapter/device is found.
-pub fn try_render_headless(mesh: &Mesh, view_proj: Mat4, width: u32, height: u32) -> Result<RenderedImage, String> {
+pub fn try_render_headless(
+    mesh: &Mesh,
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
     pollster::block_on(render_headless_async(mesh, view_proj, width, height))
 }
 
@@ -2178,16 +2970,27 @@ async fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue), String>
         .await
         .ok_or("no suitable wgpu adapter found")?;
 
-    adapter.request_device(&wgpu::DeviceDescriptor::default(), None).await.map_err(|e| format!("failed to create wgpu device: {e}"))
+    adapter
+        .request_device(&wgpu::DeviceDescriptor::default(), None)
+        .await
+        .map_err(|e| format!("failed to create wgpu device: {e}"))
 }
 
 /// Allocates the off-screen color (`Rgba8UnormSrgb`) + depth
 /// (`Depth32Float`) render targets shared by both render paths.
-fn create_offscreen_targets(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+fn create_offscreen_targets(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let color_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("color target"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2199,7 +3002,11 @@ fn create_offscreen_targets(device: &wgpu::Device, width: u32, height: u32) -> (
 
     let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2238,12 +3045,25 @@ async fn read_back_rgba(
     });
 
     encoder.copy_texture_to_buffer(
-        wgpu::ImageCopyTexture { texture: color_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::ImageCopyTexture {
+            texture: color_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         wgpu::ImageCopyBuffer {
             buffer: &output_buffer,
-            layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(padded_bytes_per_row), rows_per_image: Some(height) },
+            layout: wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
     );
 
     queue.submit(Some(encoder.finish()));
@@ -2268,10 +3088,19 @@ async fn read_back_rgba(
     drop(data);
     output_buffer.unmap();
 
-    Ok(RenderedImage { width, height, rgba })
+    Ok(RenderedImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
-async fn render_headless_async(mesh: &Mesh, view_proj: Mat4, width: u32, height: u32) -> Result<RenderedImage, String> {
+async fn render_headless_async(
+    mesh: &Mesh,
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+) -> Result<RenderedImage, String> {
     let (device, queue) = create_headless_device().await?;
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -2300,14 +3129,21 @@ async fn render_headless_async(mesh: &Mesh, view_proj: Mat4, width: u32, height:
         entries: &[wgpu::BindGroupLayoutEntry {
             binding: 0,
             visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
             count: None,
         }],
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("bg"),
         layout: &bind_group_layout,
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buffer.as_entire_binding() }],
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }],
     });
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2324,11 +3160,19 @@ async fn render_headless_async(mesh: &Mesh, view_proj: Mat4, width: u32, height:
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("pipeline"),
         layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[Vertex::layout()] },
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[Vertex::layout()],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: "fs_main",
-            targets: &[Some(wgpu::ColorTargetState { format: color_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -2355,18 +3199,25 @@ async fn render_headless_async(mesh: &Mesh, view_proj: Mat4, width: u32, height:
         multiview: None,
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("main pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &color_view,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -2391,7 +3242,9 @@ pub fn try_render_headless_textured(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_textured_async(mesh, textures, view_proj, width, height))
+    pollster::block_on(render_headless_textured_async(
+        mesh, textures, view_proj, width, height,
+    ))
 }
 
 /// Renders a [`TexturedMesh`] (see [`build_textured_mesh`]) into an
@@ -2407,7 +3260,8 @@ pub fn render_headless_textured(
     width: u32,
     height: u32,
 ) -> RenderedImage {
-    try_render_headless_textured(mesh, textures, view_proj, width, height).expect("headless textured wgpu render failed")
+    try_render_headless_textured(mesh, textures, view_proj, width, height)
+        .expect("headless textured wgpu render failed")
 }
 
 const TEXTURED_SHADER_SRC: &str = include_str!("textured_shader.wgsl");
@@ -2440,14 +3294,22 @@ struct TexturedPipeline {
 /// same `front_face: Cw` convention already confirmed correct for
 /// `translucent_pipeline` below (Quake II BSP `surf_edges` wind clockwise
 /// when viewed from the front/`+normal` side).
-fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFormat, cull_opaque: bool) -> TexturedPipeline {
+fn build_textured_pipeline(
+    device: &wgpu::Device,
+    color_format: wgpu::TextureFormat,
+    cull_opaque: bool,
+) -> TexturedPipeline {
     let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("uniform + lightmap bgl"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             },
             wgpu::BindGroupLayoutEntry {
@@ -2525,11 +3387,19 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("textured pipeline"),
         layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[TexturedVertex::layout()] },
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[TexturedVertex::layout()],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: "fs_main",
-            targets: &[Some(wgpu::ColorTargetState { format: color_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -2554,7 +3424,11 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
     let translucent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("translucent pipeline"),
         layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[TexturedVertex::layout()] },
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[TexturedVertex::layout()],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: "fs_translucent",
@@ -2590,11 +3464,19 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
     let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("skybox pipeline"),
         layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState { module: &shader, entry_point: "vs_main", buffers: &[TexturedVertex::layout()] },
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[TexturedVertex::layout()],
+        },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: "fs_main",
-            targets: &[Some(wgpu::ColorTargetState { format: color_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -2616,7 +3498,15 @@ fn build_textured_pipeline(device: &wgpu::Device, color_format: wgpu::TextureFor
         multiview: None,
     });
 
-    TexturedPipeline { uniform_bgl, texture_bgl, sampler, lm_sampler, pipeline, translucent_pipeline, skybox_pipeline }
+    TexturedPipeline {
+        uniform_bgl,
+        texture_bgl,
+        sampler,
+        lm_sampler,
+        pipeline,
+        translucent_pipeline,
+        skybox_pipeline,
+    }
 }
 
 /// Builds 6 quads (36 vertices, 6 per face) for a unit skybox cube matching
@@ -2651,13 +3541,24 @@ fn build_skybox_vertices(half_extent: f32) -> Vec<TexturedVertex> {
         ];
         for idx in [0usize, 1, 2, 0, 2, 3] {
             let (s, t, uv) = corners[idx];
-            verts.push(TexturedVertex { position: make_pt(face, s, t), uv, lm_uv: [0.5, 0.5], lighting: 1.0 });
+            verts.push(TexturedVertex {
+                position: make_pt(face, s, t),
+                uv,
+                lm_uv: [0.5, 0.5],
+                lighting: 1.0,
+            });
         }
     }
     verts
 }
 
-fn upload_buffer<T: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &[T], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn upload_buffer<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     let bytes = bytemuck::cast_slice(data);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -2693,14 +3594,29 @@ fn make_object_bind_group_with_lm(
         tint,
         light_bias: [light_bias[0], light_bias[1], light_bias[2], 0.0],
     };
-    let buffer = upload_buffer(device, queue, "uniforms", &[uniforms], wgpu::BufferUsages::UNIFORM);
+    let buffer = upload_buffer(
+        device,
+        queue,
+        "uniforms",
+        &[uniforms],
+        wgpu::BufferUsages::UNIFORM,
+    );
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("object bg"),
         layout: &tp.uniform_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(lm_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&tp.lm_sampler) },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(lm_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&tp.lm_sampler),
+            },
         ],
     });
     (buffer, bind_group)
@@ -2713,7 +3629,19 @@ async fn render_headless_textured_async(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    render_headless_models_async(mesh, textures, &[], None, &[], &[], &[], view_proj, width, height).await
+    render_headless_models_async(
+        mesh,
+        textures,
+        &[],
+        None,
+        &[],
+        &[],
+        &[],
+        view_proj,
+        width,
+        height,
+    )
+    .await
 }
 
 /// Same as [`render_headless_models`], but returns an error message instead of
@@ -2726,7 +3654,18 @@ pub fn try_render_headless_models(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, None, &[], &[], &[], view_proj, width, height))
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        None,
+        &[],
+        &[],
+        &[],
+        view_proj,
+        width,
+        height,
+    ))
 }
 
 /// Renders the lightmapped BSP map together with any number of [`SceneModel`]
@@ -2755,7 +3694,18 @@ pub fn try_render_headless_models_with_sky(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
-    pollster::block_on(render_headless_models_async(map_mesh, map_textures, models, skybox, &[], &[], &[], view_proj, width, height))
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        &[],
+        &[],
+        &[],
+        view_proj,
+        width,
+        height,
+    ))
 }
 
 /// Renders the lightmapped BSP map, optional 6-face cubemap [`Skybox`]
@@ -2771,8 +3721,16 @@ pub fn render_headless_models_with_sky(
     width: u32,
     height: u32,
 ) -> RenderedImage {
-    try_render_headless_models_with_sky(map_mesh, map_textures, models, skybox, view_proj, width, height)
-        .expect("headless multi-model skybox scene wgpu render failed")
+    try_render_headless_models_with_sky(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        view_proj,
+        width,
+        height,
+    )
+    .expect("headless multi-model skybox scene wgpu render failed")
 }
 
 /// Same as [`render_headless_models_with_sky_and_doors`], returning an error
@@ -2845,9 +3803,21 @@ impl ParticleVertex {
             array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
-                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
-                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
-                wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 20,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         }
     }
@@ -2883,13 +3853,20 @@ pub fn default_particle_texture() -> LoadedTexture {
             rgba[off + 3] = v;
         }
     }
-    LoadedTexture { width: SIZE, height: SIZE, rgba }
+    LoadedTexture {
+        width: SIZE,
+        height: SIZE,
+        rgba,
+    }
 }
 
 /// Resolves an `.apd` sprite texture name (e.g. `"burst_03.png"`) inside
 /// `PARTICLES.dat` (case-insensitive exact match, falling back to shortest
 /// matching basename, then [`default_particle_texture`]).
-pub fn load_particle_texture(particles_archive: Option<&mut AdatArchive>, texture_name: Option<&str>) -> LoadedTexture {
+pub fn load_particle_texture(
+    particles_archive: Option<&mut AdatArchive>,
+    texture_name: Option<&str>,
+) -> LoadedTexture {
     let (Some(archive), Some(raw_name)) = (particles_archive, texture_name) else {
         return default_particle_texture();
     };
@@ -2946,7 +3923,10 @@ pub fn build_particle_batches(
     // draw first (sorted back-to-front) followed by additive glow batches.
     let mut grouped: HashMap<(bool, Option<String>), Vec<usize>> = HashMap::new();
     for (i, p) in particles.iter().enumerate() {
-        grouped.entry((p.additive, p.texture.clone())).or_default().push(i);
+        grouped
+            .entry((p.additive, p.texture.clone()))
+            .or_default()
+            .push(i);
     }
 
     let mut keys: Vec<(bool, Option<String>)> = grouped.keys().cloned().collect();
@@ -2968,7 +3948,9 @@ pub fn build_particle_batches(
 
         let texture = tex_cache
             .entry(key.1.clone())
-            .or_insert_with(|| load_particle_texture(particles_archive.as_deref_mut(), key.1.as_deref()))
+            .or_insert_with(|| {
+                load_particle_texture(particles_archive.as_deref_mut(), key.1.as_deref())
+            })
             .clone();
 
         let mut vertices = Vec::with_capacity(indices.len() * 6);
@@ -2983,7 +3965,11 @@ pub fn build_particle_batches(
                         let axis = vel.normalize();
                         let to_cam = (cam_eye - pos).normalize_or_zero();
                         let side = axis.cross(to_cam).normalize_or_zero();
-                        if side.length_squared() > 1e-4 { (side, axis) } else { (cam_right, cam_up) }
+                        if side.length_squared() > 1e-4 {
+                            (side, axis)
+                        } else {
+                            (cam_right, cam_up)
+                        }
                     } else {
                         (cam_right, cam_up)
                     }
@@ -3009,14 +3995,34 @@ pub fn build_particle_batches(
                 p.color[2].powf(2.2),
                 p.color[3],
             ];
-            let v0 = ParticleVertex { position: c0, uv: [s1, t2], color: lin };
-            let v1 = ParticleVertex { position: c1, uv: [s2, t2], color: lin };
-            let v2 = ParticleVertex { position: c2, uv: [s2, t1], color: lin };
-            let v3 = ParticleVertex { position: c3, uv: [s1, t1], color: lin };
+            let v0 = ParticleVertex {
+                position: c0,
+                uv: [s1, t2],
+                color: lin,
+            };
+            let v1 = ParticleVertex {
+                position: c1,
+                uv: [s2, t2],
+                color: lin,
+            };
+            let v2 = ParticleVertex {
+                position: c2,
+                uv: [s2, t1],
+                color: lin,
+            };
+            let v3 = ParticleVertex {
+                position: c3,
+                uv: [s1, t1],
+                color: lin,
+            };
             vertices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
         }
 
-        batches.push(ParticleBatch { vertices, texture, additive: key.0 });
+        batches.push(ParticleBatch {
+            vertices,
+            texture,
+            additive: key.0,
+        });
     }
 
     batches
@@ -3053,13 +4059,20 @@ pub fn try_render_headless_models_with_sky_doors_and_particles(
 /// Decodes a ZSoft `.pcx` image (via `anox-gfx`) into a [`LoadedTexture`],
 /// optionally making one 8-bit palette index transparent (e.g. `Some(255)` for
 /// Quake II / Anachronox bitmap font sheets and HUD icons).
-pub fn decode_pcx_texture(bytes: &[u8], transparent_key: Option<u8>) -> Result<LoadedTexture, String> {
+pub fn decode_pcx_texture(
+    bytes: &[u8],
+    transparent_key: Option<u8>,
+) -> Result<LoadedTexture, String> {
     let img = PcxImage::parse(bytes).map_err(|e| format!("PCX decode failed: {e}"))?;
     let rgba = match transparent_key {
         Some(idx) => img.to_rgba8_color_key(idx),
         None => img.to_rgba8(),
     };
-    Ok(LoadedTexture { width: img.width, height: img.height, rgba })
+    Ok(LoadedTexture {
+        width: img.width,
+        height: img.height,
+        rgba,
+    })
 }
 
 /// One screen-space 2D UI quad in pixel coordinates from top-left `(0, 0)`.
@@ -3117,7 +4130,14 @@ pub fn build_text_quads(
                     continue;
                 }
                 let uv = grid.glyph_uv(ch, inset);
-                quads.push(UiQuad { x: cx, y: cy, w: char_w, h: char_h, uv, color });
+                quads.push(UiQuad {
+                    x: cx,
+                    y: cy,
+                    w: char_w,
+                    h: char_h,
+                    uv,
+                    color,
+                });
                 let advance = match ch {
                     'i' | 'l' | 'I' | '\'' | '.' | ',' | '!' | ':' | ';' => step_x * 0.58,
                     'f' | 'j' | 'r' | 't' => step_x * 0.78,
@@ -3242,7 +4262,14 @@ pub fn try_render_headless_scene(
         tint: [1.0, 1.0, 1.0, 1.0],
         light_bias: [0.0, 0.0, 0.0],
     };
-    try_render_headless_models(map_mesh, map_textures, &[scene_model], view_proj, width, height)
+    try_render_headless_models(
+        map_mesh,
+        map_textures,
+        &[scene_model],
+        view_proj,
+        width,
+        height,
+    )
 }
 
 /// Renders the BSP map (see [`build_textured_mesh`]) and one `.md2` model
@@ -3265,8 +4292,17 @@ pub fn render_headless_scene(
     width: u32,
     height: u32,
 ) -> RenderedImage {
-    try_render_headless_scene(map_mesh, map_textures, model_mesh, model_texture, model_transform, view_proj, width, height)
-        .expect("headless scene wgpu render failed")
+    try_render_headless_scene(
+        map_mesh,
+        map_textures,
+        model_mesh,
+        model_texture,
+        model_transform,
+        view_proj,
+        width,
+        height,
+    )
+    .expect("headless scene wgpu render failed")
 }
 
 const PARTICLE_SHADER_SRC: &str = r#"
@@ -3392,9 +4428,21 @@ fn build_particle_pipelines(
     };
     ParticlePipelines {
         uniform_bgl,
-        additive: make("particle additive pipeline", additive_blend, wgpu::CompareFunction::Less),
-        alpha: make("particle alpha pipeline", wgpu::BlendState::ALPHA_BLENDING, wgpu::CompareFunction::Less),
-        ui: make("ui overlay pipeline", wgpu::BlendState::ALPHA_BLENDING, wgpu::CompareFunction::Always),
+        additive: make(
+            "particle additive pipeline",
+            additive_blend,
+            wgpu::CompareFunction::Less,
+        ),
+        alpha: make(
+            "particle alpha pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::CompareFunction::Less,
+        ),
+        ui: make(
+            "ui overlay pipeline",
+            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::CompareFunction::Always,
+        ),
     }
 }
 
@@ -3414,10 +4462,26 @@ fn ui_quads_to_ndc_vertices(quads: &[UiQuad], width: u32, height: u32) -> Vec<Pa
             q.color[2].powf(2.2),
             q.color[3],
         ];
-        let tl = ParticleVertex { position: [x0, y0, 0.0], uv: [u0, v0], color: col };
-        let tr = ParticleVertex { position: [x1, y0, 0.0], uv: [u1, v0], color: col };
-        let br = ParticleVertex { position: [x1, y1, 0.0], uv: [u1, v1], color: col };
-        let bl = ParticleVertex { position: [x0, y1, 0.0], uv: [u0, v1], color: col };
+        let tl = ParticleVertex {
+            position: [x0, y0, 0.0],
+            uv: [u0, v0],
+            color: col,
+        };
+        let tr = ParticleVertex {
+            position: [x1, y0, 0.0],
+            uv: [u1, v0],
+            color: col,
+        };
+        let br = ParticleVertex {
+            position: [x1, y1, 0.0],
+            uv: [u1, v1],
+            color: col,
+        };
+        let bl = ParticleVertex {
+            position: [x0, y1, 0.0],
+            uv: [u0, v1],
+            color: col,
+        };
         verts.extend_from_slice(&[tl, bl, br, tl, br, tr]);
     }
     verts
@@ -3440,16 +4504,34 @@ async fn render_headless_models_async(
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-    let map_vertex_buffer = upload_buffer(&device, &queue, "map vertices", &map_mesh.vertices, wgpu::BufferUsages::VERTEX);
-    let map_index_buffer = upload_buffer(&device, &queue, "map indices", &map_mesh.indices, wgpu::BufferUsages::INDEX);
+    let map_vertex_buffer = upload_buffer(
+        &device,
+        &queue,
+        "map vertices",
+        &map_mesh.vertices,
+        wgpu::BufferUsages::VERTEX,
+    );
+    let map_index_buffer = upload_buffer(
+        &device,
+        &queue,
+        "map indices",
+        &map_mesh.indices,
+        wgpu::BufferUsages::INDEX,
+    );
     // Workaround for an observed NVIDIA 535.288.01 + wgpu 0.19 headless Vulkan
     // driver quirk: when a textured pass allocates only 3 GPU buffers (vertex,
     // index, uniform) alongside the lightmap atlas, the draw pass silently
     // produces 0 fragments (Lavapipe and Intel ANV render identically with or
     // without this). A tiny 4th buffer avoids the driver bug deterministically.
-    let _nv_driver_workaround = models
-        .is_empty()
-        .then(|| upload_buffer(&device, &queue, "nv workaround", &[0u32; 4], wgpu::BufferUsages::UNIFORM));
+    let _nv_driver_workaround = models.is_empty().then(|| {
+        upload_buffer(
+            &device,
+            &queue,
+            "nv workaround",
+            &[0u32; 4],
+            wgpu::BufferUsages::UNIFORM,
+        )
+    });
 
     let tp = build_textured_pipeline(&device, color_format, false);
     // Quake II / Anachronox `qrad` lightmaps store linear radiosity values,
@@ -3457,47 +4539,129 @@ async fn render_headless_models_async(
     // `Rgba8UnormSrgb` render target then applies display gamma once to the
     // `diffuse_linear * lightmap_linear` product instead of double-darkening
     // shadows.
-    let (_map_lm_tex, map_lm_view) = upload_gpu_texture(&device, &queue, &map_mesh.lightmap, wgpu::TextureFormat::Rgba8Unorm);
-    let (_map_ub_opaque, map_bg_opaque) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
+    let (_map_lm_tex, map_lm_view) = upload_gpu_texture(
+        &device,
+        &queue,
+        &map_mesh.lightmap,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let (_map_ub_opaque, map_bg_opaque) = make_object_bind_group_with_lm(
+        &device,
+        &queue,
+        &tp,
+        view_proj,
+        [1.0, 1.0, 1.0, 1.0],
+        [0.0; 3],
+        &map_lm_view,
+    );
     // Linear-space alpha values tuned so blending into an `Rgba8UnormSrgb`
     // target matches Quake II's gamma-space `SURF_TRANS33` / `SURF_TRANS66`
     // glass translucency without washing out darker interiors behind it.
-    let (_map_ub_t33, map_bg_t33) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
-    let (_map_ub_t66, map_bg_t66) =
-        make_object_bind_group_with_lm(&device, &queue, &tp, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+    let (_map_ub_t33, map_bg_t33) = make_object_bind_group_with_lm(
+        &device,
+        &queue,
+        &tp,
+        view_proj,
+        [1.0, 1.0, 1.0, 0.14],
+        [0.0; 3],
+        &map_lm_view,
+    );
+    let (_map_ub_t66, map_bg_t66) = make_object_bind_group_with_lm(
+        &device,
+        &queue,
+        &tp,
+        view_proj,
+        [1.0, 1.0, 1.0, 0.42],
+        [0.0; 3],
+        &map_lm_view,
+    );
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
-    let all_map_groups = map_mesh.groups.iter().chain(map_mesh.doors.iter().flat_map(|d| d.groups.iter()));
+    let all_map_groups = map_mesh.groups.iter().chain(
+        map_mesh
+            .doors
+            .iter()
+            .chain(map_mesh.trains.iter())
+            .flat_map(|d| d.groups.iter()),
+    );
     for group in all_map_groups {
         if map_bind_groups.contains_key(&group.texture) {
             continue;
         }
         let bind_group = match &group.texture {
-            Some(name) => upload_texture(&device, &queue, &map_textures[name], &tp.texture_bgl, &tp.sampler),
-            None => upload_texture(&device, &queue, &white_placeholder(), &tp.texture_bgl, &tp.sampler),
+            Some(name) => upload_texture(
+                &device,
+                &queue,
+                &map_textures[name],
+                &tp.texture_bgl,
+                &tp.sampler,
+            ),
+            None => upload_texture(
+                &device,
+                &queue,
+                &white_placeholder(),
+                &tp.texture_bgl,
+                &tp.sampler,
+            ),
         };
         map_bind_groups.insert(group.texture.clone(), bind_group);
     }
 
     let door_xform_map: HashMap<usize, Mat4> = door_transforms.iter().copied().collect();
-    let mut gpu_doors = Vec::with_capacity(map_mesh.doors.len());
-    for d in &map_mesh.doors {
-        let mvp = view_proj * door_xform_map.get(&d.model_idx).copied().unwrap_or(Mat4::IDENTITY);
-        let (ub_op, bg_op) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
-        let (ub_t33, bg_t33) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
-        let (ub_t66, bg_t66) = make_object_bind_group_with_lm(&device, &queue, &tp, mvp, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+    let mut gpu_doors = Vec::with_capacity(map_mesh.doors.len() + map_mesh.trains.len());
+    for d in map_mesh.doors.iter().chain(map_mesh.trains.iter()) {
+        let mvp = view_proj
+            * door_xform_map
+                .get(&d.model_idx)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+        let (ub_op, bg_op) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            mvp,
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0; 3],
+            &map_lm_view,
+        );
+        let (ub_t33, bg_t33) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            mvp,
+            [1.0, 1.0, 1.0, 0.14],
+            [0.0; 3],
+            &map_lm_view,
+        );
+        let (ub_t66, bg_t66) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            mvp,
+            [1.0, 1.0, 1.0, 0.42],
+            [0.0; 3],
+            &map_lm_view,
+        );
         gpu_doors.push((&d.groups, ub_op, bg_op, ub_t33, bg_t33, ub_t66, bg_t66));
     }
 
-    let (_white_lm_tex, white_lm_view) =
-        upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
+    let (_white_lm_tex, white_lm_view) = upload_gpu_texture(
+        &device,
+        &queue,
+        &white_placeholder(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
 
     // Optional Pass 0 resources: 6-face cubemap skybox centered at camera eye.
     let gpu_skybox = skybox.map(|(sky, eye)| {
         let sky_verts = build_skybox_vertices(128.0);
-        let sky_vb = upload_buffer(&device, &queue, "skybox vertices", &sky_verts, wgpu::BufferUsages::VERTEX);
+        let sky_vb = upload_buffer(
+            &device,
+            &queue,
+            "skybox vertices",
+            &sky_verts,
+            wgpu::BufferUsages::VERTEX,
+        );
         let (sky_ub, sky_obj_bg) = make_object_bind_group_with_lm(
             &device,
             &queue,
@@ -3520,8 +4684,20 @@ async fn render_headless_models_async(
         if m.mesh.indices.is_empty() {
             continue;
         }
-        let vb = upload_buffer(&device, &queue, "model vertices", &m.mesh.vertices, wgpu::BufferUsages::VERTEX);
-        let ib = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
+        let vb = upload_buffer(
+            &device,
+            &queue,
+            "model vertices",
+            &m.mesh.vertices,
+            wgpu::BufferUsages::VERTEX,
+        );
+        let ib = upload_buffer(
+            &device,
+            &queue,
+            "model indices",
+            &m.mesh.indices,
+            wgpu::BufferUsages::INDEX,
+        );
         let (ub, obj_bg) = make_object_bind_group_with_lm(
             &device,
             &queue,
@@ -3541,18 +4717,36 @@ async fn render_headless_models_async(
     let gpu_overlay = if need_overlay {
         let pp = build_particle_pipelines(&device, color_format, &tp.texture_bgl);
         let vp_arr = view_proj.to_cols_array_2d();
-        let ub = upload_buffer(&device, &queue, "particle uniforms", &[vp_arr], wgpu::BufferUsages::UNIFORM);
+        let ub = upload_buffer(
+            &device,
+            &queue,
+            "particle uniforms",
+            &[vp_arr],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("particle uniform bg"),
             layout: &pp.uniform_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ub.as_entire_binding(),
+            }],
         });
         let id_arr = Mat4::IDENTITY.to_cols_array_2d();
-        let ui_ub = upload_buffer(&device, &queue, "ui uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let ui_ub = upload_buffer(
+            &device,
+            &queue,
+            "ui uniforms",
+            &[id_arr],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let ui_u_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui uniform bg"),
             layout: &pp.uniform_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ui_ub.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ui_ub.as_entire_binding(),
+            }],
         });
 
         let mut p_batches = Vec::with_capacity(particles.len());
@@ -3560,8 +4754,15 @@ async fn render_headless_models_async(
             if b.vertices.is_empty() {
                 continue;
             }
-            let vb = upload_buffer(&device, &queue, "particle vertices", &b.vertices, wgpu::BufferUsages::VERTEX);
-            let tex_bg = upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
+            let vb = upload_buffer(
+                &device,
+                &queue,
+                "particle vertices",
+                &b.vertices,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let tex_bg =
+                upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
             p_batches.push((vb, tex_bg, b.vertices.len() as u32, b.additive));
         }
 
@@ -3571,8 +4772,15 @@ async fn render_headless_models_async(
                 continue;
             }
             let verts = ui_quads_to_ndc_vertices(&b.quads, width, height);
-            let vb = upload_buffer(&device, &queue, "ui vertices", &verts, wgpu::BufferUsages::VERTEX);
-            let tex_bg = upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
+            let vb = upload_buffer(
+                &device,
+                &queue,
+                "ui vertices",
+                &verts,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let tex_bg =
+                upload_texture(&device, &queue, &b.texture, &tp.texture_bgl, &tp.lm_sampler);
             u_batches.push((vb, tex_bg, verts.len() as u32));
         }
         Some((pp, ub, u_bg, ui_ub, ui_u_bg, p_batches, u_batches))
@@ -3580,18 +4788,25 @@ async fn render_headless_models_async(
         None
     };
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene main pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &color_view,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -3620,7 +4835,11 @@ async fn render_headless_models_async(
                 continue;
             }
             pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
-            pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+            pass.draw_indexed(
+                group.index_start..group.index_start + group.index_count,
+                0,
+                0..1,
+            );
         }
         // Pass 1b: opaque animated door submodels (sharing map vertex/index/lightmap buffers).
         for (dgroups, _ub_op, bg_op, _, _, _, _) in &gpu_doors {
@@ -3630,7 +4849,11 @@ async fn render_headless_models_async(
                     continue;
                 }
                 pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
-                pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    group.index_start..group.index_start + group.index_count,
+                    0,
+                    0..1,
+                );
             }
         }
 
@@ -3646,7 +4869,11 @@ async fn render_headless_models_async(
         // Pass 3: translucent world & door faces (SURF_TRANS33 / SURF_TRANS66) blended
         // over opaque world + models without writing depth.
         let any_translucent = map_mesh.groups.iter().any(|g| g.alpha < 1.0)
-            || map_mesh.doors.iter().any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
+            || map_mesh
+                .doors
+                .iter()
+                .chain(map_mesh.trains.iter())
+                .any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
         if any_translucent {
             pass.set_pipeline(&tp.translucent_pipeline);
             pass.set_vertex_buffer(0, map_vertex_buffer.slice(..));
@@ -3655,10 +4882,18 @@ async fn render_headless_models_async(
                 if group.alpha >= 1.0 {
                     continue;
                 }
-                let bg = if group.alpha < 0.5 { &map_bg_t33 } else { &map_bg_t66 };
+                let bg = if group.alpha < 0.5 {
+                    &map_bg_t33
+                } else {
+                    &map_bg_t66
+                };
                 pass.set_bind_group(0, bg, &[]);
                 pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
-                pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    group.index_start..group.index_start + group.index_count,
+                    0,
+                    0..1,
+                );
             }
             for (dgroups, _, _, _ub_t33, bg_t33, _ub_t66, bg_t66) in &gpu_doors {
                 for group in *dgroups {
@@ -3668,7 +4903,11 @@ async fn render_headless_models_async(
                     let bg = if group.alpha < 0.5 { bg_t33 } else { bg_t66 };
                     pass.set_bind_group(0, bg, &[]);
                     pass.set_bind_group(1, &map_bind_groups[&group.texture], &[]);
-                    pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                    pass.draw_indexed(
+                        group.index_start..group.index_start + group.index_count,
+                        0,
+                        0..1,
+                    );
                 }
             }
         }
@@ -3745,7 +4984,11 @@ struct LiveModel {
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("live depth"),
-        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -3756,7 +4999,13 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
     depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn write_object_uniforms(queue: &wgpu::Queue, buffer: &wgpu::Buffer, view_proj: Mat4, tint: [f32; 4], light_bias: [f32; 3]) {
+fn write_object_uniforms(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    view_proj: Mat4,
+    tint: [f32; 4],
+    light_bias: [f32; 3],
+) {
     let uniforms = ObjectUniforms {
         view_proj: view_proj.to_cols_array_2d(),
         tint,
@@ -3839,7 +5088,12 @@ impl LiveRenderer {
             .map_err(|e| format!("failed to create wgpu device: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
-        let color_format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+        let color_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
@@ -3855,40 +5109,122 @@ impl LiveRenderer {
         let depth_view = create_depth_view(&device, config.width, config.height);
         let tp = build_textured_pipeline(&device, color_format, true);
 
-        let map_vertex_buffer = upload_buffer(&device, &queue, "map vertices", &map_mesh.vertices, wgpu::BufferUsages::VERTEX);
-        let map_index_buffer = upload_buffer(&device, &queue, "map indices", &map_mesh.indices, wgpu::BufferUsages::INDEX);
-        let (_map_lm_tex, map_lm_view) = upload_gpu_texture(&device, &queue, &map_mesh.lightmap, wgpu::TextureFormat::Rgba8Unorm);
-        let (_white_lm_tex, white_lm_view) = upload_gpu_texture(&device, &queue, &white_placeholder(), wgpu::TextureFormat::Rgba8Unorm);
+        let map_vertex_buffer = upload_buffer(
+            &device,
+            &queue,
+            "map vertices",
+            &map_mesh.vertices,
+            wgpu::BufferUsages::VERTEX,
+        );
+        let map_index_buffer = upload_buffer(
+            &device,
+            &queue,
+            "map indices",
+            &map_mesh.indices,
+            wgpu::BufferUsages::INDEX,
+        );
+        let (_map_lm_tex, map_lm_view) = upload_gpu_texture(
+            &device,
+            &queue,
+            &map_mesh.lightmap,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let (_white_lm_tex, white_lm_view) = upload_gpu_texture(
+            &device,
+            &queue,
+            &white_placeholder(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
 
         let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
-        let all_map_groups = map_mesh.groups.iter().chain(map_mesh.doors.iter().flat_map(|d| d.groups.iter()));
+        let all_map_groups = map_mesh.groups.iter().chain(
+            map_mesh
+                .doors
+                .iter()
+                .chain(map_mesh.trains.iter())
+                .flat_map(|d| d.groups.iter()),
+        );
         for group in all_map_groups {
             if map_bind_groups.contains_key(&group.texture) {
                 continue;
             }
             let bg = match &group.texture {
-                Some(name) => upload_texture(&device, &queue, &map_textures[name], &tp.texture_bgl, &tp.sampler),
-                None => upload_texture(&device, &queue, &white_placeholder(), &tp.texture_bgl, &tp.sampler),
+                Some(name) => upload_texture(
+                    &device,
+                    &queue,
+                    &map_textures[name],
+                    &tp.texture_bgl,
+                    &tp.sampler,
+                ),
+                None => upload_texture(
+                    &device,
+                    &queue,
+                    &white_placeholder(),
+                    &tp.texture_bgl,
+                    &tp.sampler,
+                ),
             };
             map_bind_groups.insert(group.texture.clone(), bg);
         }
 
         let identity = Mat4::IDENTITY; // overwritten with the real view-proj on the first `render` call
-        let (map_uniform_buffer, map_bg_opaque) =
-            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
-        let (map_uniform_t33, map_bg_t33) =
-            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
-        let (map_uniform_t66, map_bg_t66) =
-            make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+        let (map_uniform_buffer, map_bg_opaque) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            identity,
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0; 3],
+            &map_lm_view,
+        );
+        let (map_uniform_t33, map_bg_t33) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            identity,
+            [1.0, 1.0, 1.0, 0.14],
+            [0.0; 3],
+            &map_lm_view,
+        );
+        let (map_uniform_t66, map_bg_t66) = make_object_bind_group_with_lm(
+            &device,
+            &queue,
+            &tp,
+            identity,
+            [1.0, 1.0, 1.0, 0.42],
+            [0.0; 3],
+            &map_lm_view,
+        );
 
-        let mut doors_gpu = Vec::with_capacity(map_mesh.doors.len());
-        for d in &map_mesh.doors {
-            let (uniform_opaque, bg_opaque) =
-                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &map_lm_view);
-            let (uniform_t33, bg_t33) =
-                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.14], [0.0; 3], &map_lm_view);
-            let (uniform_t66, bg_t66) =
-                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 0.42], [0.0; 3], &map_lm_view);
+        let mut doors_gpu = Vec::with_capacity(map_mesh.doors.len() + map_mesh.trains.len());
+        for d in map_mesh.doors.iter().chain(map_mesh.trains.iter()) {
+            let (uniform_opaque, bg_opaque) = make_object_bind_group_with_lm(
+                &device,
+                &queue,
+                &tp,
+                identity,
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0; 3],
+                &map_lm_view,
+            );
+            let (uniform_t33, bg_t33) = make_object_bind_group_with_lm(
+                &device,
+                &queue,
+                &tp,
+                identity,
+                [1.0, 1.0, 1.0, 0.14],
+                [0.0; 3],
+                &map_lm_view,
+            );
+            let (uniform_t66, bg_t66) = make_object_bind_group_with_lm(
+                &device,
+                &queue,
+                &tp,
+                identity,
+                [1.0, 1.0, 1.0, 0.42],
+                [0.0; 3],
+                &map_lm_view,
+            );
             doors_gpu.push(LiveDoor {
                 model_idx: d.model_idx,
                 groups: d.groups.clone(),
@@ -3903,12 +5239,33 @@ impl LiveRenderer {
 
         let skybox_gpu = skybox.map(|sky| {
             let sky_verts = build_skybox_vertices(128.0);
-            let vertex_buffer = upload_buffer(&device, &queue, "skybox vertices", &sky_verts, wgpu::BufferUsages::VERTEX);
-            let (uniform_buffer, obj_bind_group) =
-                make_object_bind_group_with_lm(&device, &queue, &tp, identity, [1.0, 1.0, 1.0, 1.0], [0.0; 3], &white_lm_view);
-            let face_bind_groups =
-                sky.faces.iter().map(|f| upload_texture(&device, &queue, f, &tp.texture_bgl, &tp.lm_sampler)).collect();
-            LiveSkybox { vertex_buffer, uniform_buffer, obj_bind_group, face_bind_groups }
+            let vertex_buffer = upload_buffer(
+                &device,
+                &queue,
+                "skybox vertices",
+                &sky_verts,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let (uniform_buffer, obj_bind_group) = make_object_bind_group_with_lm(
+                &device,
+                &queue,
+                &tp,
+                identity,
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0; 3],
+                &white_lm_view,
+            );
+            let face_bind_groups = sky
+                .faces
+                .iter()
+                .map(|f| upload_texture(&device, &queue, f, &tp.texture_bgl, &tp.lm_sampler))
+                .collect();
+            LiveSkybox {
+                vertex_buffer,
+                uniform_buffer,
+                obj_bind_group,
+                face_bind_groups,
+            }
         });
 
         let mut models_gpu = Vec::with_capacity(models.len());
@@ -3923,10 +5280,24 @@ impl LiveRenderer {
                 &m.mesh.vertices,
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             );
-            let index_buffer = upload_buffer(&device, &queue, "model indices", &m.mesh.indices, wgpu::BufferUsages::INDEX);
-            let (uniform_buffer, obj_bind_group) =
-                make_object_bind_group_with_lm(&device, &queue, &tp, identity, m.tint, m.light_bias, &white_lm_view);
-            let texture_bind_group = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
+            let index_buffer = upload_buffer(
+                &device,
+                &queue,
+                "model indices",
+                &m.mesh.indices,
+                wgpu::BufferUsages::INDEX,
+            );
+            let (uniform_buffer, obj_bind_group) = make_object_bind_group_with_lm(
+                &device,
+                &queue,
+                &tp,
+                identity,
+                m.tint,
+                m.light_bias,
+                &white_lm_view,
+            );
+            let texture_bind_group =
+                upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
             models_gpu.push(LiveModel {
                 source_index,
                 vertex_buffer,
@@ -3943,17 +5314,35 @@ impl LiveRenderer {
 
         let overlay_pipelines = build_particle_pipelines(&device, color_format, &tp.texture_bgl);
         let id_arr = Mat4::IDENTITY.to_cols_array_2d();
-        let particle_uniform_buffer = upload_buffer(&device, &queue, "live particle uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let particle_uniform_buffer = upload_buffer(
+            &device,
+            &queue,
+            "live particle uniforms",
+            &[id_arr],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let particle_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("live particle uniform bg"),
             layout: &overlay_pipelines.uniform_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: particle_uniform_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: particle_uniform_buffer.as_entire_binding(),
+            }],
         });
-        let ui_uniform_buffer = upload_buffer(&device, &queue, "live ui uniforms", &[id_arr], wgpu::BufferUsages::UNIFORM);
+        let ui_uniform_buffer = upload_buffer(
+            &device,
+            &queue,
+            "live ui uniforms",
+            &[id_arr],
+            wgpu::BufferUsages::UNIFORM,
+        );
         let ui_uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("live ui uniform bg"),
             layout: &overlay_pipelines.uniform_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ui_uniform_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ui_uniform_buffer.as_entire_binding(),
+            }],
         });
 
         Ok(Self {
@@ -3969,7 +5358,12 @@ impl LiveRenderer {
             map_groups: map_mesh
                 .groups
                 .iter()
-                .map(|g| DrawGroup { texture: g.texture.clone(), alpha: g.alpha, index_start: g.index_start, index_count: g.index_count })
+                .map(|g| DrawGroup {
+                    texture: g.texture.clone(),
+                    alpha: g.alpha,
+                    index_start: g.index_start,
+                    index_count: g.index_count,
+                })
                 .collect(),
             face_ranges: map_mesh.face_ranges.clone(),
             map_uniform_buffer,
@@ -4022,8 +5416,20 @@ impl LiveRenderer {
                 continue;
             }
             let verts = ui_quads_to_ndc_vertices(&b.quads, self.config.width, self.config.height);
-            let vb = upload_buffer(&self.device, &self.queue, "live ui vertices", &verts, wgpu::BufferUsages::VERTEX);
-            let tex_bg = upload_texture(&self.device, &self.queue, &b.texture, &self.tp.texture_bgl, &self.tp.lm_sampler);
+            let vb = upload_buffer(
+                &self.device,
+                &self.queue,
+                "live ui vertices",
+                &verts,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let tex_bg = upload_texture(
+                &self.device,
+                &self.queue,
+                &b.texture,
+                &self.tp.texture_bgl,
+                &self.tp.lm_sampler,
+            );
             self.ui_gpu.push((vb, tex_bg, verts.len() as u32));
         }
     }
@@ -4037,9 +5443,22 @@ impl LiveRenderer {
             if b.vertices.is_empty() {
                 continue;
             }
-            let vb = upload_buffer(&self.device, &self.queue, "live particle vertices", &b.vertices, wgpu::BufferUsages::VERTEX);
-            let tex_bg = upload_texture(&self.device, &self.queue, &b.texture, &self.tp.texture_bgl, &self.tp.lm_sampler);
-            self.particles_gpu.push((vb, tex_bg, b.vertices.len() as u32, b.additive));
+            let vb = upload_buffer(
+                &self.device,
+                &self.queue,
+                "live particle vertices",
+                &b.vertices,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let tex_bg = upload_texture(
+                &self.device,
+                &self.queue,
+                &b.texture,
+                &self.tp.texture_bgl,
+                &self.tp.lm_sampler,
+            );
+            self.particles_gpu
+                .push((vb, tex_bg, b.vertices.len() as u32, b.additive));
         }
     }
 
@@ -4070,7 +5489,8 @@ impl LiveRenderer {
     pub fn update_model_vertices(&self, source_index: usize, vertices: &[TexturedVertex]) {
         for m in &self.models_gpu {
             if m.source_index == source_index {
-                self.queue.write_buffer(&m.vertex_buffer, 0, bytemuck::cast_slice(vertices));
+                self.queue
+                    .write_buffer(&m.vertex_buffer, 0, bytemuck::cast_slice(vertices));
             }
         }
     }
@@ -4084,7 +5504,12 @@ impl LiveRenderer {
     /// decode, or a mesh with no `face_ranges` at all). Returns the
     /// number of static-world draw calls actually issued, for an on-screen
     /// or logged visible/total-faces counter.
-    pub fn render(&mut self, view_proj: Mat4, eye: Vec3, visible_faces: Option<&HashSet<usize>>) -> Result<usize, wgpu::SurfaceError> {
+    pub fn render(
+        &mut self,
+        view_proj: Mat4,
+        eye: Vec3,
+        visible_faces: Option<&HashSet<usize>>,
+    ) -> Result<usize, wgpu::SurfaceError> {
         self.render_with_doors(view_proj, eye, visible_faces, &[])
     }
 
@@ -4099,34 +5524,92 @@ impl LiveRenderer {
         door_transforms: &[(usize, Mat4)],
     ) -> Result<usize, wgpu::SurfaceError> {
         let frame = self.surface.get_current_texture()?;
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
-        write_object_uniforms(&self.queue, &self.map_uniform_buffer, view_proj, [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
-        write_object_uniforms(&self.queue, &self.map_uniform_t33, view_proj, [1.0, 1.0, 1.0, 0.14], [0.0; 3]);
-        write_object_uniforms(&self.queue, &self.map_uniform_t66, view_proj, [1.0, 1.0, 1.0, 0.42], [0.0; 3]);
+        write_object_uniforms(
+            &self.queue,
+            &self.map_uniform_buffer,
+            view_proj,
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0; 3],
+        );
+        write_object_uniforms(
+            &self.queue,
+            &self.map_uniform_t33,
+            view_proj,
+            [1.0, 1.0, 1.0, 0.14],
+            [0.0; 3],
+        );
+        write_object_uniforms(
+            &self.queue,
+            &self.map_uniform_t66,
+            view_proj,
+            [1.0, 1.0, 1.0, 0.42],
+            [0.0; 3],
+        );
         if let Some(sky) = &self.skybox_gpu {
-            write_object_uniforms(&self.queue, &sky.uniform_buffer, view_proj * Mat4::from_translation(eye), [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
+            write_object_uniforms(
+                &self.queue,
+                &sky.uniform_buffer,
+                view_proj * Mat4::from_translation(eye),
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0; 3],
+            );
         }
         let door_xform_map: HashMap<usize, Mat4> = door_transforms.iter().copied().collect();
         for d in &self.doors_gpu {
-            let mvp = view_proj * door_xform_map.get(&d.model_idx).copied().unwrap_or(Mat4::IDENTITY);
-            write_object_uniforms(&self.queue, &d.uniform_opaque, mvp, [1.0, 1.0, 1.0, 1.0], [0.0; 3]);
-            write_object_uniforms(&self.queue, &d.uniform_t33, mvp, [1.0, 1.0, 1.0, 0.14], [0.0; 3]);
-            write_object_uniforms(&self.queue, &d.uniform_t66, mvp, [1.0, 1.0, 1.0, 0.42], [0.0; 3]);
+            let mvp = view_proj
+                * door_xform_map
+                    .get(&d.model_idx)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+            write_object_uniforms(
+                &self.queue,
+                &d.uniform_opaque,
+                mvp,
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0; 3],
+            );
+            write_object_uniforms(
+                &self.queue,
+                &d.uniform_t33,
+                mvp,
+                [1.0, 1.0, 1.0, 0.14],
+                [0.0; 3],
+            );
+            write_object_uniforms(
+                &self.queue,
+                &d.uniform_t66,
+                mvp,
+                [1.0, 1.0, 1.0, 0.42],
+                [0.0; 3],
+            );
         }
         for m in &self.models_gpu {
-            write_object_uniforms(&self.queue, &m.uniform_buffer, view_proj * m.transform, m.tint, m.light_bias);
+            write_object_uniforms(
+                &self.queue,
+                &m.uniform_buffer,
+                view_proj * m.transform,
+                m.tint,
+                m.light_bias,
+            );
         }
         if !self.particles_gpu.is_empty() {
-            self.queue.write_buffer(&self.particle_uniform_buffer, 0, bytemuck::cast_slice(&[view_proj.to_cols_array_2d()]));
+            self.queue.write_buffer(
+                &self.particle_uniform_buffer,
+                0,
+                bytemuck::cast_slice(&[view_proj.to_cols_array_2d()]),
+            );
         }
 
         let mut drawn = 0usize;
         let draw_group_faces = |pass: &mut wgpu::RenderPass,
-                                 group: &DrawGroup,
-                                 face_ranges: &[(usize, u32, u32)],
-                                 visible: Option<&HashSet<usize>>,
-                                 drawn: &mut usize| {
+                                group: &DrawGroup,
+                                face_ranges: &[(usize, u32, u32)],
+                                visible: Option<&HashSet<usize>>,
+                                drawn: &mut usize| {
             let group_range = group.index_start..group.index_start + group.index_count;
             match visible {
                 None => {
@@ -4135,7 +5618,10 @@ impl LiveRenderer {
                 }
                 Some(visible) => {
                     for &(face_index, start, count) in face_ranges {
-                        if start < group_range.start || start >= group_range.end || !visible.contains(&face_index) {
+                        if start < group_range.start
+                            || start >= group_range.end
+                            || !visible.contains(&face_index)
+                        {
                             continue;
                         }
                         pass.draw_indexed(start..start + count, 0, 0..1);
@@ -4145,18 +5631,26 @@ impl LiveRenderer {
             }
         };
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("live frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BACKGROUND), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -4183,7 +5677,13 @@ impl LiveRenderer {
                     continue;
                 }
                 pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
-                draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
+                draw_group_faces(
+                    &mut pass,
+                    group,
+                    &self.face_ranges,
+                    visible_faces,
+                    &mut drawn,
+                );
             }
             for d in &self.doors_gpu {
                 pass.set_bind_group(0, &d.bg_opaque, &[]);
@@ -4192,7 +5692,11 @@ impl LiveRenderer {
                         continue;
                     }
                     pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
-                    pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                    pass.draw_indexed(
+                        group.index_start..group.index_start + group.index_count,
+                        0,
+                        0..1,
+                    );
                     drawn += 1;
                 }
             }
@@ -4206,7 +5710,10 @@ impl LiveRenderer {
             }
 
             let any_translucent = self.map_groups.iter().any(|g| g.alpha < 1.0)
-                || self.doors_gpu.iter().any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
+                || self
+                    .doors_gpu
+                    .iter()
+                    .any(|d| d.groups.iter().any(|g| g.alpha < 1.0));
             if any_translucent {
                 pass.set_pipeline(&self.tp.translucent_pipeline);
                 pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
@@ -4215,20 +5722,38 @@ impl LiveRenderer {
                     if group.alpha >= 1.0 {
                         continue;
                     }
-                    let bg = if group.alpha < 0.5 { &self.map_bg_t33 } else { &self.map_bg_t66 };
+                    let bg = if group.alpha < 0.5 {
+                        &self.map_bg_t33
+                    } else {
+                        &self.map_bg_t66
+                    };
                     pass.set_bind_group(0, bg, &[]);
                     pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
-                    draw_group_faces(&mut pass, group, &self.face_ranges, visible_faces, &mut drawn);
+                    draw_group_faces(
+                        &mut pass,
+                        group,
+                        &self.face_ranges,
+                        visible_faces,
+                        &mut drawn,
+                    );
                 }
                 for d in &self.doors_gpu {
                     for group in &d.groups {
                         if group.alpha >= 1.0 {
                             continue;
                         }
-                        let bg = if group.alpha < 0.5 { &d.bg_t33 } else { &d.bg_t66 };
+                        let bg = if group.alpha < 0.5 {
+                            &d.bg_t33
+                        } else {
+                            &d.bg_t66
+                        };
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_bind_group(1, &self.map_bind_groups[&group.texture], &[]);
-                        pass.draw_indexed(group.index_start..group.index_start + group.index_count, 0, 0..1);
+                        pass.draw_indexed(
+                            group.index_start..group.index_start + group.index_count,
+                            0,
+                            0..1,
+                        );
                         drawn += 1;
                     }
                 }
@@ -4237,7 +5762,11 @@ impl LiveRenderer {
             if !self.particles_gpu.is_empty() {
                 pass.set_bind_group(0, &self.particle_uniform_bg, &[]);
                 for (vb, tex_bg, vert_count, is_additive) in &self.particles_gpu {
-                    pass.set_pipeline(if *is_additive { &self.overlay_pipelines.additive } else { &self.overlay_pipelines.alpha });
+                    pass.set_pipeline(if *is_additive {
+                        &self.overlay_pipelines.additive
+                    } else {
+                        &self.overlay_pipelines.alpha
+                    });
                     pass.set_bind_group(1, tex_bg, &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.draw(0..*vert_count, 0..1);

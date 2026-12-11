@@ -340,7 +340,7 @@ fn main() {
                     };
                     groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
                 }
-                (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new() }, tex_map)
+                (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new(), trains: Vec::new() }, tex_map)
             }
         } else if model_name.to_lowercase().ends_with(".mda") {
             let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).ok();
@@ -376,6 +376,7 @@ fn main() {
                     lightmap: LoadedTexture::white_1x1(),
                     face_ranges: Vec::new(),
                     doors: Vec::new(),
+                    trains: Vec::new(),
                 },
                 textures,
             )
@@ -406,6 +407,7 @@ fn main() {
                     lightmap: LoadedTexture::white_1x1(),
                     face_ranges: Vec::new(),
                     doors: Vec::new(),
+                    trains: Vec::new(),
                 },
                 textures,
             )

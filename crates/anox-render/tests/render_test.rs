@@ -7,13 +7,14 @@ use anox_ctc::CtcModel;
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_render::{
-    bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_particle_batches, build_text_quads,
-    build_textured_mesh, camera_view_proj, decode_texture, entity_transform, try_render_headless,
-    try_render_headless_models, try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors,
+    bounding_box, build_ctc_textured_mesh, build_mesh, build_model_mesh, build_particle_batches,
+    build_text_quads, build_textured_mesh, camera_view_proj, decode_texture, entity_transform,
+    fire_door_target, try_render_headless, try_render_headless_models,
+    try_render_headless_models_with_sky, try_render_headless_models_with_sky_and_doors,
     try_render_headless_models_with_sky_doors_and_particles,
     try_render_headless_models_with_sky_doors_particles_and_ui, try_render_headless_scene,
-    try_render_headless_textured, update_doors, fire_door_target, DoorKind, DoorMesh, DoorPhase, DoorState, DrawGroup, LoadedTexture,
-    SceneModel, Skybox, TexturedMesh, TexturedVertex, UiBatch, UiQuad,
+    try_render_headless_textured, update_doors, DoorKind, DoorMesh, DoorPhase, DoorState,
+    DrawGroup, LoadedTexture, SceneModel, Skybox, TexturedMesh, TexturedVertex, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -85,10 +86,17 @@ fn zordos_renders_non_background_pixels() {
     let mesh = build_mesh(&bsp);
     assert!(!mesh.vertices.is_empty(), "mesh has no vertices");
     assert!(!mesh.indices.is_empty(), "mesh has no indices");
-    assert_eq!(mesh.indices.len() % 3, 0, "index count isn't a whole number of triangles");
+    assert_eq!(
+        mesh.indices.len() % 3,
+        0,
+        "index count isn't a whole number of triangles"
+    );
 
     let (min, max) = bounding_box(&bsp);
-    assert!(min.x < max.x && min.y < max.y && min.z < max.z, "degenerate bounding box: {min:?} .. {max:?}");
+    assert!(
+        min.x < max.x && min.y < max.y && min.z < max.z,
+        "degenerate bounding box: {min:?} .. {max:?}"
+    );
 
     let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
     let image = match try_render_headless(&mesh, view_proj, 320, 180) {
@@ -101,8 +109,14 @@ fn zordos_renders_non_background_pixels() {
 
     let bg = image.background_sample();
     let frac = image.non_background_fraction(bg);
-    assert!(frac > 0.02, "expected a meaningful fraction of non-background pixels, got {frac:.4}");
-    assert!(frac < 0.95, "expected most of the frame to still be background, got {frac:.4}");
+    assert!(
+        frac > 0.02,
+        "expected a meaningful fraction of non-background pixels, got {frac:.4}"
+    );
+    assert!(
+        frac < 0.95,
+        "expected most of the frame to still be background, got {frac:.4}"
+    );
 }
 
 /// Counts distinct quantized (4-bits-per-channel) non-background colors -
@@ -138,16 +152,32 @@ fn zordos_textured_has_more_color_variety_than_flat_shaded() {
     let flat_variety = distinct_quantized_colors(&flat_image.rgba, flat_image.background_sample());
 
     let textures = zordos_texture_fixtures();
-    assert_eq!(textures.len(), 30, "expected all 30 zordos.bsp texture fixtures to be present and decodable");
+    assert_eq!(
+        textures.len(),
+        30,
+        "expected all 30 zordos.bsp texture fixtures to be present and decodable"
+    );
 
     let textured_mesh = build_textured_mesh(&bsp, &textures);
-    assert!(!textured_mesh.groups.is_empty(), "expected at least one draw group");
-    let real_tex_groups = textured_mesh.groups.iter().filter(|g| g.texture.is_some()).count();
-    assert!(real_tex_groups > 0, "expected at least one face to use a real resolved texture");
+    assert!(
+        !textured_mesh.groups.is_empty(),
+        "expected at least one draw group"
+    );
+    let real_tex_groups = textured_mesh
+        .groups
+        .iter()
+        .filter(|g| g.texture.is_some())
+        .count();
+    assert!(
+        real_tex_groups > 0,
+        "expected at least one face to use a real resolved texture"
+    );
 
-    let textured_image = try_render_headless_textured(&textured_mesh, &textures, view_proj, 320, 180)
-        .expect("textured render should succeed if the flat one just did, same GPU/device");
-    let textured_variety = distinct_quantized_colors(&textured_image.rgba, textured_image.background_sample());
+    let textured_image =
+        try_render_headless_textured(&textured_mesh, &textures, view_proj, 320, 180)
+            .expect("textured render should succeed if the flat one just did, same GPU/device");
+    let textured_variety =
+        distinct_quantized_colors(&textured_image.rgba, textured_image.background_sample());
 
     assert!(
         textured_variety > flat_variety * 2,
@@ -160,17 +190,25 @@ fn zordos_textured_has_more_color_variety_than_flat_shaded() {
 /// cheap "did placing the model actually change anything on screen"
 /// signal used below, without needing a pixel-perfect golden image.
 fn differing_pixel_count(a: &[u8], b: &[u8]) -> usize {
-    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x, y)| x != y).count()
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(x, y)| x != y)
+        .count()
 }
 
 #[test]
 fn model_placed_in_scene_changes_the_rendered_frame() {
     let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/models");
     let Ok(model_bytes) = std::fs::read(models_dir.join("health_box.md2")) else {
-        eprintln!("skipping: model fixtures not populated in this checkout (gitignored, real game data)");
+        eprintln!(
+            "skipping: model fixtures not populated in this checkout (gitignored, real game data)"
+        );
         return;
     };
-    let skin_bytes = std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
+    let skin_bytes =
+        std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
     let skin = decode_texture(&skin_bytes, image::ImageFormat::Tga).expect("decode healthbox.tga");
 
     let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
@@ -179,20 +217,28 @@ fn model_placed_in_scene_changes_the_rendered_frame() {
     let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
 
     let textures = zordos_texture_fixtures();
-    assert_eq!(textures.len(), 30, "expected all 30 zordos.bsp texture fixtures to be present and decodable");
+    assert_eq!(
+        textures.len(),
+        30,
+        "expected all 30 zordos.bsp texture fixtures to be present and decodable"
+    );
     let map_mesh = build_textured_mesh(&bsp, &textures);
 
-    let map_only_image = match try_render_headless_textured(&map_mesh, &textures, view_proj, 320, 180) {
-        Ok(image) => image,
-        Err(e) => {
-            eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
-            return;
-        }
-    };
+    let map_only_image =
+        match try_render_headless_textured(&map_mesh, &textures, view_proj, 320, 180) {
+            Ok(image) => image,
+            Err(e) => {
+                eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
+                return;
+            }
+        };
 
     let model = Md2Model::parse(&model_bytes).expect("parse health_box.md2");
     let model_mesh = build_model_mesh(&model, 0);
-    assert!(!model_mesh.vertices.is_empty(), "model mesh has no vertices");
+    assert!(
+        !model_mesh.vertices.is_empty(),
+        "model mesh has no vertices"
+    );
 
     // Deliberately NOT the real `info_player_start` origin here (unlike
     // the demo example): that real spawn point turns out to sit in a
@@ -212,8 +258,17 @@ fn model_placed_in_scene_changes_the_rendered_frame() {
     let synthetic_position = center + dir * size * 0.8;
     let model_transform = Mat4::from_translation(synthetic_position);
 
-    let scene_image = try_render_headless_scene(&map_mesh, &textures, &model_mesh, &skin, model_transform, view_proj, 320, 180)
-        .expect("scene render should succeed if the map-only one just did, same GPU/device");
+    let scene_image = try_render_headless_scene(
+        &map_mesh,
+        &textures,
+        &model_mesh,
+        &skin,
+        model_transform,
+        view_proj,
+        320,
+        180,
+    )
+    .expect("scene render should succeed if the map-only one just did, same GPU/device");
 
     let changed = differing_pixel_count(&map_only_image.rgba, &scene_image.rgba);
     assert!(
@@ -258,7 +313,10 @@ fn zordos_lightmap_atlas_is_packed_and_excludes_trigger_faces() {
         .0
         .iter()
         .any(|px| px[0] != px[1] || px[1] != px[2]);
-    assert!(has_colored_luxel, "expected colored RGB luxels in zordos lightmap atlas");
+    assert!(
+        has_colored_luxel,
+        "expected colored RGB luxels in zordos lightmap atlas"
+    );
 }
 
 #[test]
@@ -268,7 +326,8 @@ fn multi_model_scene_renders_multiple_instances_with_tint() {
         eprintln!("skipping: model fixtures not populated in this checkout");
         return;
     };
-    let skin_bytes = std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
+    let skin_bytes =
+        std::fs::read(models_dir.join("healthbox.tga")).expect("read healthbox.tga fixture");
     let skin = decode_texture(&skin_bytes, image::ImageFormat::Tga).expect("decode healthbox.tga");
 
     let raw = std::fs::read(fixture_path()).expect("read zordos.bsp fixture");
@@ -322,7 +381,8 @@ fn multi_model_scene_renders_multiple_instances_with_tint() {
 
 #[test]
 fn ctc_character_renders_non_background_pixels() {
-    let ctc_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-ctc/tests/fixtures/stiletto.ctc");
+    let ctc_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-ctc/tests/fixtures/stiletto.ctc");
     let Ok(bytes) = std::fs::read(&ctc_path) else {
         eprintln!("skipping: stiletto.ctc fixture not present in this checkout");
         return;
@@ -333,7 +393,11 @@ fn ctc_character_renders_non_background_pixels() {
         (1usize, LoadedTexture::white_1x1()),
     ]);
     let (mesh, textures) = build_ctc_textured_mesh(&model, &skins);
-    assert_eq!(mesh.groups.len(), 2, "expected 2 skin draw groups for stiletto.ctc");
+    assert_eq!(
+        mesh.groups.len(),
+        2,
+        "expected 2 skin draw groups for stiletto.ctc"
+    );
     assert_eq!(mesh.indices.len(), 674 * 3);
 
     let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -351,7 +415,10 @@ fn ctc_character_renders_non_background_pixels() {
         }
     };
     let frac = image.non_background_fraction(image.background_sample());
-    assert!(frac > 0.01 && frac < 0.8, "expected visible Stiletto character silhouette, got {frac:.4}");
+    assert!(
+        frac > 0.01 && frac < 0.8,
+        "expected visible Stiletto character silhouette, got {frac:.4}"
+    );
 }
 
 #[test]
@@ -377,14 +444,32 @@ fn skybox_paints_background_behind_map_geometry() {
 
     // Synthetic bright orange 1x1 6-face skybox: every background pixel (including
     // top-left corner) should switch from dark-blue BACKGROUND to bright orange.
-    let orange = LoadedTexture { width: 1, height: 1, rgba: vec![255, 128, 0, 255] };
-    let sky = Skybox { faces: std::array::from_fn(|_| orange.clone()), name: "synthetic".to_string() };
-    let with_sky = try_render_headless_models_with_sky(&map_mesh, &textures, &[], Some((&sky, eye)), view_proj, 320, 180)
-        .expect("skybox render should succeed");
+    let orange = LoadedTexture {
+        width: 1,
+        height: 1,
+        rgba: vec![255, 128, 0, 255],
+    };
+    let sky = Skybox {
+        faces: std::array::from_fn(|_| orange.clone()),
+        name: "synthetic".to_string(),
+    };
+    let with_sky = try_render_headless_models_with_sky(
+        &map_mesh,
+        &textures,
+        &[],
+        Some((&sky, eye)),
+        view_proj,
+        320,
+        180,
+    )
+    .expect("skybox render should succeed");
 
     let corner_no_sky = no_sky.background_sample();
     let corner_with_sky = with_sky.background_sample();
-    assert_ne!(corner_no_sky, corner_with_sky, "skybox should replace default background clear color");
+    assert_ne!(
+        corner_no_sky, corner_with_sky,
+        "skybox should replace default background clear color"
+    );
     assert!(
         corner_with_sky[0] > 200 && corner_with_sky[2] < 30,
         "expected orange skybox corner pixel, got {corner_with_sky:?}"
@@ -406,7 +491,10 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             base_offset: Vec3::ZERO,
             closed_mins: Vec3::new(0.0, 0.0, 0.0),
             closed_maxs: Vec3::new(16.0, 64.0, 96.0),
-            kind: DoorKind::Slide { dir: -Vec3::Y, travel: 56.0 },
+            kind: DoorKind::Slide {
+                dir: -Vec3::Y,
+                travel: 56.0,
+            },
             speed: 112.0, // 0.5s full travel
             wait: 1.0,
             open_fraction: 0.0,
@@ -422,7 +510,10 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             base_offset: Vec3::ZERO,
             closed_mins: Vec3::new(0.0, 64.0, 0.0),
             closed_maxs: Vec3::new(16.0, 128.0, 96.0),
-            kind: DoorKind::Slide { dir: Vec3::Y, travel: 56.0 },
+            kind: DoorKind::Slide {
+                dir: Vec3::Y,
+                travel: 56.0,
+            },
             speed: 112.0,
             wait: 1.0,
             open_fraction: 0.0,
@@ -438,7 +529,11 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
             base_offset: Vec3::new(500.0, 0.0, 0.0),
             closed_mins: Vec3::new(500.0, 0.0, 0.0),
             closed_maxs: Vec3::new(516.0, 64.0, 96.0),
-            kind: DoorKind::Rotate { pivot: Vec3::new(500.0, 0.0, 0.0), axis: Vec3::Z, angle_deg: 90.0 },
+            kind: DoorKind::Rotate {
+                pivot: Vec3::new(500.0, 0.0, 0.0),
+                axis: Vec3::Z,
+                angle_deg: 90.0,
+            },
             speed: 180.0, // 0.5s full swing
             wait: 1.0,
             open_fraction: 0.0,
@@ -450,7 +545,10 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
     // Closed state: identity render transform, solid at base_offset.
     assert_eq!(doors[0].transform(), Mat4::IDENTITY);
     assert_eq!(doors[0].current_collision_offset(), Some(Vec3::ZERO));
-    assert_eq!(doors[2].current_collision_offset(), Some(Vec3::new(500.0, 0.0, 0.0)));
+    assert_eq!(
+        doors[2].current_collision_offset(),
+        Some(Vec3::new(500.0, 0.0, 0.0))
+    );
 
     // Approach near door 0 only (far from door 1's center and door 2).
     let near_door_0 = Vec3::new(-40.0, 8.0, 40.0);
@@ -465,7 +563,9 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
     assert_eq!(doors[2].phase, DoorPhase::Closed);
 
     // Sliding door collision offset tracks live animated position.
-    let offset0 = doors[0].current_collision_offset().expect("sliding door stays solid while open");
+    let offset0 = doors[0]
+        .current_collision_offset()
+        .expect("sliding door stays solid while open");
     assert!((offset0 - Vec3::new(0.0, -56.0, 0.0)).length() < 1e-3);
     let xform1_pos = doors[1].transform().transform_point3(Vec3::ZERO);
     assert!((xform1_pos - Vec3::new(0.0, 56.0, 0.0)).length() < 1e-3);
@@ -497,7 +597,10 @@ fn door_state_machine_opens_links_team_waits_and_recloses() {
         update_doors(&mut doors, near_door_2, p_mins, p_maxs, 0.1);
     }
     assert_eq!(doors[2].phase, DoorPhase::Open);
-    assert!(doors[2].current_collision_offset().is_none(), "open rotating door should allow passage");
+    assert!(
+        doors[2].current_collision_offset().is_none(),
+        "open rotating door should allow passage"
+    );
 }
 
 #[test]
@@ -513,7 +616,10 @@ fn fire_door_target_toggles_named_door_open_from_any_distance() {
         base_offset: Vec3::ZERO,
         closed_mins: Vec3::new(0.0, 0.0, 0.0),
         closed_maxs: Vec3::new(16.0, 64.0, 96.0),
-        kind: DoorKind::Slide { dir: -Vec3::Y, travel: 56.0 },
+        kind: DoorKind::Slide {
+            dir: -Vec3::Y,
+            travel: 56.0,
+        },
         speed: 112.0,
         wait: 1.0,
         open_fraction: 0.0,
@@ -527,7 +633,11 @@ fn fire_door_target_toggles_named_door_open_from_any_distance() {
     for _ in 0..10 {
         update_doors(&mut doors, far_away, p_mins, p_maxs, 0.1);
     }
-    assert_eq!(doors[0].phase, DoorPhase::Open, "remotely fired door opens without proximity");
+    assert_eq!(
+        doors[0].phase,
+        DoorPhase::Open,
+        "remotely fired door opens without proximity"
+    );
     assert_eq!(doors[0].open_fraction, 1.0);
 
     // Firing again toggles it shut; with the player far away it recloses.
@@ -544,10 +654,30 @@ fn fire_door_target_toggles_named_door_open_from_any_distance() {
 fn door_transform_moves_rendered_door_pixels() {
     // Minimal synthetic TexturedMesh containing a single bright door quad in front of the camera.
     let verts = vec![
-        TexturedVertex { position: [0.0, -32.0, -32.0], uv: [0.0, 0.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
-        TexturedVertex { position: [0.0, 32.0, -32.0], uv: [1.0, 0.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
-        TexturedVertex { position: [0.0, 32.0, 32.0], uv: [1.0, 1.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
-        TexturedVertex { position: [0.0, -32.0, 32.0], uv: [0.0, 1.0], lm_uv: [0.5, 0.5], lighting: 1.0 },
+        TexturedVertex {
+            position: [0.0, -32.0, -32.0],
+            uv: [0.0, 0.0],
+            lm_uv: [0.5, 0.5],
+            lighting: 1.0,
+        },
+        TexturedVertex {
+            position: [0.0, 32.0, -32.0],
+            uv: [1.0, 0.0],
+            lm_uv: [0.5, 0.5],
+            lighting: 1.0,
+        },
+        TexturedVertex {
+            position: [0.0, 32.0, 32.0],
+            uv: [1.0, 1.0],
+            lm_uv: [0.5, 0.5],
+            lighting: 1.0,
+        },
+        TexturedVertex {
+            position: [0.0, -32.0, 32.0],
+            uv: [0.0, 1.0],
+            lm_uv: [0.5, 0.5],
+            lighting: 1.0,
+        },
     ];
     let mesh = TexturedMesh {
         vertices: verts,
@@ -556,8 +686,14 @@ fn door_transform_moves_rendered_door_pixels() {
         face_ranges: Vec::new(),
         doors: vec![DoorMesh {
             model_idx: 7,
-            groups: vec![DrawGroup { texture: None, index_start: 0, index_count: 6, alpha: 1.0 }],
+            groups: vec![DrawGroup {
+                texture: None,
+                index_start: 0,
+                index_count: 6,
+                alpha: 1.0,
+            }],
         }],
+        trains: Vec::new(),
         lightmap: LoadedTexture::white_1x1(),
     };
     let textures = HashMap::new();
@@ -633,6 +769,7 @@ APD1
         groups: Vec::new(),
         face_ranges: Vec::new(),
         doors: Vec::new(),
+        trains: Vec::new(),
         lightmap: LoadedTexture::white_1x1(),
     };
     let textures = HashMap::new();
@@ -658,7 +795,10 @@ APD1
         }
     };
     let frac = img.non_background_fraction(img.background_sample());
-    assert!(frac > 0.05, "expected visible additive particle glow, got fraction={frac:.4}");
+    assert!(
+        frac > 0.05,
+        "expected visible additive particle glow, got fraction={frac:.4}"
+    );
 }
 
 #[test]
@@ -669,6 +809,7 @@ fn ui_overlay_batches_draw_screen_space_hud_and_text_quads() {
         groups: Vec::new(),
         face_ranges: Vec::new(),
         doors: Vec::new(),
+        trains: Vec::new(),
         lightmap: LoadedTexture::white_1x1(),
     };
     let textures = HashMap::new();
@@ -719,12 +860,18 @@ fn ui_overlay_batches_draw_screen_space_hud_and_text_quads() {
         }
     };
     let frac = img.non_background_fraction(img.background_sample());
-    assert!(frac > 0.25, "expected visible screen-space UI panel, got fraction={frac:.4}");
+    assert!(
+        frac > 0.25,
+        "expected visible screen-space UI panel, got fraction={frac:.4}"
+    );
 }
 
 #[test]
 fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
-    let mda_path = format!("{}/../anox-mda/tests/fixtures/newface_boots.mda", env!("CARGO_MANIFEST_DIR"));
+    let mda_path = format!(
+        "{}/../anox-mda/tests/fixtures/newface_boots.mda",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let Ok(mda_text) = std::fs::read_to_string(&mda_path) else {
         eprintln!("skipping: fixture {mda_path} not present");
         return;
@@ -760,10 +907,19 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
             anox_md2::TexCoord { s: 256, t: 0 },
             anox_md2::TexCoord { s: 0, t: 256 },
         ],
-        triangles: vec![anox_md2::Triangle { vertex_indices: [v0, v1, v2], st_indices: [0, 1, 2] }],
+        triangles: vec![anox_md2::Triangle {
+            vertex_indices: [v0, v1, v2],
+            st_indices: [0, 1, 2],
+        }],
         frames: vec![anox_md2::Frame {
             name: "amb_a_007".to_string(),
-            vertices: vec![anox_md2::Vertex { position: [0.0; 3], extra: vec![0, 0] }; 366],
+            vertices: vec![
+                anox_md2::Vertex {
+                    position: [0.0; 3],
+                    extra: vec![0, 0]
+                };
+                366
+            ],
         }],
         glcmds: Vec::new(),
         skin_strip_counts: Vec::new(),
@@ -779,7 +935,10 @@ fn mda_head_bone_morph_displaces_md2_mesh_vertices() {
         .zip(morphed.vertices.iter())
         .map(|(a, b)| (Vec3::from(b.position) - Vec3::from(a.position)).length())
         .fold(0.0f32, f32::max);
-    assert!(max_delta > 0.05, "expected $BONE+$MRPH morph to move face vertices, max_delta={max_delta}");
+    assert!(
+        max_delta > 0.05,
+        "expected $BONE+$MRPH morph to move face vertices, max_delta={max_delta}"
+    );
 }
 
 #[test]
@@ -817,21 +976,42 @@ fn md2_multi_skin_surface_groups_and_tag_attach() {
         skins: vec!["hair.bmp".into(), "body.bmp".into()],
         texcoords: vec![anox_md2::TexCoord { s: 0, t: 0 }; 4],
         triangles: vec![
-            anox_md2::Triangle { vertex_indices: [0, 1, 2], st_indices: [0, 1, 2] },
-            anox_md2::Triangle { vertex_indices: [0, 2, 3], st_indices: [0, 2, 3] },
+            anox_md2::Triangle {
+                vertex_indices: [0, 1, 2],
+                st_indices: [0, 1, 2],
+            },
+            anox_md2::Triangle {
+                vertex_indices: [0, 2, 3],
+                st_indices: [0, 2, 3],
+            },
         ],
         frames: vec![anox_md2::Frame {
             name: "idle".into(),
             vertices: vec![
-                anox_md2::Vertex { position: [10.0, 0.0, 20.0], extra: vec![0, 0] },
-                anox_md2::Vertex { position: [14.0, 0.0, 20.0], extra: vec![0, 0] },
-                anox_md2::Vertex { position: [10.0, 4.0, 20.0], extra: vec![0, 0] },
-                anox_md2::Vertex { position: [10.0, 0.0, 24.0], extra: vec![0, 0] },
+                anox_md2::Vertex {
+                    position: [10.0, 0.0, 20.0],
+                    extra: vec![0, 0],
+                },
+                anox_md2::Vertex {
+                    position: [14.0, 0.0, 20.0],
+                    extra: vec![0, 0],
+                },
+                anox_md2::Vertex {
+                    position: [10.0, 4.0, 20.0],
+                    extra: vec![0, 0],
+                },
+                anox_md2::Vertex {
+                    position: [10.0, 0.0, 24.0],
+                    extra: vec![0, 0],
+                },
             ],
         }],
         glcmds,
         skin_strip_counts: vec![1, 1],
-        tags: vec![anox_md2::TaggedSurface { name: "Weap_A".into(), tri_index: 0 }],
+        tags: vec![anox_md2::TaggedSurface {
+            name: "Weap_A".into(),
+            tri_index: 0,
+        }],
     };
 
     let parts = anox_render::build_model_meshes(&parent, 0);
@@ -860,18 +1040,33 @@ fn md2_multi_skin_surface_groups_and_tag_attach() {
         },
         skins: vec!["gun.bmp".into()],
         texcoords: vec![anox_md2::TexCoord { s: 0, t: 0 }; 3],
-        triangles: vec![anox_md2::Triangle { vertex_indices: [0, 1, 2], st_indices: [0, 1, 2] }],
+        triangles: vec![anox_md2::Triangle {
+            vertex_indices: [0, 1, 2],
+            st_indices: [0, 1, 2],
+        }],
         frames: vec![anox_md2::Frame {
             name: "gun".into(),
             vertices: vec![
-                anox_md2::Vertex { position: [0.0, 0.0, 0.0], extra: vec![0, 0] },
-                anox_md2::Vertex { position: [0.0, 2.0, 0.0], extra: vec![0, 0] },
-                anox_md2::Vertex { position: [0.0, 0.0, 2.0], extra: vec![0, 0] },
+                anox_md2::Vertex {
+                    position: [0.0, 0.0, 0.0],
+                    extra: vec![0, 0],
+                },
+                anox_md2::Vertex {
+                    position: [0.0, 2.0, 0.0],
+                    extra: vec![0, 0],
+                },
+                anox_md2::Vertex {
+                    position: [0.0, 0.0, 2.0],
+                    extra: vec![0, 0],
+                },
             ],
         }],
         glcmds: Vec::new(),
         skin_strip_counts: Vec::new(),
-        tags: vec![anox_md2::TaggedSurface { name: "glue_a".into(), tri_index: 0 }],
+        tags: vec![anox_md2::TaggedSurface {
+            name: "glue_a".into(),
+            tri_index: 0,
+        }],
     };
 
     let mat = anox_render::tag_attach_mat4(&parent, 0, "weap_a", &child, 0, "glue_a")
