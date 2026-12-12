@@ -118,7 +118,7 @@
 //! | `vertex_block_b` | `[s1, s2)` | `raw[5] * 24` | 140/140 — byte-identical copy of `vertex_block_a` across all 140/140 retail files |
 //! | `section_c` | `[s2, s3)` | `((raw[6] * 2) + 3) & !3` | 140/140 — `raw[7]` triangles of `[u16; 3]` vertex indices (`raw[6] == 3 * raw[7]`, all `< raw[5]`), padded by 2 bytes to a 4-byte boundary whenever `raw[7]` is odd (107 exact + 33 `+2` = 140/140) |
 //! | `tri_block` | `[s3, s4)` | `raw[6] * 8` | 140/140 — per-triangle-corner `[u: f32, v: f32]` texture coordinates (3 per triangle, all finite) |
-//! | `block_164` | `[s4, s5)` | `raw[11] * 164` | 140/140 — skeletal bone hierarchy (`parent_1based: u32`, `child_count: u32`, rest lengths/offsets, and a 4×4 inverse bind matrix `[f32; 16]` at bytes `100..164`) |
+//! | `block_164` | `[s4, s5)` | `raw[11] * 164` | 140/140 — skeletal bone hierarchy (`parent_1based: u32`, `child_count: u32` ×2, `rest_offset: [f32; 3]`, rest pitch/bank, authored bone length, forward bind matrix `[f32; 16]` at bytes `36..100`, and inverse bind matrix `[f32; 16]` at bytes `100..164`; see "`block_164` record fields" below) |
 //! | `stgw_chunk` | `[s5, s6)` | `b"STGW"` + variable | 140/140 — per-vertex blend-skinning weights `[count: u32, (bone_index: u32, weight: f32) * count]`, with `bone_index < raw[11]` (`block_164.len()`) across all 140/140 files |
 //! | `block_g` | `[s6, s7)` | `raw[10] * 24` | 140/140 — named animation sequences (`[name: [u8; 16], flags: u32, frame_count: u32]`) |
 //! | `section_h_i` | `[s7, s9)` (skips opaque `s8`) | `raw[9] * tracks * 24` | 140/140 — keyframe bone transforms (`[translation: [f32; 3], rotation_deg: [f32; 3]]`), where `tracks` is `raw[11] + 1` (120/140 files, track 0 is root motion) or `raw[11]` (20/140 files, bones directly) |
@@ -207,6 +207,72 @@
 //! secondary `bones` records at `raw[15]` but nonzero `block_164` skeleton
 //! bones at `raw[11]`).
 //!
+//! ## `block_164` record fields (confirmed: 2,622 bones / 141 files)
+//!
+//! Each 164-byte skeleton-bone record is now fully laid out:
+//!
+//! | bytes | field | meaning |
+//!---|---|---|
+//! | `0..4` | `parent_1based: u32` | 0 = root, else parent bone index + 1 |
+//! | `4..8` | `child_count: u32` | direct children (see duplicate below) |
+//! | `8..12` | `child_count` duplicate `u32` | always equal to bytes `4..8` (2,622/2,622) |
+//! | `12..24` | `rest_offset: [f32; 3]` | this bone's origin in its parent's local frame |
+//! | `24..28` | `rest_pitch_deg: f32` | rest pitch (degrees) of the relative bind rotation |
+//! | `28..32` | `rest_bank_deg: f32` | rest bank (degrees) of the same rotation |
+//! | `32..36` | `bone_length: f32` | authored LightWave bone length (joint to tip) |
+//! | `36..100` | `bind_matrix: [f32; 16]` | forward bind matrix (row-major, row-vector) |
+//! | `100..164` | `inv_bind_matrix: [f32; 16]` | inverse bind matrix |
+//!
+//! Confirmed invariants (all re-checked by `examples/validate.rs`):
+//! - **Stored `child_count` (both copies) equals the children derived from
+//!   the `parent` links for 2,620/2,622 bones.** The two exceptions are
+//!   `rho\rho.ctc` bones 4 and 8 (stored `2`, derived `1`; both are
+//!   coincident duplicate joints sitting exactly on their parent's
+//!   origin). The two on-disk copies are equal for 2,622/2,622 bones.
+//! - **`rest_offset` is the child origin in parent-local space**: for every
+//!   parent→child edge (2,470/2,470, in both bind-matrix classes below) it
+//!   equals the child's bind-pose world position transformed by the
+//!   parent's `inv_bind_matrix`. For root bones (152/152) it equals
+//!   `(-x, +y, -z)` of the bind world position — the LightWave scene frame,
+//!   the same axis flip `skin_from_tracks` applies to unweighted vertices.
+//!   This corrects an earlier narrow framing of byte `20..24` as a "rest
+//!   length": that slot is `rest_offset[2]` (local z), which equals the
+//!   Euclidean parent distance only when the offset lies along the local
+//!   z axis — exactly the chain-vs-fan-out split seen in the earlier
+//!   partial investigation (92.6% of chain edges, 67.1% of fan-out edges
+//!   within 1% of the Euclidean distance).
+//! - **`rest_pitch_deg`/`rest_bank_deg` are the pitch/bank of the relative
+//!   bind rotation** `L = bind(child) · inv_bind(parent)` under this
+//!   crate's HPB convention (`hpb_translation_matrix`'s `rot_deg[1]`/`[2]`).
+//!   Heading is *not* stored in the record; taking it from `L` itself
+//!   (either branch, `h` or `h+180`), `HPB(heading, pitch, bank)`
+//!   reconstructs `L`'s rotation (max element diff `< 6e-3`, absorbing the
+//!   0.1° quantization of the authored angles) for 2,468/2,470 edges — the
+//!   2 misses are `npcs\nox_gal.ctc` bones 42–43, which store pitch exactly
+//!   `90.0°` (the gimbal singularity, where heading is undefined), not data
+//!   mismatches. 161 edges store `|pitch| > 90°` (the equivalent-matrix
+//!   branch that `asin` extraction cannot return), which the forward
+//!   reconstruction handles branch-free.
+//! - **`bind_matrix` is the forward bind matrix**: it equals
+//!   `inverse(inv_bind_matrix)` (max abs diff `3.1e-5`) for 2,063 bones in
+//!   125 files, and is stored all-zero for every bone in the other 16
+//!   files (`cine\newsring.ctc`, `fatima\fatima_holo.ctc`,
+//!   `mystech\bigslow.ctc`, `mystech\kor_disc.ctc`, `npcs\asuka.ctc`,
+//!   `npcs\dgooncs_1.ctc`, `npcs\eddie.ctc`, `npcs\flash_detta.ctc`,
+//!   `npcs\gannie.ctc`, `npcs\hma.ctc`, `npcs\sluggo.ctc`,
+//!   `objects\newsring.ctc`, `paco\paco.ctc`, `rho\rho.ctc`,
+//!   `stiletto\flash_stiletto.ctc`, `stiletto\stiletto.ctc`) — never mixed
+//!   within a file. Callers needing the forward matrix for those 16 files
+//!   must invert `inv_bind_matrix`.
+//! - **`bone_length` is an authored property, not a derivable quantity.**
+//!   It is LightWave's animator-set bone length (joint to tip): it equals
+//!   the first child's `rest_offset[2]` for 1,271/1,691 bones with
+//!   children (75%, at `examples/validate.rs`'s tolerance) — the usual
+//!   case where the length was set from the continuation joint.
+//!   Leaf bones carry nonzero tip lengths, and a few files store values
+//!   far outside joint-distance scale (e.g. `cine\newsring.ctc`'s root at
+//!   13000), so it must be treated as authored data, never recomputed.
+//!
 //! # What's confirmed for `version == 8` (`npcs\rowdy.ctc_new`, the only
 //! example of it in the retail data — byte-exact, zero gaps/leftover bytes,
 //! but necessarily a single-file result since there's no second file to
@@ -254,24 +320,11 @@
 //!
 //! # What's NOT confirmed / explicitly out of scope
 //!
-//! - Inside `block_164` (skeleton bones), bytes `16..100` hold 21 unconfirmed
-//!   `f32`s per bone (only `parent`, `child_count`, and the 4×4
-//!   `inv_bind_matrix` at bytes `100..164` are named; raw bytes are kept for
-//!   forward use). A full-corpus pass (2,622 bones / 2,470 parent→child
-//!   edges across all 141 real files) refines — and partly corrects — an
-//!   earlier narrow-sample note: byte offsets 48/64/80 (`f[8]`/`f[12]`/
-//!   `f[16]`) are **confirmed always exactly `0.0`** (2,622/2,622, no
-//!   exceptions), not a copied "child rest offset" as previously suspected
-//!   from a tiny sample — a reserved/unused trio, not meaningful data. Byte
-//!   offset 20 (`f[1]`) correlates with the bind-pose rest length from a
-//!   bone to its parent (Euclidean distance between the two bones'
-//!   `inverse(inv_bind_matrix)` translations): within 1% relative error for
-//!   92.6% of 1,295 "chain" edges (a parent with exactly one child) but only
-//!   67.1% of 1,113 "fan-out" edges (a parent with multiple children, e.g. a
-//!   palm bone with several finger roots). A real lead, not a confirmed
-//!   decode — the fan-out discrepancy and the remaining 18 of 21 floats are
-//!   still opaque. See `crates/anox-ctc/examples/survey_restpose*.rs`.
-//! - Inside `block_g` (animation sequences), `flags` is **confirmed** to be
+//! - Inside `block_164`, every field is now decoded — see the
+//!   "`block_164` record fields" section above. (An earlier pass left
+//!   bytes `16..100` unconfirmed, noting that offsets 48/64/80 are always
+//!   exactly `0.0`: those are the homogeneous column of the forward
+//!   `bind_matrix` at bytes `36..100`, which explains the pattern.)//! - Inside `block_g` (animation sequences), `flags` is **confirmed** to be
 //!   the sequence's 1-based absolute start keyframe index into the model's
 //!   flat `section_h_i` keyframe array (0-based start = `flags - 1`), with
 //!   `frame_count` keyframes following it - i.e. sequence `i` occupies
@@ -411,16 +464,52 @@ pub struct SkinGroup {
 }
 
 /// One decoded primary skeleton bone from `block_164` (`raw[11]` entries).
+/// Field layout is confirmed across all 2,622 bones in the 141 retail
+/// files — see the module docs' `block_164` section for the per-field
+/// invariants and the few documented exceptions.
 #[derive(Debug, Clone)]
 pub struct SkeletonBone {
     /// Zero-based parent bone index (`None` for the root bone, whose on-disk
     /// 1-based parent field is `0`).
     pub parent: Option<usize>,
-    /// Number of direct children of this bone in the skeleton hierarchy.
+    /// Number of direct children of this bone in the skeleton hierarchy
+    /// (bytes `4..8`). Equals the children derived from the `parent` links
+    /// for 2,620/2,622 retail bones — exceptions: `rho\rho.ctc` bones 4 and
+    /// 8 (stored `2`, derived `1`).
     pub child_count: u32,
+    /// Duplicate of [`child_count`](Self::child_count) stored at bytes
+    /// `8..12` — equal to `child_count` for all 2,622/2,622 retail bones.
+    pub child_count_duplicate: u32,
+    /// Rest-pose origin of this bone in its parent's local frame (bytes
+    /// `12..24`): the child bone's bind-pose world position transformed by
+    /// the parent's `inv_bind_matrix` (confirmed 2470/2470 edges). For a
+    /// root bone the frame is the LightWave scene frame, i.e.
+    /// `(-x, +y, -z)` of its bind world position (152/152 roots).
+    pub rest_offset: [f32; 3],
+    /// Rest-pose pitch in degrees (byte `24..28`): the pitch component of
+    /// the relative bind rotation `bind(this) · inv_bind(parent)` under
+    /// this crate's HPB convention. Heading is not stored in the record
+    /// (recoverable from the bind matrices); see module docs.
+    pub rest_pitch_deg: f32,
+    /// Rest-pose bank in degrees (byte `28..32`): the bank component of
+    /// the same relative bind rotation as `rest_pitch_deg`.
+    pub rest_bank_deg: f32,
+    /// Authored LightWave bone-length property in world units (byte
+    /// `32..36`): the animator-set joint-to-tip length. Frequently equals
+    /// the primary child's parent-local z-offset (first child: 1271/1691
+    /// bones with children), but it is authored data — leaf bones carry
+    /// nonzero tip lengths — and must not be recomputed from joint
+    /// positions. See module docs.
+    pub bone_length: f32,
+    /// 4×4 forward bind matrix (bytes `36..100`, row-major, row-vector
+    /// convention). Equals `inverse(inv_bind_matrix)` (max abs diff
+    /// `3.1e-5`) for 2,063 bones in 125 files; stored all-zero for every
+    /// bone in 16 files (see module docs) — invert `inv_bind_matrix`
+    /// instead for those.
+    pub bind_matrix: [f32; 16],
     /// 4×4 inverse bind matrix stored at bytes `100..164` of the 164-byte record.
     pub inv_bind_matrix: [f32; 16],
-    /// Raw 164-byte record preserved for undecoded rest-pose fields.
+    /// Raw 164-byte record preserved verbatim.
     pub raw: [u8; 164],
 }
 
@@ -783,11 +872,35 @@ impl CtcModel {
                 let parent_1based = read_u32_le(b, 0) as usize;
                 let parent = if parent_1based == 0 { None } else { Some(parent_1based - 1) };
                 let child_count = read_u32_le(b, 4);
+                let child_count_duplicate = read_u32_le(b, 8);
+                let rest_offset = [
+                    read_f32_le(b, 12),
+                    read_f32_le(b, 16),
+                    read_f32_le(b, 20),
+                ];
+                let rest_pitch_deg = read_f32_le(b, 24);
+                let rest_bank_deg = read_f32_le(b, 28);
+                let bone_length = read_f32_le(b, 32);
+                let mut bind_matrix = [0.0f32; 16];
+                for (i, slot) in bind_matrix.iter_mut().enumerate() {
+                    *slot = read_f32_le(b, 36 + i * 4);
+                }
                 let mut inv_bind_matrix = [0.0f32; 16];
                 for (i, slot) in inv_bind_matrix.iter_mut().enumerate() {
                     *slot = read_f32_le(b, 100 + i * 4);
                 }
-                SkeletonBone { parent, child_count, inv_bind_matrix, raw: *b }
+                SkeletonBone {
+                    parent,
+                    child_count,
+                    child_count_duplicate,
+                    rest_offset,
+                    rest_pitch_deg,
+                    rest_bank_deg,
+                    bone_length,
+                    bind_matrix,
+                    inv_bind_matrix,
+                    raw: *b,
+                }
             })
             .collect()
     }

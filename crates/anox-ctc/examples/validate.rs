@@ -9,6 +9,119 @@ use std::process::ExitCode;
 use anox_adat::AdatArchive;
 use anox_ctc::{CtcError, CtcModel};
 
+type Mat4 = [[f32; 4]; 4];
+
+fn to_mat(raw: &[f32; 16]) -> Mat4 {
+    let mut m = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            m[r][c] = raw[r * 4 + c];
+        }
+    }
+    m
+}
+
+#[allow(clippy::needless_range_loop)] // Gauss-Jordan over a fixed [4][8] tableau
+fn mat4_inverse(m: &Mat4) -> Option<Mat4> {
+    let mut a = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            a[r][c] = m[r][c] as f64;
+        }
+        a[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        for r in col + 1..4 {
+            if a[r][col].abs() > a[pivot][col].abs() {
+                pivot = r;
+            }
+        }
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, pivot);
+        let pv = a[col][col];
+        for c in 0..8 {
+            a[col][c] /= pv;
+        }
+        for r in 0..4 {
+            if r == col {
+                continue;
+            }
+            let f = a[r][col];
+            if f != 0.0 {
+                for c in 0..8 {
+                    a[r][c] -= f * a[col][c];
+                }
+            }
+        }
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][4 + c] as f32;
+        }
+    }
+    Some(out)
+}
+
+fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+        }
+    }
+    out
+}
+
+fn xform_point(v: [f32; 3], m: &Mat4) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0] + m[3][0],
+        v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1] + m[3][1],
+        v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2] + m[3][2],
+    ]
+}
+
+/// HPB extraction matching the crate's row-vector
+/// `R_bank * R_pitch * R_heading`: pitch = asin(-R[2][1]),
+/// heading = atan2(R[2][0], R[2][2]), bank = atan2(R[0][1], R[1][1]).
+fn hpb_euler(m: &Mat4) -> [f32; 3] {
+    let pitch = (-m[2][1]).clamp(-1.0, 1.0).asin().to_degrees();
+    let heading = m[2][0].atan2(m[2][2]).to_degrees();
+    let bank = m[0][1].atan2(m[1][1]).to_degrees();
+    [heading, pitch, bank]
+}
+
+fn hpb_matrix(rot_deg: [f32; 3]) -> Mat4 {
+    let (sh, ch) = rot_deg[0].to_radians().sin_cos();
+    let (sp, cp) = rot_deg[1].to_radians().sin_cos();
+    let (sb, cb) = rot_deg[2].to_radians().sin_cos();
+    let rh = [[ch, 0.0, -sh, 0.0], [0.0, 1.0, 0.0, 0.0], [sh, 0.0, ch, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rp = [[1.0, 0.0, 0.0, 0.0], [0.0, cp, sp, 0.0], [0.0, -sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rb = [[cb, sb, 0.0, 0.0], [-sb, cb, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    mat_mul(&mat_mul(&rb, &rp), &rh)
+}
+
+fn rot_maxdiff(a: &Mat4, b: &Mat4) -> f32 {
+    let mut d = 0.0f32;
+    for i in 0..3 {
+        for j in 0..3 {
+            d = d.max((a[i][j] - b[i][j]).abs());
+        }
+    }
+    d
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 0.01 + 0.001 * b.abs()
+}
+
+fn close3(a: [f32; 3], b: [f32; 3]) -> bool {
+    (0..3).all(|k| close(a[k], b[k]))
+}
+
 fn main() -> ExitCode {
     let Some(path) = env::args().nth(1) else {
         eprintln!("usage: validate <path-to-MODELS.dat>");
@@ -47,6 +160,25 @@ fn main() -> ExitCode {
     let mut anim_interp_checked = 0u64;
     let mut morph_blend_ok = 0u64;
     let mut morph_blend_checked = 0u64;
+    // block_164 rest-pose field checks
+    let mut b164_bones = 0u64;
+    let mut b164_dup_eq = 0u64;
+    let mut b164_cc_mismatches: Vec<String> = Vec::new();
+    let mut b164_offset_edge_ok = 0u64;
+    let mut b164_offset_edge_fail = 0u64;
+    let mut b164_offset_root_ok = 0u64;
+    let mut b164_offset_root_fail = 0u64;
+    let mut b164_bind_match = 0u64;
+    let mut b164_bind_zero = 0u64;
+    let mut b164_bind_other = 0u64;
+    let mut b164_bind_maxdiff = 0.0f32;
+    let mut b164_bind_zero_files: Vec<String> = Vec::new();
+    let mut b164_bind_mixed_files: Vec<String> = Vec::new();
+    let mut b164_euler_ok = 0u64;
+    let mut b164_euler_fail = 0u64;
+    let mut b164_euler_fail_examples: Vec<String> = Vec::new();
+    let mut b164_length_firstchild_eq = 0u64;
+    let mut b164_with_children = 0u64;
 
     for name in &names {
         let data = archive.extract(name).expect("extract entry");
@@ -138,6 +270,126 @@ fn main() -> ExitCode {
                     skeleton_ok += 1;
                 } else {
                     println!("{name}: SKELETON CHECK FAILED (parents_valid={parents_valid} stgw_in_skel={stgw_in_skel})");
+                }
+
+                // block_164 rest-pose fields (see module docs):
+                // child_count duplicate, rest_offset, bind_matrix class,
+                // rest pitch/bank forward reconstruction, bone_length.
+                {
+                    let binds: Vec<Option<Mat4>> = skel
+                        .iter()
+                        .map(|b| mat4_inverse(&to_mat(&b.inv_bind_matrix)))
+                        .collect();
+                    let world: Vec<Option<[f32; 3]>> = binds
+                        .iter()
+                        .map(|b| b.map(|m| [m[3][0], m[3][1], m[3][2]]))
+                        .collect();
+                    let mut children: Vec<Vec<usize>> = vec![Vec::new(); skel.len()];
+                    for (i, b) in skel.iter().enumerate() {
+                        if let Some(p) = b.parent {
+                            if p < skel.len() {
+                                children[p].push(i);
+                            }
+                        }
+                    }
+                    let mut file_zero = 0u64;
+                    let mut file_match = 0u64;
+                    let mut file_other = 0u64;
+                    for (i, b) in skel.iter().enumerate() {
+                        b164_bones += 1;
+                        if b.child_count == b.child_count_duplicate {
+                            b164_dup_eq += 1;
+                        }
+                        if b.child_count != children[i].len() as u32 {
+                            b164_cc_mismatches.push(format!(
+                                "{name} bone{i} stored={} derived={}",
+                                b.child_count,
+                                children[i].len()
+                            ));
+                        }
+                        if b.bind_matrix.iter().all(|&v| v == 0.0) {
+                            b164_bind_zero += 1;
+                            file_zero += 1;
+                        } else if let Some(bind) = binds[i] {
+                            let flat: Vec<f32> =
+                                (0..4).flat_map(|r| bind[r].iter().copied()).collect();
+                            let d = b
+                                .bind_matrix
+                                .iter()
+                                .zip(&flat)
+                                .map(|(x, y)| (x - y).abs())
+                                .fold(0.0f32, f32::max);
+                            if d < 1e-3 {
+                                b164_bind_match += 1;
+                                file_match += 1;
+                                b164_bind_maxdiff = b164_bind_maxdiff.max(d);
+                            } else {
+                                b164_bind_other += 1;
+                                file_other += 1;
+                            }
+                        } else {
+                            b164_bind_other += 1;
+                            file_other += 1;
+                        }
+
+                        match b.parent.filter(|&p| p < skel.len()) {
+                            Some(p) if binds[i].is_some() && binds[p].is_some() => {
+                                let inv_p = to_mat(&skel[p].inv_bind_matrix);
+                                let pl = xform_point(world[i].unwrap(), &inv_p);
+                                if close3(b.rest_offset, pl) {
+                                    b164_offset_edge_ok += 1;
+                                } else {
+                                    b164_offset_edge_fail += 1;
+                                }
+                                let l = mat_mul(&binds[i].unwrap(), &inv_p);
+                                let e = hpb_euler(&l);
+                                let d = rot_maxdiff(
+                                    &hpb_matrix([e[0], b.rest_pitch_deg, b.rest_bank_deg]),
+                                    &l,
+                                )
+                                .min(rot_maxdiff(
+                                    &hpb_matrix([e[0] + 180.0, b.rest_pitch_deg, b.rest_bank_deg]),
+                                    &l,
+                                ));
+                                if d < 6e-3 {
+                                    b164_euler_ok += 1;
+                                } else {
+                                    b164_euler_fail += 1;
+                                    if b164_euler_fail_examples.len() < 10 {
+                                        b164_euler_fail_examples.push(format!(
+                                            "{name} bone{i} d={d:.4}"
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(w) = world[i] {
+                                    if close3(b.rest_offset, [-w[0], w[1], -w[2]]) {
+                                        b164_offset_root_ok += 1;
+                                    } else {
+                                        b164_offset_root_fail += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !children[i].is_empty() && binds[i].is_some() {
+                            b164_with_children += 1;
+                            let fc = children[i][0];
+                            if binds[fc].is_some() {
+                                let inv_i = to_mat(&b.inv_bind_matrix);
+                                let pl = xform_point(world[fc].unwrap(), &inv_i);
+                                if close(b.bone_length, pl[2]) {
+                                    b164_length_firstchild_eq += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !skel.is_empty() && file_zero == skel.len() as u64 {
+                        b164_bind_zero_files.push(name.clone());
+                    } else if file_other > 0 || (file_zero > 0 && file_match > 0) {
+                        b164_bind_mixed_files.push(name.clone());
+                    }
                 }
 
                 // Keyframe track stride
@@ -252,6 +504,27 @@ fn main() -> ExitCode {
     println!("animation seq keyframe_range in-bounds: {anim_seqs_in_bounds}/{anim_seqs_total}");
     println!("animation mid-sequence interpolation valid: {anim_interp_ok}/{anim_interp_checked}");
     println!("morph blend-at-0.5 valid: {morph_blend_ok}/{morph_blend_checked}");
+    println!(
+        "block_164 child_count duplicate equal: {b164_dup_eq}/{b164_bones}; stored-vs-derived mismatches ({}): {:?}",
+        b164_cc_mismatches.len(),
+        b164_cc_mismatches
+    );
+    println!(
+        "block_164 rest_offset: edges {b164_offset_edge_ok} ok / {b164_offset_edge_fail} fail; roots {b164_offset_root_ok} ok / {b164_offset_root_fail} fail"
+    );
+    println!(
+        "block_164 bind_matrix: match_inverse={b164_bind_match} (maxdiff {b164_bind_maxdiff:e}) zero={b164_bind_zero} other={b164_bind_other}; zero-files ({}): {:?}; mixed/other files: {:?}",
+        b164_bind_zero_files.len(),
+        b164_bind_zero_files,
+        b164_bind_mixed_files
+    );
+    println!(
+        "block_164 rest pitch/bank forward reconstruction: {b164_euler_ok} ok / {b164_euler_fail} fail (examples: {:?})",
+        b164_euler_fail_examples
+    );
+    println!(
+        "block_164 bone_length == first-child rest_offset.z: {b164_length_firstchild_eq}/{b164_with_children} bones with children (authored property, informational)"
+    );
 
     println!(
         "checked {} entries: ok={ok} unsupported_version={unsupported_version} other_failures={other_failures}",
@@ -264,6 +537,13 @@ fn main() -> ExitCode {
         && keyframes_ok == ok
         && morphs_ok == ok
         && skinning_ok == ok
+        && b164_dup_eq == b164_bones
+        && b164_cc_mismatches.len() <= 2
+        && b164_offset_edge_fail == 0
+        && b164_offset_root_fail == 0
+        && b164_bind_other == 0
+        && b164_bind_mixed_files.is_empty()
+        && b164_euler_fail <= 2
     {
         ExitCode::SUCCESS
     } else {
