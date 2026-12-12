@@ -10,12 +10,12 @@ use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
     battle_force_victory, battle_grid_particles, changelevel_volumes, clamp_yaw_degrees,
     classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs,
-    parse_doors, party_member_spec, photo_crosshair, photo_in_frame, photo_target_origin,
-    pick_waypoints, process_ape_effects, rearm_monster_triggers, resolve_battlestart_bed,
-    resolve_equipped_weapons, resolve_music_segment_clip, save_game, save_tga_rgb24,
-    shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
-    standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
-    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    mario_orbit_frame, parse_doors, party_member_spec, photo_crosshair, photo_in_frame,
+    photo_target_origin, pick_waypoints, process_ape_effects, rearm_monster_triggers,
+    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
+    save_tga_rgb24, shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels,
+    split_ape_command, standing_on_train, start_ape_dialogue, start_ape_dialogue_multi,
+    step_physics, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
     ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
     ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
@@ -1962,4 +1962,25 @@ fn photo_target_resolution_framing_and_tga() {
     assert_eq!(&bytes[18..21], &[255, 0, 0]);
     assert_eq!(&bytes[21..24], &[255, 255, 255], "bottom-right white");
     assert_eq!(&bytes[24..27], &[0, 0, 255], "top-left red as BGR");
+}
+
+#[test]
+fn mario_orbit_frame_orbits_behind_and_above() {
+    let eye = Vec3::new(100.0, 200.0, -2264.0);
+    // yaw 0 (+X heading), level pitch: camera 150 behind (-X), 24 above head.
+    let (ce, look) = mario_orbit_frame(eye, 0.0, 0.0);
+    assert!((ce.x - (eye.x - 150.0)).abs() < 1e-3, "{ce}");
+    assert!((ce.y - eye.y).abs() < 1e-3);
+    assert!((ce.z - (eye.z + 24.0)).abs() < 1e-3);
+    assert!(look.dot(Vec3::X) > 0.98, "looks forward: {look}");
+    // Pitch down (-0.8) raises the camera (elevation 0.8 rad) and pulls in.
+    let (hi, _) = mario_orbit_frame(eye, 0.0, -0.8);
+    assert!(hi.z > ce.z + 50.0, "camera rises: {} vs {}", hi.z, ce.z);
+    assert!(hi.x > ce.x, "higher orbit pulls in horizontally");
+    // Pitch up (+0.8) clamps elevation at -0.15: camera drops lowest.
+    let (lo, _) = mario_orbit_frame(eye, 0.0, 0.8);
+    assert!(lo.z < ce.z, "look-up drops camera: {} vs {}", lo.z, ce.z);
+    // Yaw pi flips the behind direction.
+    let (back, _) = mario_orbit_frame(eye, std::f32::consts::PI, 0.0);
+    assert!((back.x - (eye.x + 150.0)).abs() < 1e-3, "{back}");
 }

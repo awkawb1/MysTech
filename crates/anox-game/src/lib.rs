@@ -4890,11 +4890,12 @@ pub struct AnchoredParticleEmitter {
 /// sewagic1a, bare `caminit` restoring the default on biggun exit,
 /// `camkill` before biggun FP and at hivebay map entry,
 /// `cam_anoxmariomode 0/1` Extern x158 toggling the Mario follow-cam
-/// around dialogue/minigames). The walking loop is a first-person eye,
-/// so Mario mode is recorded state only (retail's orbit follow-cam
-/// itself is not reproduced — same documented scope class as the
-/// dialogue-camera solver); FirstPerson bounds and Killed teardown
-/// (dialogue rig cleared) are applied.
+/// around dialogue/minigames). Mario mode orbits the walking render
+/// camera behind the player head point ([`mario_orbit_frame`], wall
+/// pull-in in the walking loop); FirstPerson bounds and Killed
+/// teardown (dialogue rig cleared) are likewise applied. The party
+/// itself is not rendered following in exploration (pre-existing
+/// scope limit), so the orbit frames the unseen leader's head point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CameraMode {
     /// Retail default exploration follow-cam (`caminit mario` / bare
@@ -5483,6 +5484,27 @@ pub fn capture_photo(
         }
     }
     Some(path)
+}
+
+/// Mario follow-cam orbit distance (units behind the player point).
+pub const MARIO_CAM_DIST: f32 = 150.0;
+/// Closest the orbit camera pulls in when a wall blocks the ideal spot.
+pub const MARIO_CAM_MIN_DIST: f32 = 24.0;
+
+/// Mario-mode render `(eye, look)` for a player head point `eye` at
+/// heading `yaw` / look `pitch`: the camera orbits behind+above the
+/// head point at [`MARIO_CAM_DIST`], elevation from `-pitch` clamped
+/// to [-0.15, 1.1] rad (mouse up to look up drops the camera toward
+/// shoulder height; mouse down raises it). The look target is the
+/// head point raised 6 units. Wall pull-in is the caller's job (the
+/// walking loop traces the orbit segment and clamps the fraction).
+pub fn mario_orbit_frame(eye: Vec3, yaw: f32, pitch: f32) -> (Vec3, Vec3) {
+    let el = (-pitch).clamp(-0.15, 1.1);
+    let flat = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    let render_eye = eye - flat * (MARIO_CAM_DIST * el.cos())
+        + Vec3::new(0.0, 0.0, MARIO_CAM_DIST * el.sin() + 24.0);
+    let look = (eye + Vec3::new(0.0, 0.0, 6.0) - render_eye).normalize_or_zero();
+    (render_eye, look)
 }
 
 /// Console `r_drawentities 0` receiver state (default: draw entities).
@@ -10946,6 +10968,49 @@ fn run_walking(
                         let (render_eye, render_look) = effect_runtime
                             .dialogue_camera
                             .frame(eye, forward_look, fallback_point, dt);
+                        let (render_eye, render_look) = if effect_runtime.camera_mode == CameraMode::Mario
+                            && !effect_runtime.dialogue_camera.is_active()
+                            && !effect_runtime.photo_mode
+                            && !console_noclip(&effect_runtime)
+                            && !game_window_active
+                        {
+                            // Retail Mario follow-cam: orbit behind the
+                            // player head point, pulled in by a trace so
+                            // walls do not clip the camera (minimum
+                            // MARIO_CAM_MIN_DIST from the head point).
+                            let (want_eye, _) = mario_orbit_frame(eye, yaw, pitch);
+                            let to_want = want_eye - eye;
+                            let dist = to_want.length().max(1e-4);
+                            let cam_box = PlayerBox {
+                                mins: Vec3::new(-2.0, -2.0, -2.0),
+                                maxs: Vec3::new(2.0, 2.0, 2.0),
+                            };
+                            let t = trace_combined(
+                                &scene.bsp,
+                                &scene.solids,
+                                &scene.doors,
+                                &cam_box,
+                                eye,
+                                want_eye,
+                            );
+                            let frac = t
+                                .fraction
+                                .max((MARIO_CAM_MIN_DIST / dist).min(1.0))
+                                .min(1.0);
+                            let orb_eye = eye + to_want * frac;
+                            let orb_look =
+                                (eye + Vec3::new(0.0, 0.0, 6.0) - orb_eye).normalize_or_zero();
+                            (
+                                orb_eye,
+                                if orb_look.length_squared() > 0.0 {
+                                    orb_look
+                                } else {
+                                    render_look
+                                },
+                            )
+                        } else {
+                            (render_eye, render_look)
+                        };
                         let view = Mat4::look_at_rh(render_eye, render_eye + render_look, Vec3::Z);
                         renderer.as_mut().unwrap().set_fog(console_fog(&effect_runtime));
                         renderer.as_mut().unwrap().set_draw_entities(console_draw_entities(&effect_runtime));

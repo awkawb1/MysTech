@@ -1245,11 +1245,10 @@ entries once they're no longer relevant.
   threaded through the physics chain — see "`bbox` player-box
   receiver" entry below), battle verbs `battlewin`/`resetbattle` and
   render toggles `r_drawentities`/`gl_cleartoblack` (see "Battle-verb
-  + render-toggle receivers" entry below). Stored-but-not-applied:
-  `r_mapsizewarning` (no warning is emitted),
-  the Mario orbit
-  follow-cam itself (mode state recorded and bounds applied — see
-  "Camera-mode receivers" entry below). Bind dispatch and the
+  + render-toggle receivers" entry below), and the Mario orbit
+  follow-cam (see "Mario orbit follow-cam" entry below).
+  Stored-but-not-applied:
+  `r_mapsizewarning` (no warning is emitted). Bind dispatch and the
    invoke/save-load drains live in `run_walking` only (not the
    flythrough/minigame loops). Mini-game 2D control rendering and
    per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
@@ -1418,6 +1417,25 @@ entries once they're no longer relevant.
   framing, crosshair, byte-exact TGA), and a temporary-example
   end-to-end probe on real populated zordos (npc_zordo framed,
   var set, TGA visually inspected — correct frame/orientation).
+  "Mario orbit follow-cam": the camera-mode receivers' last scope
+  limit is now implemented (supersedes the 'Not reproduced' note in
+  the Camera-mode receivers entry above). `mario_orbit_frame(eye,
+  yaw, pitch)` places the render camera at MARIO_CAM_DIST 150
+  behind the head point, elevation (-pitch).clamp(-0.15, 1.1), +24
+  base height, looking at head+6. The walking loop applies it only
+  in CameraMode::Mario with no dialogue camera active, no photo
+  mode, no noclip, and no game window; a trace_combined segment
+  (4-unit box) from head to the ideal spot pulls the camera in
+  (minimum MARIO_CAM_MIN_DIST 24) — verified necessary at the
+  zordos info_player_start heading, where the ideal spot is inside
+  a wall panel (headless render there shows wall/void; the
+  pulled-in framing through the gunshop doorway is sane).
+  `cam_anoxmariomode 0`/`camkill` (Killed) and `caminit firstperson`
+  keep the head eye. Still not reproduced: party-follow rendering
+  in exploration (the orbit frames the unseen leader's head point;
+  pre-existing gap — static NPC models only). Verified by
+  mario_orbit_frame_orbits_behind_and_above (game_test) + inspected
+  populated orbit-framing renders at ideal and pulled-in spots.
 
 ## Workflow conventions
 
