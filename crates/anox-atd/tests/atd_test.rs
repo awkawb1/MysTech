@@ -9,7 +9,9 @@ fn fixture(name: &str) -> Option<String> {
 
 #[test]
 fn whitenoise_minimal_properties() {
-    let Some(text) = fixture("camsheet.atd") else { return };
+    let Some(text) = fixture("camsheet.atd") else {
+        return;
+    };
     let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("whitenoise"));
     assert_eq!(atd.get("width"), Some("64"));
@@ -19,7 +21,9 @@ fn whitenoise_minimal_properties() {
 
 #[test]
 fn interform_mother_father_properties() {
-    let Some(text) = fixture("anoxlogo_not.atd") else { return };
+    let Some(text) = fixture("anoxlogo_not.atd") else {
+        return;
+    };
     let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("interform"));
     assert_eq!(
@@ -32,7 +36,9 @@ fn interform_mother_father_properties() {
 
 #[test]
 fn animation_bitmap_and_frame_sections() {
-    let Some(text) = fixture("boots1.atd") else { return };
+    let Some(text) = fixture("boots1.atd") else {
+        return;
+    };
     let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("animation"));
 

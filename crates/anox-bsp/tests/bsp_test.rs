@@ -21,7 +21,9 @@ fn load(name: &str) -> Option<BspFile> {
 
 #[test]
 fn zordos_header_and_lumps() {
-    let Some(bsp) = load("zordos.bsp") else { return };
+    let Some(bsp) = load("zordos.bsp") else {
+        return;
+    };
     assert!(bsp.entities.contains("\"classname\""));
     assert!(bsp.entities.contains("\"worldspawn\""));
     assert_eq!(bsp.planes.len(), 1904);
@@ -58,7 +60,9 @@ fn every_fixture_parses_with_sane_lumps() {
 
 #[test]
 fn zordos_player_start_origin() {
-    let Some(bsp) = load("zordos.bsp") else { return };
+    let Some(bsp) = load("zordos.bsp") else {
+        return;
+    };
     let blocks = parse_entities(&bsp.entities);
     assert!(blocks
         .iter()
@@ -105,7 +109,9 @@ fn parse_entities_handles_varied_key_order() {
 
 #[test]
 fn zordos_world_faces_exclude_trigger_submodel() {
-    let Some(bsp) = load("zordos.bsp") else { return };
+    let Some(bsp) = load("zordos.bsp") else {
+        return;
+    };
     let world = bsp.world_face_range();
     assert!(
         world.len() < bsp.faces.len(),
@@ -331,7 +337,9 @@ fn leaf_at_in_matches_leaf_at_and_trigger_centers_are_inside() {
 /// `mins.z = -40` then extends well below the floor.
 #[test]
 fn trace_box_reports_start_solid_when_embedded_in_floor() {
-    let Some(bsp) = load("zordos.bsp") else { return };
+    let Some(bsp) = load("zordos.bsp") else {
+        return;
+    };
     let head = bsp.models[0].head_node;
     let origin = find_entity_origin(&parse_entities(&bsp.entities), "info_player_start").unwrap();
     let trace = bsp.trace_box(head, origin, origin, PLAYER_MINS, PLAYER_MAXS);

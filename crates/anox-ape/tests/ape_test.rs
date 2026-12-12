@@ -30,7 +30,9 @@ fn header_confirmed_across_fixtures() {
 
 #[test]
 fn smallest_fixture_round_trips() {
-    let Some(data) = fixture("global00.ape") else { return };
+    let Some(data) = fixture("global00.ape") else {
+        return;
+    };
     let ape = ApeFile::parse(&data).unwrap();
     // 92-byte file: a handful of short strings expected, not zero.
     assert!(!ape.strings.is_empty());
@@ -39,7 +41,9 @@ fn smallest_fixture_round_trips() {
 
 #[test]
 fn casinox_test_string_decodes_exactly() {
-    let Some(data) = fixture("casinox.ape") else { return };
+    let Some(data) = fixture("casinox.ape") else {
+        return;
+    };
     let ape = ApeFile::parse(&data).unwrap();
     let full_alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 1234567890 !@#$%^&*()_+";
@@ -60,7 +64,9 @@ fn casinox_test_string_decodes_exactly() {
 
 #[test]
 fn rowdys_dialogue_lines_extracted() {
-    let Some(data) = fixture("rowdys.ape") else { return };
+    let Some(data) = fixture("rowdys.ape") else {
+        return;
+    };
     let ape = ApeFile::parse(&data).unwrap();
 
     // Confirmed real speaker name with an embedded Windows-1252 byte
@@ -408,7 +414,9 @@ fn only_linear_map_transition_scripts_are_map_entry_quest_events() {
 
 #[test]
 fn retail_greattree_transition_quest_commands_are_explicit() {
-    let Some(data) = fixture("greattree.ape") else { return };
+    let Some(data) = fixture("greattree.ape") else {
+        return;
+    };
     let ape = ApeFile::parse(&data).unwrap();
     assert_eq!(
         ape.map_transition_quest_commands(),
@@ -421,7 +429,9 @@ fn retail_greattree_transition_quest_commands_are_explicit() {
 
 #[test]
 fn zordos_dialogue_lines_extracted() {
-    let Some(data) = fixture("zordos.ape") else { return };
+    let Some(data) = fixture("zordos.ape") else {
+        return;
+    };
     let ape = ApeFile::parse(&data).unwrap();
     let lines = ape.dialogue_lines();
     assert!(!lines.is_empty());

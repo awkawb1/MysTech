@@ -9,7 +9,9 @@ fn fixture(name: &str) -> Option<String> {
 
 #[test]
 fn simple_basemodel_and_headtri() {
-    let Some(text) = fixture("stiletto_dance.mda") else { return };
+    let Some(text) = fixture("stiletto_dance.mda") else {
+        return;
+    };
     let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(
         mda.basemodel,
@@ -21,7 +23,9 @@ fn simple_basemodel_and_headtri() {
 
 #[test]
 fn profile_skin_pass_nesting() {
-    let Some(text) = fixture("deadbird2.mda") else { return };
+    let Some(text) = fixture("deadbird2.mda") else {
+        return;
+    };
     let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.basemodel, Some("models/cine/deadbird2.md2".to_string()));
     assert!(mda.headtri.is_none());
@@ -37,7 +41,9 @@ fn profile_skin_pass_nesting() {
 
 #[test]
 fn test_marker_blob_header_parses_but_has_an_undecodable_byte() {
-    let Some(text) = fixture("boots.mda") else { return };
+    let Some(text) = fixture("boots.mda") else {
+        return;
+    };
     let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.basemodel, Some("models/boots/boots.md2".to_string()));
     // No plaintext profile block for this file - it's entirely inside the blob.
@@ -67,7 +73,9 @@ fn test_marker_blob_header_parses_but_has_an_undecodable_byte() {
 /// self-consistent.
 #[test]
 fn bone_blob_decodes_and_cross_checks_against_headtri() {
-    let Some(text) = fixture("newface_boots.mda") else { return };
+    let Some(text) = fixture("newface_boots.mda") else {
+        return;
+    };
     let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.headtri, Some([677, 623, 624]));
 
@@ -94,7 +102,9 @@ fn bone_blob_decodes_and_cross_checks_against_headtri() {
 
 #[test]
 fn decodes_anip_bone_mrph_and_applies_facial_morph() {
-    let Some(text) = fixture("newface_boots.mda") else { return };
+    let Some(text) = fixture("newface_boots.mda") else {
+        return;
+    };
     let mda = MdaFile::parse(&text).unwrap();
 
     let anip = mda.decode_anip().unwrap().expect("expected $ANIP");

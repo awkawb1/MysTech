@@ -15,7 +15,9 @@ fn fixture(name: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn tritest1_flags0_5byte_vertex() {
-    let Some(data) = fixture("tritest1.md2") else { return };
+    let Some(data) = fixture("tritest1.md2") else {
+        return;
+    };
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.base_version, 15);
     assert_eq!(model.header.flags, 0);
@@ -33,7 +35,9 @@ fn tritest1_flags0_5byte_vertex() {
 
 #[test]
 fn psi_sphere_flags1_multiframe() {
-    let Some(data) = fixture("psi-sphere.md2") else { return };
+    let Some(data) = fixture("psi-sphere.md2") else {
+        return;
+    };
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.base_version, 15);
     assert_eq!(model.header.flags, 1);
@@ -53,7 +57,9 @@ fn psi_sphere_flags1_multiframe() {
 
 #[test]
 fn sixsphere_flags2_8byte_vertex() {
-    let Some(data) = fixture("6sphere.md2") else { return };
+    let Some(data) = fixture("6sphere.md2") else {
+        return;
+    };
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.flags, 2);
     assert_eq!(
@@ -82,7 +88,9 @@ fn sphere_base_version_12_anomaly_still_parses() {
     // the one real file that breaks the flags->size correlation. Parsing
     // must still succeed because bytes_per_vertex is derived from
     // framesize/num_xyz directly, not from flags.
-    let Some(data) = fixture("sphere.md2") else { return };
+    let Some(data) = fixture("sphere.md2") else {
+        return;
+    };
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.base_version, 12);
     assert_eq!(model.header.flags, 1);
