@@ -11804,7 +11804,7 @@ fn run_minigame_demo(
                     }
                 }
 
-                if !saved && frame >= 55 {
+                if !saved && frame >= 200 {
                     if let Some(sess) = session.as_ref() {
                         let shot_ui = hud.build_ape_window_ui(
                             &data_dir,
@@ -11847,7 +11847,7 @@ fn run_minigame_demo(
                         return;
                     }
                 }
-                if saved || frame > 90 {
+                if saved || frame > 220 {
                     if !saved {
                         eprintln!("minigame-demo: exited without screenshot (frame {frame}, session_open={})", session.is_some());
                     }
