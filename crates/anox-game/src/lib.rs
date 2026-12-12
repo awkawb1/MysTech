@@ -1587,7 +1587,7 @@ impl HudAssets {
         active: &anox_ape::ActiveWindow,
         selected_choice: usize,
         state: &anox_ape::ApeState,
-        runtime: &ApeEffectRuntime,
+        runtime: &mut ApeEffectRuntime,
         mouse_virtual: Option<(f32, f32)>,
     ) -> Vec<UiBatch> {
         let game_window = is_ape_game_window(active);
@@ -1789,21 +1789,48 @@ impl HudAssets {
         }
 
         // Set2DCursor picture at the virtual mouse (trailing hotspot
-        // numbers are not honored - documented simplification).
+        // numbers are not honored - documented simplification). With
+        // `gl_cursortrail`, fading ghosts of recent cursor positions
+        // are sampled (once per UI build) and drawn underneath.
+        let trail_on = console_cursor_trail(runtime);
+        if !trail_on {
+            runtime.cursor_trail.clear();
+        } else if let Some(pos) = mouse_virtual {
+            push_cursor_trail(runtime, pos);
+        }
         if let (Some(args), Some((mx, my))) = (&runtime.ape2d_cursor, mouse_virtual) {
             if let Some(path) = args.first().filter(|p| !p.eq_ignore_ascii_case("default")) {
                 if let Some(tex) = self.resolve_ape_picture(data_dir, path) {
+                    let mut quads = Vec::new();
+                    if trail_on {
+                        let n = runtime.cursor_trail.len();
+                        for (i, (tx, ty)) in runtime.cursor_trail.iter().enumerate() {
+                            if i + 1 == n {
+                                continue; // current position drawn full-alpha below
+                            }
+                            let (sx, sy) = to_screen(*tx, *ty);
+                            quads.push(UiQuad {
+                                x: sx,
+                                y: sy,
+                                w: tex.width as f32 * scale,
+                                h: tex.height as f32 * scale,
+                                uv: full_uv,
+                                color: [1.0, 1.0, 1.0, 0.45 * (i as f32 + 1.0) / (n as f32 + 1.0)],
+                            });
+                        }
+                    }
                     let (sx, sy) = to_screen(mx, my);
+                    quads.push(UiQuad {
+                        x: sx,
+                        y: sy,
+                        w: tex.width as f32 * scale,
+                        h: tex.height as f32 * scale,
+                        uv: full_uv,
+                        color: [1.0; 4],
+                    });
                     batches.push(UiBatch {
                         texture: tex.clone(),
-                        quads: vec![UiQuad {
-                            x: sx,
-                            y: sy,
-                            w: tex.width as f32 * scale,
-                            h: tex.height as f32 * scale,
-                            uv: full_uv,
-                            color: [1.0; 4],
-                        }],
+                        quads,
                     });
                 }
             }
@@ -5030,6 +5057,10 @@ pub struct ApeEffectRuntime {
     /// Current retail camera mode (`caminit`/`camkill`/
     /// `cam_anoxmariomode`); persists across maps like cvars.
     pub camera_mode: CameraMode,
+    /// Recent APE 2D cursor positions for the `gl_cursortrail` ghost
+    /// trail (oldest first, capped at [`CURSOR_TRAIL_MAX`]); sampled
+    /// in `build_ape_window_ui` while the cvar is on.
+    pub cursor_trail: Vec<(f32, f32)>,
     /// Map-entry APE effects collected from the worldspawn `"sequence"`
     /// switch at map load (Milestone 29), drained by the walking loop
     /// through the same `pending_ape_effects` path as dialogue effects.
@@ -5095,6 +5126,7 @@ impl ApeEffectRuntime {
         self.pending_close_dialogue = false;
         self.pending_battlewin = false;
         self.pending_battle_resets.clear();
+        self.cursor_trail.clear();
     }
 }
 
@@ -5271,6 +5303,36 @@ pub fn console_show_battle_grid(runtime: &ApeEffectRuntime) -> bool {
     console_var_f32(runtime, "showbattlegrid")
         .map(|v| v != 0.0)
         .unwrap_or(false)
+}
+
+/// Console `gl_cursortrail 1` receiver state (default: off; retail
+/// global15/hephaestus switches enable it around custom-cursor UI,
+/// global15 also mirroring it into the `anox_cursortrailstate`
+/// gamevar through the normal `gamevar` verb).
+pub fn console_cursor_trail(runtime: &ApeEffectRuntime) -> bool {
+    console_var_f32(runtime, "gl_cursortrail")
+        .map(|v| v != 0.0)
+        .unwrap_or(false)
+}
+
+/// Maximum ghost-cursor samples retained for the trail.
+pub const CURSOR_TRAIL_MAX: usize = 16;
+
+/// Records a cursor sample for the `gl_cursortrail` ghost trail:
+/// ignored while within 3 virtual units of the last sample, oldest
+/// dropped past [`CURSOR_TRAIL_MAX`].
+pub fn push_cursor_trail(runtime: &mut ApeEffectRuntime, pos: (f32, f32)) {
+    if let Some(last) = runtime.cursor_trail.last() {
+        let dx = pos.0 - last.0;
+        let dy = pos.1 - last.1;
+        if dx * dx + dy * dy < 9.0 {
+            return;
+        }
+    }
+    runtime.cursor_trail.push(pos);
+    if runtime.cursor_trail.len() > CURSOR_TRAIL_MAX {
+        runtime.cursor_trail.remove(0);
+    }
 }
 
 /// Flat ground markers for every tactical node (retail
@@ -10614,7 +10676,7 @@ fn run_walking(
                                     &session.active,
                                     session.selected_choice,
                                     &ape_state,
-                                    &effect_runtime,
+                                    &mut effect_runtime,
                                     Some(virtual_mouse),
                                 )
                             } else if let Some((npc_i, line_i)) = active_dialogue {
@@ -13642,6 +13704,13 @@ fn run_minigame_demo(
     };
     inventory.items.insert("Old Vistin Pistol".to_string(), 1);
     let mut runtime = ApeEffectRuntime::default();
+    // Demo aid: ANOX_CURSOR_TRAIL=1 enables the retail gl_cursortrail
+    // ghost trail for screenshots (the scripted mouse sweep shows it).
+    if std::env::var_os("ANOX_CURSOR_TRAIL").is_some() {
+        runtime
+            .console_vars
+            .insert("gl_cursortrail".to_string(), "1".to_string());
+    }
     let mut ape_state = anox_ape::ApeState::new();
 
     // Weapon equip verification (real catalog damage/usable_by).
@@ -13839,7 +13908,7 @@ fn run_minigame_demo(
                         &sess.active,
                         sess.selected_choice,
                         &ape_state,
-                        &runtime,
+                        &mut runtime,
                         Some(virtual_mouse),
                     );
                     renderer.set_ui(&ui);
@@ -13888,7 +13957,7 @@ fn run_minigame_demo(
                             &sess.active,
                             sess.selected_choice,
                             &ape_state,
-                            &runtime,
+                            &mut runtime,
                             Some(virtual_mouse),
                         );
                         let shot_proj =
@@ -14246,7 +14315,7 @@ fn run_walking_minigame(
                         &sess.active,
                         sess.selected_choice,
                         &ape_state,
-                        &runtime,
+                        &mut runtime,
                         Some(virtual_mouse),
                     );
                     renderer.set_ui(&ui);

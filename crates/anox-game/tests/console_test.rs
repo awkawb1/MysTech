@@ -13,11 +13,11 @@ use std::path::PathBuf;
 use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
-    classify_ape_effects, console_clear_to_black, console_degree_bounds, console_draw_entities,
-    console_fog, console_fov_deg, console_mouse_sens, console_noclip, console_player_box,
-    console_show_battle_grid, console_slot_save_path, console_walk_speed, parse_doors,
-    process_ape_effects, resolve_bind_command, ApeEffectRuntime, ApeEngineAction, CameraMode,
-    PartyInventory, PlayerBox, DEFAULT_MOUSE_SENS,
+    classify_ape_effects, console_clear_to_black, console_cursor_trail, console_degree_bounds,
+    console_draw_entities, console_fog, console_fov_deg, console_mouse_sens, console_noclip,
+    console_player_box, console_show_battle_grid, console_slot_save_path, console_walk_speed,
+    parse_doors, process_ape_effects, push_cursor_trail, resolve_bind_command, ApeEffectRuntime,
+    ApeEngineAction, CameraMode, PartyInventory, PlayerBox, CURSOR_TRAIL_MAX, DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
 use glam::Vec3;
@@ -464,4 +464,32 @@ fn camera_mode_verbs_classify_and_transition() {
         console_degree_bounds(&h.runtime, "cylcam_yawbounds"),
         Some((270.0, 180.0))
     );
+}
+
+#[test]
+fn cursor_trail_toggle_and_sampling() {
+    let Some(mut h) = Harness::new() else { return };
+    assert!(!console_cursor_trail(&h.runtime), "default off");
+    h.console("gl_cursortrail 1");
+    assert!(console_cursor_trail(&h.runtime));
+    h.console("gl_cursortrail 0");
+    assert!(!console_cursor_trail(&h.runtime));
+    h.console("gl_cursortrail 1");
+
+    // Too-close samples are ignored; the cap drops the oldest.
+    push_cursor_trail(&mut h.runtime, (100.0, 100.0));
+    push_cursor_trail(&mut h.runtime, (101.0, 100.0));
+    assert_eq!(
+        h.runtime.cursor_trail.len(),
+        1,
+        "sub-3-unit move not sampled"
+    );
+    for i in 0..40 {
+        push_cursor_trail(&mut h.runtime, (100.0 + i as f32 * 10.0, 100.0));
+    }
+    assert_eq!(h.runtime.cursor_trail.len(), CURSOR_TRAIL_MAX);
+    assert_eq!(h.runtime.cursor_trail.last(), Some(&(490.0, 100.0)));
+
+    h.runtime.clear_map_scoped();
+    assert!(h.runtime.cursor_trail.is_empty(), "trail is map-scoped");
 }

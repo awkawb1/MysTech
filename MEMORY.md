@@ -1246,7 +1246,6 @@ entries once they're no longer relevant.
   receiver" entry below), battle verbs `battlewin`/`resetbattle` and
   render toggles `r_drawentities`/`gl_cleartoblack` (see "Battle-verb
   + render-toggle receivers" entry below). Stored-but-not-applied:
-  `gl_cursortrail` (no cursor-trail rendering in the menu UI),
   `r_mapsizewarning` (no warning is emitted),
   `photo_toggle` (Cordicam photo mode, 1 site), and the Mario orbit
   follow-cam itself (mode state recorded and bounds applied — see
@@ -1373,6 +1372,25 @@ entries once they're no longer relevant.
   max channel delta 190). Note the green streak artifacts in
   those captures are a pre-existing APD cast-particle artifact
   (identical with grid off), not grid markers.
+  "gl_cursortrail ghost-cursor trail": survey found `gl_cursortrail 1`
+  in global15 (paired with `gamevar anox_cursortrailstate 1`, which
+  the normal gamevar verb already sets) and hephaestus switches
+  toggling 1/0 around custom-cursor UI; `Set2DCursor` itself is at
+  82 switches (minigame cursors: ox/ct tiles/elevator/onegate,
+  mostly animated multi-frame sets + hotspot/size args — we draw
+  frame 0 at texture size, pre-existing simplification). Implemented
+  in `build_ape_window_ui` (signature now `&mut ApeEffectRuntime`):
+  while `console_cursor_trail` is on, each UI build samples the
+  virtual mouse via `push_cursor_trail` (min 3 virtual-unit spacing,
+  `CURSOR_TRAIL_MAX` 16 samples, cleared map-scoped and whenever
+  the cvar is off) and emits fading ghost quads of the cursor pic
+  (alpha ramp up to 0.45, oldest first) under the full-alpha
+  current cursor. Default/no-pic cursors draw nothing (existing
+  simplification), so the trail only appears under a real
+  `Set2DCursor` picture. Verified by cursor_trail_toggle_and_
+  sampling (console_test) and an inspected `--minigame-demo ox`
+  screenshot with `ANOX_CURSOR_TRAIL=1` (row of fading yellow
+  arrow ghosts along the scripted mouse sweep).
 
 ## Workflow conventions
 
