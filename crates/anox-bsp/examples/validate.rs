@@ -22,6 +22,13 @@ fn main() -> ExitCode {
     let names: Vec<String> = archive.entries().iter().map(|e| e.name.clone()).collect();
 
     let mut problems = 0u64;
+    // trigger_changelevel exact-containment checks (see module docs)
+    let mut trig_total = 0u64;
+    let mut trig_center_fail = 0u64;
+    let mut trig_outside_exact = 0u64;
+    let mut trig_origin_nonzero = 0u64;
+    let mut trig_grid_samples = 0u64;
+    let mut trig_grid_disagree = 0u64;
     for name in &names {
         let data = archive.extract(name).expect("extract bsp");
         let bsp = match BspFile::parse(&data) {
@@ -154,8 +161,76 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        // trigger_changelevel: exact point-in-brush containment via the
+        // trigger submodel's own head_node tree must (a) contain the
+        // model's AABB center for every trigger, (b) never contain
+        // points just outside the AABB, and (c) only ever be asked in
+        // world space (no entity "origin" key, Model::origin == 0).
+        // Grid disagreements vs the AABB are reported, not gated: angled
+        // and single-leaf trigger brushes legitimately differ from their
+        // bounding box.
+        for ent in anox_bsp::parse_entities(&bsp.entities) {
+            if ent.get("classname").map(String::as_str) != Some("trigger_changelevel") {
+                continue;
+            }
+            trig_total += 1;
+            let model_idx = ent
+                .get("model")
+                .and_then(|m| m.strip_prefix('*'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&k| k > 0 && k < bsp.models.len());
+            let Some(model_idx) = model_idx else {
+                println!("{name}: trigger_changelevel with unresolvable model field {:?}", ent.get("model"));
+                problems += 1;
+                continue;
+            };
+            let model = &bsp.models[model_idx];
+            if ent.contains_key("origin") || (model.origin.x != 0.0 || model.origin.y != 0.0 || model.origin.z != 0.0) {
+                trig_origin_nonzero += 1;
+                println!("{name}: trigger model {model_idx} has an origin offset (entity origin key present: {})", ent.contains_key("origin"));
+                problems += 1;
+            }
+            let (mins, maxs) = (model.mins, model.maxs);
+            let at = |fx: f32, fy: f32, fz: f32| anox_bsp::Vec3 {
+                x: mins.x + (maxs.x - mins.x) * fx,
+                y: mins.y + (maxs.y - mins.y) * fy,
+                z: mins.z + (maxs.z - mins.z) * fz,
+            };
+            if !bsp.point_in_model(model_idx, at(0.5, 0.5, 0.5)) {
+                trig_center_fail += 1;
+                println!("{name}: trigger model {model_idx} AABB center is not exact-inside");
+                problems += 1;
+            }
+            for &(fx, fy, fz) in &[
+                (-0.05f32, 0.5f32, 0.5f32),
+                (1.05, 0.5, 0.5),
+                (0.5, -0.05, 0.5),
+                (0.5, 1.05, 0.5),
+                (0.5, 0.5, -0.05),
+                (0.5, 0.5, 1.05),
+            ] {
+                if bsp.point_in_model(model_idx, at(fx, fy, fz)) {
+                    trig_outside_exact += 1;
+                    problems += 1;
+                }
+            }
+            for &fx in &[0.05f32, 0.25, 0.5, 0.75, 0.95] {
+                for &fy in &[0.05f32, 0.25, 0.5, 0.75, 0.95] {
+                    for &fz in &[0.05f32, 0.25, 0.5, 0.75, 0.95] {
+                        trig_grid_samples += 1;
+                        if !bsp.point_in_model(model_idx, at(fx, fy, fz)) {
+                            trig_grid_disagree += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
+    println!(
+        "trigger_changelevel exact containment: {trig_total} triggers, center_fail={trig_center_fail}, outside_but_exact={trig_outside_exact}, origin_nonzero={trig_origin_nonzero}, AABB-vs-exact interior-grid disagreements={trig_grid_disagree}/{trig_grid_samples} (informational)"
+    );
     println!("{} maps checked, {problems} problems found", names.len());
     if problems == 0 {
         ExitCode::SUCCESS

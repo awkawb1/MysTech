@@ -364,7 +364,18 @@ impl BspFile {
     /// of range for this file (would indicate a malformed BSP, not normal
     /// runtime input).
     pub fn leaf_at(&self, point: Vec3) -> &Leaf {
-        let mut index = self.models[0].head_node;
+        self.leaf_at_in(self.models[0].head_node, point)
+    }
+
+    /// Like [`leaf_at`](Self::leaf_at), but walks the tree rooted at an
+    /// arbitrary `head_node` — e.g. a brush submodel's own
+    /// `models[k].head_node` (as passed to [`trace_box`](Self::trace_box)),
+    /// whose geometry `point` must be expressed in to match (brush
+    /// submodels without an entity `"origin"` key store geometry directly
+    /// in world space; confirmed for all 104 retail `trigger_changelevel`
+    /// brushes, whose models also all have `Model::origin == 0`).
+    pub fn leaf_at_in(&self, head_node: i32, point: Vec3) -> &Leaf {
+        let mut index = head_node;
         loop {
             if index < 0 {
                 let leaf_index = (-index - 1) as usize;
@@ -375,6 +386,59 @@ impl BspFile {
             let dist = point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z - plane.dist;
             index = if dist >= 0.0 { node.children[0] } else { node.children[1] };
         }
+    }
+
+    /// Exact point-in-brush test for one submodel: walks
+    /// `models[model_index]`'s tree to `point`'s leaf (in the same
+    /// coordinate space as [`leaf_at_in`](Self::leaf_at_in)) and reports
+    /// whether the point is inside any of that leaf's brushes.
+    ///
+    /// Two cases, both confirmed across all 104 retail
+    /// `trigger_changelevel` brushes: tree submodels subdivide leaves by
+    /// brush planes, so a [`CONTENTS_SOLID`] leaf already means "inside"
+    /// (98/104 triggers); single-leaf submodels (`head_node < 0`, one
+    /// 6-sided brush whose `contents = 0x08010000` has the solid bit
+    /// clear — 6/104 triggers) classify every point into the same leaf,
+    /// so containment is decided by testing the point against each leaf
+    /// brush's side planes instead. Returns `false` for an out-of-range
+    /// `model_index` rather than panicking.
+    pub fn point_in_model(&self, model_index: usize, point: Vec3) -> bool {
+        let Some(model) = self.models.get(model_index) else {
+            return false;
+        };
+        let leaf = self.leaf_at_in(model.head_node, point);
+        if leaf.contents & CONTENTS_SOLID != 0 {
+            return true;
+        }
+        let first = leaf.first_leaf_brush as usize;
+        let count = leaf.num_leaf_brushes as usize;
+        for bi in first..first + count {
+            let Some(&brush_index) = self.leaf_brushes.get(bi) else {
+                continue;
+            };
+            let Some(brush) = self.brushes.get(brush_index as usize) else {
+                continue;
+            };
+            if brush.num_sides <= 0 {
+                continue;
+            }
+            let side_first = brush.first_side.max(0) as usize;
+            let inside = (side_first..side_first + brush.num_sides as usize).all(|si| {
+                let Some(side) = self.brush_sides.get(si) else {
+                    return false;
+                };
+                let Some(plane) = self.planes.get(side.plane_num as usize) else {
+                    return false;
+                };
+                point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z
+                    - plane.dist
+                    <= 0.0
+            });
+            if inside {
+                return true;
+            }
+        }
+        false
     }
 
     /// Decodes the `VISIBILITY` lump into a queryable [`Pvs`] (potentially

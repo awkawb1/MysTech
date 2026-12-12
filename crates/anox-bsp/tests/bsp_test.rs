@@ -152,6 +152,50 @@ fn trace_box_finds_floor_at_player_start_on_every_fixture() {
     }
 }
 
+/// `leaf_at_in` with the worldspawn head node must agree with `leaf_at`
+/// everywhere, and `point_in_model` must classify every fixture map's
+/// `trigger_changelevel` AABB center as inside its brush (the
+/// single-leaf trigger variant included — see `point_in_model` docs).
+#[test]
+fn leaf_at_in_matches_leaf_at_and_trigger_centers_are_inside() {
+    for name in ["zordos.bsp", "tubbys.bsp", "mburger.bsp"] {
+        let bsp = load(name);
+        let head = bsp.models[0].head_node;
+        for p in [
+            Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            Vec3 { x: 100.0, y: -200.0, z: 50.0 },
+            Vec3 { x: -1000.0, y: 1000.0, z: -1000.0 },
+        ] {
+            assert_eq!(
+                bsp.leaf_at_in(head, p).contents,
+                bsp.leaf_at(p).contents,
+                "{name}: leaf_at_in(world head) disagrees with leaf_at at {p:?}"
+            );
+        }
+        assert!(!bsp.point_in_model(usize::MAX, Vec3 { x: 0.0, y: 0.0, z: 0.0 }), "{name}: out-of-range model must not panic or match");
+
+        let blocks = parse_entities(&bsp.entities);
+        for ent in blocks.iter().filter(|e| e.get("classname").map(String::as_str) == Some("trigger_changelevel")) {
+            let model_idx: usize = ent["model"].trim_start_matches('*').parse().expect("trigger model field");
+            let m = &bsp.models[model_idx];
+            let center = Vec3 {
+                x: (m.mins.x + m.maxs.x) / 2.0,
+                y: (m.mins.y + m.maxs.y) / 2.0,
+                z: (m.mins.z + m.maxs.z) / 2.0,
+            };
+            assert!(
+                bsp.point_in_model(model_idx, center),
+                "{name}: trigger model {model_idx} AABB center must be exact-inside"
+            );
+            let outside = Vec3 { x: m.mins.x - 10.0, y: center.y, z: center.z };
+            assert!(
+                !bsp.point_in_model(model_idx, outside),
+                "{name}: trigger model {model_idx} must not contain points outside its AABB"
+            );
+        }
+    }
+}
+
 /// A box already overlapping solid geometry reports `start_solid`, and
 /// (when the whole trace segment stays inside the same brush) a
 /// `fraction` of exactly `0.0` - confirmed by tracing from the raw
