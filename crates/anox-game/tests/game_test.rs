@@ -12,7 +12,7 @@ use anox_game::{
     parse_doors, party_member_spec, pick_waypoints, process_ape_effects, resolve_battlestart_bed,
     save_game, shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels,
     split_ape_command, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
-    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    standing_on_train, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
     ApeEffectRuntime, ApeEngineAction, BattleCombatant, DrawnPic, LootRng, PartyInventory, QuestLog, resolve_equipped_weapons,
     SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
@@ -554,6 +554,83 @@ fn walking_physics_and_doors_on_zordos_fixture() {
     assert!(
         grounded,
         "player dropped onto floor should remain grounded on step"
+    );
+}
+
+#[test]
+fn standing_on_train_carries_the_player_with_its_live_offset() {
+    let Ok(raw) = std::fs::read(zordos_fixture()) else {
+        eprintln!("skipping: zordos.bsp fixture not present");
+        return;
+    };
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+
+    // A real floor point (from the world's own head_node, standing in for
+    // a "train" here - the geometry source doesn't matter for this test,
+    // only that `standing_on_train`'s local-offset trace against a real
+    // head_node behaves correctly) must register as "standing on" it, and
+    // a point high in open air must not.
+    let waypoints = pick_waypoints(&bsp, 1);
+    let solids = solid_submodels(&bsp);
+    let doors = parse_doors(&bsp);
+    let grounded_eye = drop_to_floor(&bsp, &solids, &doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    // Above the map's own world bounds (not just "500 units up", which can
+    // still land inside a room on a floor above in a multi-story map like
+    // zordos.bsp) - guaranteed clear of all real geometry.
+    let airborne_eye = Vec3::new(
+        grounded_eye.x,
+        grounded_eye.y,
+        bsp.models[0].maxs.z as f32 + 1000.0,
+    );
+
+    let mut train = TrainState {
+        model_idx: 0,
+        head_node: bsp.models[0].head_node,
+        targetname: Some("test".to_string()),
+        sequence: None,
+        base_offset: Vec3::ZERO,
+        closed_mins: Vec3::ZERO,
+        closed_maxs: Vec3::ZERO,
+        rest_mins: Vec3::ZERO,
+        speed: 100.0,
+        stops: vec![
+            TrainStop { name: None, delta: Vec3::ZERO },
+            TrainStop { name: Some("up".to_string()), delta: Vec3::new(0.0, 0.0, 50.0) },
+        ],
+        current_stop: 0,
+        dest_stop: 0,
+        direction: 1,
+        current_offset: Vec3::ZERO,
+        moving: false,
+    };
+    assert!(
+        standing_on_train(&bsp, &train, grounded_eye),
+        "a real floor point should register as standing on the world's own head_node"
+    );
+    assert!(
+        !standing_on_train(&bsp, &train, airborne_eye),
+        "a point 500 units in open air should not register as standing on anything"
+    );
+
+    // Carrying math: a rider standing on the train before it moves gets
+    // the train's exact per-tick delta added to their position, matching
+    // the real walking loop's `eye += new_offset - old_offset`.
+    assert!(fire_train(std::slice::from_mut(&mut train), "test", None));
+    let mut rider = grounded_eye;
+    let mut ticks = 0;
+    while train.moving && ticks < 1000 {
+        let riding = standing_on_train(&bsp, &train, rider);
+        let old_offset = train.current_offset;
+        update_trains(std::slice::from_mut(&mut train), 0.05);
+        if riding {
+            rider += train.current_offset - old_offset;
+        }
+        ticks += 1;
+    }
+    assert!(!train.moving, "train should have finished travelling");
+    assert!(
+        rider.distance(grounded_eye + Vec3::new(0.0, 0.0, 50.0)) < 0.01,
+        "rider should have been carried the train's full travel delta, got {rider:?}"
     );
 }
 

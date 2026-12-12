@@ -666,6 +666,28 @@ pub fn drop_to_floor(
         .unwrap_or(pos)
 }
 
+/// True if `eye`'s player hull is resting on `train`'s solid at its current
+/// live offset (a short downward probe against just that one train, mirroring
+/// `ground_probe`/`trace_combined`'s per-solid loop but scoped to a single
+/// `head_node` so the caller can tell *which* solid the player is standing
+/// on - `trace_combined`'s own `Trace` doesn't report that). Used to carry a
+/// standing player along with a moving `func_train` (previously: trains
+/// collided at their live offset but a standing player wasn't carried,
+/// same limitation as sliding doors).
+pub fn standing_on_train(bsp: &BspFile, train: &TrainState, eye: Vec3) -> bool {
+    let offset = train.collision_offset();
+    let local_start = to_bsp_vec(eye - offset);
+    let local_end = to_bsp_vec(eye - offset - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE));
+    let t = bsp.trace_box(
+        train.head_node,
+        local_start,
+        local_end,
+        to_bsp_vec(PLAYER_MINS),
+        to_bsp_vec(PLAYER_MAXS),
+    );
+    t.fraction < 1.0
+}
+
 /// One tick of real walking physics (gravity, ground snap, Quake-style
 /// slide-move + step-up): given the current eye position/vertical velocity
 /// and a desired horizontal move direction (already scaled to
@@ -6641,6 +6663,23 @@ fn run_train_demo(
     let mut saved_after = false;
     let mut ticks = 0u32;
 
+    // Player-carrying verification: a simulated rider standing on the
+    // platform's rest-pose top surface, right above its center, must ride
+    // the elevator all the way up rather than being left behind (the real
+    // bug this demo now also checks for: trains previously collided at
+    // their live offset but didn't carry a standing player, same
+    // limitation as sliding doors).
+    let rider_start = Vec3::new(
+        (scene.trains[train_idx].closed_mins.x + scene.trains[train_idx].closed_maxs.x) * 0.5,
+        (scene.trains[train_idx].closed_mins.y + scene.trains[train_idx].closed_maxs.y) * 0.5,
+        scene.trains[train_idx].closed_maxs.z - PLAYER_MINS.z,
+    );
+    assert!(
+        standing_on_train(&scene.bsp, &scene.trains[train_idx], rider_start),
+        "rider_start should rest on the dockelevator's platform before it moves"
+    );
+    let mut rider_eye = rider_start;
+
     event_loop
         .run(move |event, elwt| {
             if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
@@ -6648,7 +6687,12 @@ fn run_train_demo(
             }
             if let Event::AboutToWait = event {
                 ticks += 1;
+                let riding = standing_on_train(&scene.bsp, &scene.trains[train_idx], rider_eye);
+                let old_offset = scene.trains[train_idx].current_offset;
                 update_trains(&mut scene.trains, VIRTUAL_DT);
+                if riding {
+                    rider_eye += scene.trains[train_idx].current_offset - old_offset;
+                }
                 sync_train_solids(&mut scene.solids, &scene.trains);
                 let xforms = combined_submodel_transforms(&scene.doors, &scene.trains);
                 let view = Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
@@ -6676,6 +6720,16 @@ fn run_train_demo(
                         scene.trains[train_idx].current_stop,
                         scene.trains[train_idx].dest_stop,
                         "train should have arrived at its corner4 stop"
+                    );
+                    assert!(
+                        (rider_eye - rider_start).distance(dest_delta) < 0.01,
+                        "rider should have been carried the full dest_delta ({dest_delta:?}), \
+                         actually moved {:?}",
+                        rider_eye - rider_start
+                    );
+                    println!(
+                        "train-demo: rider carried {:?} (dest_delta={dest_delta:?})",
+                        rider_eye - rider_start
                     );
                     let img = render_headless_models_with_sky_and_doors(
                         &scene.map_mesh,
@@ -8505,6 +8559,16 @@ fn run_walking(
                     // fire arrival `sequence` switches (temple buttons),
                     // edge-trigger `trigger_elevator` proximity, and keep
                     // train collision solids synced to the live offsets.
+                    // Player-carrying: note which train (if any) the player
+                    // is standing on *before* this tick's movement, so its
+                    // delta can be added to `eye` afterward - a standing
+                    // player previously didn't ride a moving train at all
+                    // (same limitation as sliding doors).
+                    let riding_train = scene
+                        .trains
+                        .iter()
+                        .position(|t| standing_on_train(&scene.bsp, t, eye));
+                    let old_train_offset = riding_train.map(|i| scene.trains[i].current_offset);
                     let arrived_seqs: Vec<String> = {
                         let arrived = update_trains(&mut scene.trains, dt);
                         arrived
@@ -8512,6 +8576,9 @@ fn run_walking(
                             .filter_map(|&i| scene.trains.get(i).and_then(|t| t.sequence.clone()))
                             .collect()
                     };
+                    if let (Some(i), Some(old_offset)) = (riding_train, old_train_offset) {
+                        eye += scene.trains[i].current_offset - old_offset;
+                    }
                     for seq in &arrived_seqs {
                         if let (Some(ape), Some(flow_id)) = (
                             scene.gameflow_ape.as_ref(),
