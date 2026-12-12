@@ -56,6 +56,27 @@
 //! - `'O'` Goto/NextWindow string (e.g. `"6:0102"`)
 //! - `'E'` End of window
 //!
+//! Historical note: an earlier pass over the pre-compiled string layout
+//! left three things "unpinned" that the compiled format above resolves
+//! completely (all re-confirmed corpus-wide: 175/175 files parse to
+//! exact EOF with zero skipped bytes — the parser contains no
+//! skip/seek at all, and unknown fragment tags are errors):
+//! - The header values are dparse constants, enforced on parse:
+//!   `magic = 317` (dparse v3.17), dialogue header `-1`, switch header
+//!   `-2` (the latter two are section sentinels, not fields).
+//! - The "~48-byte binary sub-records between tag strings, plausibly
+//!   camera/timing data with embedded `f32`-looking values" are the
+//!   `'M'` cam and `'Y'` talk fragments sitting between the title/body
+//!   strings of a dialogue window: `'M'` encodes to a modal/minimum 46
+//!   bytes (5,348/6,766 records; 4 short strings + 12 `u16` params —
+//!   the "embedded floats" in old hex dumps) and `'Y'` to 46–62 bytes
+//!   (modal 52; 4 strings + 2 `u32`).
+//! - Player choices need no count field or heuristic: each `'C'`
+//!   fragment carries its own `flow_id`, and
+//!   [`ApeFile::dialogue_lines`] projects strictly-parsed compiled
+//!   windows (speaker/body/side-filtered) with those exact choices —
+//!   1,355 choices across 363 choice-bearing lines corpus-wide.
+//!
 //! ## `#switch` record
 //!
 //! Starts with `id: u32 LE`, followed by a pre-order tree of `SwitchNode`
