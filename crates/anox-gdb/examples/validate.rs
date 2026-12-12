@@ -163,6 +163,76 @@ fn main() {
         "expected FreezeCubist to classify as Freeze tier 3 (great, buy_value=2000)"
     );
 
+    // Hex Core: 13 get_host hosts (shape == Function group sizes, all
+    // slots "open"), 128 device HexNode requirements, 3 balance objects.
+    let mut host_count = 0usize;
+    let mut hex_total = 0usize;
+    for o in db.mystech() {
+        hex_total += o.hex_nodes().len();
+        let Some(host) = o.mystech_host() else { continue };
+        host_count += 1;
+        let group_sizes: Vec<u32> = host.functions.iter().map(|g| g.len() as u32).collect();
+        let mut padded = group_sizes.clone();
+        padded.resize(3, 0);
+        assert_eq!(
+            host.shape.as_slice(),
+            padded.as_slice(),
+            "{}: desc shape {:?} != Function group sizes {:?}",
+            o.name,
+            host.shape,
+            group_sizes
+        );
+        assert!(
+            host.functions.iter().flatten().all(|v| v == "open"),
+            "{}: expected all host slots to be \"open\"",
+            o.name
+        );
+    }
+    println!("hex core: {host_count} hosts, {hex_total} device HexNode requirements");
+    assert_eq!(host_count, 13, "expected exactly 13 get_host Hex Core hosts");
+    assert_eq!(hex_total, 128, "expected exactly 128 HexNode requirement fields across devices");
+    assert_eq!(
+        db.get("Fireslag").map(|o| o.hex_nodes()),
+        Some(vec![anox_gdb::HexNodeReq {
+            color: anox_gdb::HexColor::Red,
+            beetle: anox_gdb::MystechElement::Poison,
+            count: 1,
+        }]),
+        "expected Fireslag hex_nodes == [Red=GreenBeetle x1]"
+    );
+    assert_eq!(
+        db.get("Elementor Host").and_then(|o| o.mystech_host()),
+        Some(anox_gdb::MystechHost {
+            host_name: "Elementor Host".to_string(),
+            shape: [1, 0, 0],
+            functions: vec![vec!["open".to_string()]],
+        }),
+        "expected Elementor Host to decode as shape [1,0,0] with one open slot"
+    );
+    let wranges = db.get("Weapon Damage Balance").map(|o| o.weapon_damage_ranges()).unwrap_or_default();
+    assert_eq!(wranges.len(), 7, "expected 7 weapon damage ranges");
+    assert_eq!(wranges.first().map(|r| r.begin.as_str()), Some("whacks"));
+    assert_eq!(wranges.last().map(|r| r.end.as_str()), Some("supergod"));
+    assert_eq!(
+        db.get("Mystech Effect Energy Levels").map(|o| o.mystech_energy_levels()),
+        Some(vec![2, 32, 512, 1296, 1872, 2656, 10000, 100000]),
+        "expected the 8 retail mystech energy output levels"
+    );
+    assert_eq!(
+        db.get("Mystech Damage Balance").map(|o| o.mystech_damage_keys()),
+        Some(vec![
+            "fireslag_level".to_string(),
+            "routubes1_second".to_string(),
+            "krapton".to_string(),
+            "firestorm_level".to_string(),
+            "harmonic_level".to_string(),
+            "ultimate".to_string(),
+            "supergod".to_string(),
+            "BOB".to_string(),
+        ]),
+        "expected the 8 retail mystech damage-balance keys"
+    );
+
     if failures > 0 || unknown_kinds > 0 || name_collisions > 0 || drop_parse_empty > 0 || mystech_classified != 40 {
         process::exit(1);
     }

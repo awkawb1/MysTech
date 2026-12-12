@@ -54,8 +54,15 @@
 //!   - `#mystech` (56) — MysTech devices and Elementor hosts (`Function1a..`,
 //!     `HexNode*`, `buy_value`, `sell_value`); 40/56 are real attack devices
 //!     (8 elemental families × 5 power tiers) further classified by
-//!     [`mystech_element`]/[`mystech_tier`], the remaining 16 being Hex
-//!     Core host/balance config entries
+//!     [`mystech_element`]/[`mystech_tier`] and carrying Hex Core crafting
+//!     requirements decoded by [`GdbObject::hex_nodes`] (128
+//!     `HexNode<Color> = "<Beetle>, <count>"` fields). The remaining 16 are
+//!     Hex Core host/balance configs: 13 `get_host` slot-shape hosts in
+//!     `elementor.gdb` decoded by [`GdbObject::mystech_host`] (`(a-b-c)`
+//!     desc tuple = `Function{g}{a,b,c}` group sizes, all slots `"open"`),
+//!     plus 3 `levels.gdb` balance objects decoded by
+//!     [`GdbObject::weapon_damage_ranges`], [`GdbObject::mystech_damage_keys`]
+//!     and [`GdbObject::mystech_energy_levels`]
 //!   - `#npc` (7) — playable party members (`Boots`, `Grumpos`, `Stiletto`,
 //!     `PAL`, `Rho`, `Democratus`, `Paco`)
 //! - **Field types** (4 observed across all 5,745 retail fields, 184 distinct
@@ -300,6 +307,182 @@ impl GdbObject {
     pub fn battle_drop(&self) -> Option<Vec<DropEntry>> {
         self.get_str("battle_drop").map(parse_battle_drop)
     }
+
+    /// Decodes this `#mystech` device's Hex Core node requirements from
+    /// its `HexNode<Color> = "<Beetle>, <count>"` fields, in source
+    /// order (128 fields across the 40 retail attack devices; every one
+    /// parses — see [`HexNodeReq`]). Empty for non-device objects.
+    pub fn hex_nodes(&self) -> Vec<HexNodeReq> {
+        self.fields
+            .iter()
+            .filter_map(|f| {
+                let color_name = f.name.strip_prefix("HexNode")?;
+                let raw = f.value.as_str()?;
+                let (beetle, count) = raw.split_once(',')?;
+                Some(HexNodeReq {
+                    color: HexColor::from_name(color_name),
+                    beetle: mystech_element_from_beetle(beetle)?,
+                    count: count.trim().parse().ok()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Decodes a Hex Core host (`classname = "get_host"`, 13 retail
+    /// objects in `elementor.gdb`) into its slot shape and function
+    /// groups. Returns `None` for non-host objects. See [`MystechHost`].
+    pub fn mystech_host(&self) -> Option<MystechHost> {
+        if self.get_str("classname") != Some("get_host") {
+            return None;
+        }
+        let host_name = self.get_str("host_name")?.to_string();
+        let desc = self.get_str("desc")?;
+        let inner = desc.split('(').nth(1)?.split(')').next()?;
+        let mut shape = [0u32; 3];
+        for (i, part) in inner.split('-').take(3).enumerate() {
+            shape[i] = part.trim().parse().ok()?;
+        }
+        let functions: Vec<Vec<String>> = (1..=3u32)
+            .map(|g| {
+                ['a', 'b', 'c']
+                    .iter()
+                    .filter_map(|s| self.get_str(&format!("Function{g}{s}")))
+                    .map(str::to_string)
+                    .collect::<Vec<String>>()
+            })
+            .filter(|group| !group.is_empty())
+            .collect();
+        Some(MystechHost { host_name, shape, functions })
+    }
+
+    /// Decodes a Weapon Damage Balance object's `begin_N`/`end_N`
+    /// map-name ranges, in numeric order (7 ranges in the one retail
+    /// object). Empty for objects without the series.
+    pub fn weapon_damage_ranges(&self) -> Vec<WeaponDamageRange> {
+        let mut out = Vec::new();
+        let mut n = 1u32;
+        while let (Some(begin), Some(end)) = (
+            self.get_str(&format!("begin_{n}")),
+            self.get_str(&format!("end_{n}")),
+        ) {
+            out.push(WeaponDamageRange {
+                begin: begin.to_string(),
+                end: end.to_string(),
+            });
+            n += 1;
+        }
+        out
+    }
+
+    /// Decodes a Mystech Damage Balance object's `damage_N` string
+    /// series, in numeric order (8 entries in the one retail object).
+    pub fn mystech_damage_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut n = 1u32;
+        while let Some(v) = self.get_str(&format!("damage_{n}")) {
+            out.push(v.to_string());
+            n += 1;
+        }
+        out
+    }
+
+    /// Decodes a Mystech Effect Energy Levels object's `output_N` int
+    /// series, in numeric order (8 entries in the one retail object:
+    /// `2, 32, 512, 1296, 1872, 2656, 10000, 100000`).
+    pub fn mystech_energy_levels(&self) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut n = 1u32;
+        while let Some(v) = self.get_int(&format!("output_{n}")) {
+            out.push(v);
+            n += 1;
+        }
+        out
+    }
+}
+
+/// One Hex Core node color, from a device's `HexNode<Color>` field name
+/// suffix. The seven retail colors are `Red`, `Green`, `White`,
+/// `Yellow`, `Purple`, `Cyan`, `Blue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HexColor {
+    Red,
+    Green,
+    White,
+    Yellow,
+    Purple,
+    Cyan,
+    Blue,
+    Other(String),
+}
+
+impl HexColor {
+    /// Parses a `HexNode*` field-name suffix (case-insensitive).
+    pub fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "red" => Self::Red,
+            "green" => Self::Green,
+            "white" => Self::White,
+            "yellow" => Self::Yellow,
+            "purple" => Self::Purple,
+            "cyan" => Self::Cyan,
+            "blue" => Self::Blue,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// Short uppercase label for UI/log text (e.g. `"RED"`).
+    pub fn label(&self) -> String {
+        match self {
+            Self::Red => "RED".to_string(),
+            Self::Green => "GREEN".to_string(),
+            Self::White => "WHITE".to_string(),
+            Self::Yellow => "YELLOW".to_string(),
+            Self::Purple => "PURPLE".to_string(),
+            Self::Cyan => "CYAN".to_string(),
+            Self::Blue => "BLUE".to_string(),
+            Self::Other(s) => s.to_ascii_uppercase(),
+        }
+    }
+}
+
+/// One Hex Core crafting requirement from a `#mystech` attack device:
+/// a colored node socket filled with `<count>` of one beetle type
+/// (raw field form `HexNodeRed = "GreenBeetle,1"`). All 128 retail
+/// fields parse under this grammar; observed beetle tokens are
+/// Cyan/Green/White/Yellow Beetle — the required beetle does not
+/// follow mechanically from the node color (e.g. `HexNodeRed` takes
+/// GreenBeetle in tiers 1–4 but YellowBeetle in tier 5 "Harmonic"
+/// devices), so it is decoded per-field, never derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexNodeReq {
+    pub color: HexColor,
+    pub beetle: MystechElement,
+    pub count: u32,
+}
+
+/// A decoded Hex Core host device (`classname = "get_host"`; 13 retail
+/// objects in `elementor.gdb`, all with `buy_value 500` /
+/// `sell_value 240`). A host is 1–3 "function" groups of 1–3 slots
+/// each; `shape` is the `(a-b-c)` tuple in its `desc` (slots per
+/// function, confirmed equal to the `Function{g}{a,b,c}` field group
+/// sizes for all 13), and `functions` holds the slot values in order
+/// (every retail slot is the string `"open"` — an unfilled socket).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MystechHost {
+    pub host_name: String,
+    pub shape: [u32; 3],
+    pub functions: Vec<Vec<String>>,
+}
+
+/// One map-name range from a Weapon Damage Balance object
+/// (`begin_N`/`end_N` string pair): weapon damage scaling bands over
+/// the game's progression regions, chained end-to-start in retail
+/// data (`whacks`→`chamber`, `votowne`→`routubes1_second`, … →
+/// `ultimate`→`supergod`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponDamageRange {
+    pub begin: String,
+    pub end: String,
 }
 
 /// One entry in a `#monster` object's `"battle_drop"` reward table.
@@ -413,7 +596,13 @@ impl MystechElement {
 /// `*Balance`/`*Levels` config objects).
 pub fn mystech_element(obj: &GdbObject) -> Option<MystechElement> {
     let first = obj.get_str("Function1a")?.split(',').next()?.trim();
-    match first {
+    mystech_element_from_beetle(first)
+}
+
+/// Maps a `"*Beetle"` token (e.g. `"RedBeetle"` in a device's
+/// `"Function1a"` or a `HexNode*` requirement) to its elemental family.
+pub fn mystech_element_from_beetle(token: &str) -> Option<MystechElement> {
+    match token.trim() {
         "RedBeetle" => Some(MystechElement::Fire),
         "GreenBeetle" => Some(MystechElement::Poison),
         "YellowBeetle" => Some(MystechElement::Insanity),
