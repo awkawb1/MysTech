@@ -38,6 +38,7 @@ cargo test --workspace
 cargo clippy --workspace -- -D warnings
 cargo test -p anox-ctc                      # single crate
 cargo test -p anox-render --test render_test some_test_name   # single test
+just validate anox-bsp               # one crate's examples/validate.rs against ANOXDATA_PATH (.env) or an explicit path as 2nd arg
 ```
 
 `anox-render` and `anox-game` additionally need a working Vulkan adapter at runtime (wgpu rendering). `flake.nix`'s devShell wires up `LD_LIBRARY_PATH`/`VK_ICD_FILENAMES` for this on NixOS. If using a plain `nix-shell -p` instead of `nix develop`/the devShell (e.g. if a modified/new `flake.nix` isn't tracked yet, since flakes require `git`-tracked sources), export the same two variables by hand — see the comment above `shellHook` in `flake.nix` for exactly what it does and why both are needed (NixOS doesn't search the Nix store for runtime `dlopen`, and ICD discovery isn't a Nix concept).
