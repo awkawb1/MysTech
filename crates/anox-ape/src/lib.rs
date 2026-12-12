@@ -1007,16 +1007,55 @@ impl ApeFile {
             .cloned()
             .unwrap_or_else(|| "left".to_string());
 
-        let picture = w
+        let images: Vec<ActiveImage> = w
             .images
             .iter()
+            .filter(|img| state.eval_bool(img.condition.as_ref()))
+            .map(|img| ActiveImage {
+                path: state.substitute_vars(&img.path),
+                geometry: img
+                    .geometry
+                    .iter()
+                    .map(|g| g.as_ref().map(|e| state.eval_float(e)))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("image geometry has 4 slots"),
+                flags: img.flags,
+            })
+            .collect();
+
+        let picture = images
+            .iter()
             .find(|img| {
-                state.eval_bool(img.condition.as_ref())
-                    && (img.path.contains(".pcx")
-                        || img.path.contains(".tga")
-                        || img.path.contains(".png"))
+                let p = img.path.to_ascii_lowercase();
+                p.contains(".pcx") || p.contains(".tga") || p.contains(".png")
             })
             .map(|img| img.path.clone());
+
+        let xyprints: Vec<ActiveXyPrint> = w
+            .xyprints
+            .iter()
+            .filter(|xy| state.eval_bool(xy.condition.as_ref()))
+            .map(|xy| ActiveXyPrint {
+                text: state.format_text(&xy.text, &xy.params),
+                style: xy.style.clone(),
+                coords: xy
+                    .coords
+                    .iter()
+                    .map(|c| c.as_ref().map(|e| state.eval_float(e)))
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("xyprint coords have 6 slots"),
+            })
+            .collect();
+
+        let geometry = w.geometry.as_ref().map(|g| {
+            g.iter()
+                .map(|e| e.as_ref().map(|expr| state.eval_float(expr)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("window geometry has 4 slots")
+        });
 
         let choices = w
             .choices
@@ -1036,6 +1075,11 @@ impl ApeFile {
             text,
             side,
             picture,
+            images,
+            xyprints,
+            geometry,
+            flags: w.flags,
+            win_style: w.win_style.clone(),
             choices,
             goto_flow,
             finish_console: w.finish_console.clone(),
@@ -1125,6 +1169,10 @@ impl ApeFile {
     }
 
     fn follow_flow_into(&self, target_id: u32, state: &mut ApeState, out: &mut ApeExecResult) {
+        if target_id == 0 {
+            // `0:0` return sentinel (see `exec_switch_inner`): no routing.
+            return;
+        }
         if self.window(target_id).is_some() {
             out.next_window = Some(target_id);
             out.closed = false;
@@ -1173,6 +1221,13 @@ impl ApeFile {
             match self.exec_node(root, state, out, budget) {
                 ControlFlow::Continue => return,
                 ControlFlow::Goto(target_id) => {
+                    // Flow id 0 (`Goto 0:0`) is the retail switch-return
+                    // sentinel - abort this switch with no routing (every
+                    // mini-game sub-switch and think abort ends this way;
+                    // confirmed in pooper.ape/bugaboo.ape, Milestone 30).
+                    if target_id == 0 {
+                        return;
+                    }
                     if self.window(target_id).is_some() {
                         out.next_window = Some(target_id);
                         out.closed = false;
@@ -1469,6 +1524,30 @@ pub struct ActiveChoice {
     pub flow_id: u32,
 }
 
+/// One evaluated `'I'` image fragment of an active window (Milestone 30):
+/// the condition held, `$var$` placeholders in the path were substituted
+/// from current gamevars, and the geometry expressions were evaluated.
+/// `geometry` is `[x, y, w, h]` in the window's virtual coordinate space;
+/// `None` entries mean "unspecified" (renderers fall back to the texture's
+/// natural size / origin).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveImage {
+    pub path: String,
+    pub geometry: [Option<f32>; 4],
+    pub flags: u32,
+}
+
+/// One evaluated `'P'` XYPrint text fragment of an active window
+/// (Milestone 30): condition held, printf params formatted, coordinates
+/// evaluated. `coords` layout follows the compiled fragment (`[x, y, ...]`
+/// plus style scalars this renderer ignores).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveXyPrint {
+    pub text: String,
+    pub style: String,
+    pub coords: [Option<f32>; 6],
+}
+
 /// An active `#window` after evaluating conditional titles/bodies/choices and
 /// running its entry hooks.
 #[derive(Debug, Clone, PartialEq)]
@@ -1478,6 +1557,21 @@ pub struct ActiveWindow {
     pub text: String,
     pub side: String,
     pub picture: Option<String>,
+    /// Evaluated image fragments (Milestone 30) - the arcade/mini-game
+    /// screens are built entirely from these (`bugaboo.ape` window
+    /// `500000001` has 89 of them, each positioned/sized/shown per-frame
+    /// from gamevars by its think switch).
+    pub images: Vec<ActiveImage>,
+    /// Evaluated XYPrint text overlays (Milestone 30).
+    pub xyprints: Vec<ActiveXyPrint>,
+    /// Evaluated window geometry `[x, y, w, h]` in virtual coordinates when
+    /// the compiled window carries one (arcade windows do: bugaboo/pooper
+    /// use `[184, 88, 240, 272]`).
+    pub geometry: Option<[Option<f32>; 4]>,
+    /// Raw compiled window flags (arcade/game windows carry `0x20000002`).
+    pub flags: u32,
+    /// Compiled window style name (`style_apearcade` for the arcade games).
+    pub win_style: Option<String>,
     pub choices: Vec<ActiveChoice>,
     pub goto_flow: Option<u32>,
     pub finish_console: Option<String>,
@@ -1529,6 +1623,70 @@ pub struct ApeExecResult {
     pub effects: Vec<ApeEffect>,
 }
 
+/// Host-fed engine values behind the `func_*` builtin variables
+/// (Milestone 30): the retail APE engine computed these itself
+/// (`func_mousex`, `func_gametime`, `func_charinparty[...]`, `func_cvar[...]`,
+/// ...), so a host interpreter must supply them per frame. All default to
+/// zero/empty, which reproduces the pre-Milestone-30 behavior for callers
+/// that never feed the environment.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApeEngineEnv {
+    /// Milliseconds since the host session started (`func_gametime`).
+    pub gametime_ms: f32,
+    /// Milliseconds since the current map loaded (`func_maptime`).
+    pub maptime_ms: f32,
+    /// Milliseconds of battle time (`func_battletime`).
+    pub battle_time_ms: f32,
+    /// Free-running millisecond timer (`func_timer`).
+    pub timer_ms: f32,
+    /// Mouse position in the window's virtual coordinate space
+    /// (`func_mousex`/`func_mousey`, also mirrored into the plain
+    /// `mousex`/`mousey` gamevars by the walking runtime).
+    pub mousex: f32,
+    pub mousey: f32,
+    /// Mouse motion since the last tick (`func_mousedx`/`func_mousedy`).
+    pub mousedx: f32,
+    pub mousedy: f32,
+    /// Mouse-button bitmask (`func_mouseb`); bit 0 is left (documented
+    /// reimplementation choice - no retail source in this repo pins the
+    /// bit assignment).
+    pub mouseb: f32,
+    /// Entity under the cursor (`func_cursorentity`), 0 when none.
+    pub cursor_entity: f32,
+    /// Damage of the last battle hit (`func_lastbattledamage`).
+    pub last_battle_damage: f32,
+    /// Console variables by lowercase name (`func_cvar[...]`).
+    pub cvars: HashMap<String, f32>,
+    /// Lowercase short party-member ids (`func_charinparty[boots]` etc.).
+    pub party: Vec<String>,
+}
+
+/// Splits a `func_*` argument list on top-level commas (commas inside a
+/// nested `[...]` group belong to the inner call).
+fn split_func_args(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in src.chars() {
+        match ch {
+            '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() || !out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Persistent APE gamevar and quest execution state (case-insensitive variable
 /// names, matching `dparse`'s lowercase variable hashing).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1539,6 +1697,11 @@ pub struct ApeState {
     completed_quests: HashSet<String>,
     items: HashMap<String, u32>,
     money: u32,
+    /// Host-fed values for `func_*` builtins (Milestone 30).
+    pub engine: ApeEngineEnv,
+    /// LCG state for `func_drand`/`func_frand` (interior mutability: builtin
+    /// evaluation happens through `&self` reads).
+    rng: std::cell::Cell<u64>,
 }
 
 impl ApeState {
@@ -1554,10 +1717,205 @@ impl ApeState {
     }
 
     pub fn get_float(&self, name: &str) -> f32 {
-        self.float_vars
-            .get(&Self::norm_key(name))
-            .copied()
-            .unwrap_or(0.0)
+        let key = Self::norm_key(name);
+        if let Some(v) = self.eval_func_builtin(&key) {
+            return v;
+        }
+        self.float_vars.get(&key).copied().unwrap_or(0.0)
+    }
+
+    /// Next pseudo-random `u64` (splitmix64 - deterministic per `ApeState`,
+    /// matching this interpreter's no-external-entropy design).
+    fn next_rand(&self) -> u64 {
+        let mut x = self.rng.get();
+        if x == 0 {
+            x = 0x2545_F491_4F6C_DD1D;
+        }
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.rng.set(x);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Evaluates one `func_*` builtin variable (Milestone 30), or `None`
+    /// when `key` is not a builtin name. The retail engine computed these
+    /// itself - corpus survey found 29 builtin names across all 175 files:
+    /// pure math (`abs`, `ceil`, `trunc`, `div`, `mod`, `pow`, `sqrt`,
+    /// degree trig `dsin`/`dcos`), random (`drand`, `frand`), string
+    /// conversion (`atof`), and host state (`gametime`, `maptime`,
+    /// `battletime`, `timer`, `mousex/y/dx/dy`, `mouseb`, `cursorentity`,
+    /// `cvar`, `charinparty`, `charindexinparty`, `lastbattledamage`).
+    /// Argument forms seen in retail logic: `$var$`, `@var`, `@var$`,
+    /// bare literals, bare names (string arguments such as
+    /// `func_charinparty[boots]`), and nested `func_*` names
+    /// (`func_mod[ func_gametime, 1000 ]`). Range/bit conventions for
+    /// `drand` (inclusive integer), `frand` (`[0,1)`), `mouseb` bit 0,
+    /// and `charindexinparty` missing-member (`-1`) are documented
+    /// reimplementation choices - no retail source here pins them.
+    fn eval_func_builtin(&self, key: &str) -> Option<f32> {
+        let rest = key.strip_prefix("func_")?;
+        let (name, arg_src) = match rest.split_once('[') {
+            Some((n, a)) => (n, Some(a.trim_end_matches(']'))),
+            None => (rest, None),
+        };
+        let args: Vec<String> = arg_src
+            .map(|a| split_func_args(a).into_iter().map(|s| s.trim().to_string()).collect())
+            .unwrap_or_default();
+        let num = |i: usize| -> f32 { args.get(i).map(|a| self.func_arg_float(a)).unwrap_or(0.0) };
+        let sarg = |i: usize| -> String { args.get(i).map(|a| self.func_arg_string(a)).unwrap_or_default() };
+        Some(match name {
+            "abs" => num(0).abs(),
+            "ceil" => num(0).ceil(),
+            "trunc" => num(0).trunc(),
+            "div" => {
+                let d = num(1);
+                if d == 0.0 { 0.0 } else { num(0) / d }
+            }
+            "mod" => {
+                let d = num(1);
+                if d == 0.0 { 0.0 } else { num(0) % d }
+            }
+            "pow" => num(0).powf(num(1)),
+            "sqrt" => num(0).max(0.0).sqrt(),
+            "dsin" => num(0).to_radians().sin(),
+            "dcos" => num(0).to_radians().cos(),
+            "drand" => {
+                let (lo, hi) = (num(0), num(1));
+                let span = (hi - lo).trunc() as i64;
+                if span <= 0 {
+                    lo
+                } else {
+                    lo + (self.next_rand() % (span as u64 + 1)) as f32
+                }
+            }
+            "frand" => (self.next_rand() % 1_000_000) as f32 / 1_000_000.0,
+            "atof" => sarg(0).trim().parse::<f32>().unwrap_or(0.0),
+            "gametime" => self.engine.gametime_ms,
+            "maptime" => self.engine.maptime_ms,
+            "battletime" => self.engine.battle_time_ms,
+            "timer" => self.engine.timer_ms,
+            "mousex" => self.engine.mousex,
+            "mousey" => self.engine.mousey,
+            "mousedx" => self.engine.mousedx,
+            "mousedy" => self.engine.mousedy,
+            "mouseb" => self.engine.mouseb,
+            "cursorentity" => self.engine.cursor_entity,
+            "lastbattledamage" => self.engine.last_battle_damage,
+            "cvar" => self
+                .engine
+                .cvars
+                .get(&Self::norm_key(&sarg(0)))
+                .copied()
+                .unwrap_or(0.0),
+            "charinparty" => {
+                let want = Self::norm_key(&sarg(0));
+                if self.engine.party.iter().any(|p| Self::norm_key(p) == want) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "charindexinparty" => {
+                let want = Self::norm_key(&sarg(0));
+                self.engine
+                    .party
+                    .iter()
+                    .position(|p| Self::norm_key(p) == want)
+                    .map(|i| i as f32)
+                    .unwrap_or(-1.0)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Resolves one `func_*` argument to a float: `$var$`/`@var` variable
+    /// references, nested `func_*` names, numeric literals, and bare names
+    /// (variable lookup, defaulting to 0).
+    fn func_arg_float(&self, arg: &str) -> f32 {
+        let a = arg.trim();
+        if let Ok(n) = a.parse::<f32>() {
+            return n;
+        }
+        if a.starts_with('$') && a.ends_with('$') && a.len() > 2 {
+            let inner = &a[1..a.len() - 1];
+            // `$@name$`/`$name$`: float var when set, else numeric text of
+            // a string var of the same name.
+            if self.float_vars.contains_key(&Self::norm_key(inner)) {
+                return self.get_float(inner);
+            }
+            return self.get_string(inner).trim().parse::<f32>().unwrap_or(0.0);
+        }
+        if a.to_ascii_lowercase().starts_with("func_") {
+            return self.get_float(a);
+        }
+        self.get_float(a)
+    }
+
+    /// Resolves one `func_*` argument to a string: `$var$`/`@var$` string
+    /// references, bare names as literal text (party ids), numeric literals.
+    fn func_arg_string(&self, arg: &str) -> String {
+        let a = arg.trim();
+        if a.starts_with('$') && a.ends_with('$') && a.len() > 2 {
+            let inner = &a[1..a.len() - 1];
+            let s = self.get_string(inner);
+            if !s.is_empty() {
+                return s.to_string();
+            }
+            let v = self.get_float(inner);
+            return if v.fract() == 0.0 {
+                format!("{}", v as i64)
+            } else {
+                format!("{v}")
+            };
+        }
+        if a.starts_with('@') {
+            let s = self.get_string(a);
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+        a.trim_start_matches('@').to_string()
+    }
+
+    /// Substitutes `$name$` placeholders from current gamevars (Milestone
+    /// 30): used for image-fragment paths such as `pooper/num$tenThousands$.PCX`
+    /// and `Bugaboo\ship$shipCounter$.PCX`. Float values format as integers
+    /// when integral (sprite-frame counters are), otherwise trimmed;
+    /// string vars substitute their text; anything else formats the float
+    /// var (0 when unset - retail counters always hold a value by the time
+    /// their sprites can show, gated by the fragment condition).
+    pub fn substitute_vars(&self, template: &str) -> String {
+        if !template.contains('$') {
+            return template.to_string();
+        }
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(start) = rest.find('$') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('$') else {
+                out.push('$');
+                out.push_str(after);
+                return out;
+            };
+            let name = &after[..end];
+            let s = self.get_string(name);
+            if !s.is_empty() {
+                out.push_str(s);
+            } else {
+                let v = self.get_float(name);
+                if v.fract() == 0.0 {
+                    out.push_str(&format!("{}", v as i64));
+                } else {
+                    out.push_str(&format!("{v}"));
+                }
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     pub fn set_float(&mut self, name: &str, value: f32) {

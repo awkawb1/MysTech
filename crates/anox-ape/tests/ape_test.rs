@@ -572,3 +572,63 @@ fn switch_interpreter_applies_inventory_and_money_commands() {
         ]
     );
 }
+
+#[test]
+fn func_builtins_evaluate_math_and_engine_state() {
+    let mut state = ApeState::new();
+    state.set_float("tryX", 37.0);
+    state.set_float("dx", -4.0);
+    assert_eq!(state.get_float("func_div[$tryX$,16]"), 37.0 / 16.0);
+    assert_eq!(state.get_float("func_mod[$tryX$,16]"), 5.0);
+    assert_eq!(state.get_float("func_abs[@dx]"), 4.0);
+    assert_eq!(state.get_float("func_trunc[$tryX$]"), 37.0);
+    assert_eq!(state.get_float("func_ceil[37.2]"), 38.0);
+    assert_eq!(state.get_float("func_sqrt[16]"), 4.0);
+    assert_eq!(state.get_float("func_pow[2,10]"), 1024.0);
+    assert!((state.get_float("func_dsin[90]") - 1.0).abs() < 1e-5);
+    assert!((state.get_float("func_dcos[180]") + 1.0).abs() < 1e-5);
+
+    state.engine.gametime_ms = 12_345.0;
+    assert_eq!(state.get_float("func_mod[ func_gametime, 1000 ]"), 345.0);
+    state.engine.mousex = 320.0;
+    assert_eq!(state.get_float("func_mouseX"), 320.0);
+    state.engine.party = vec!["boots".into(), "stiletto".into()];
+    assert_eq!(state.get_float("func_charinparty[boots]"), 1.0);
+    assert_eq!(state.get_float("func_charinparty[paco]"), 0.0);
+    assert_eq!(state.get_float("func_charindexinparty[stiletto]"), 1.0);
+    assert_eq!(state.get_float("func_charindexinparty[paco]"), -1.0);
+    state.engine.cvars.insert("sensitivity".into(), 3.0);
+    assert_eq!(state.get_float("func_cvar[sensitivity]"), 3.0);
+    assert_eq!(state.get_float("func_cvar[missing_cvar]"), 0.0);
+
+    state.set_string("numstr", "42.5");
+    assert_eq!(state.get_float("func_atof[@numstr$]"), 42.5);
+
+    // drand stays inside its inclusive range; frand inside [0,1).
+    for _ in 0..64 {
+        let v = state.get_float("func_drand[0,230]");
+        assert!((0.0..=230.0).contains(&v), "drand out of range: {v}");
+        let f = state.get_float("func_frand");
+        assert!((0.0..1.0).contains(&f), "frand out of range: {f}");
+    }
+    // Unknown func_ names fall through to plain var lookup (0).
+    assert_eq!(state.get_float("func_nosuchthing"), 0.0);
+}
+
+#[test]
+fn substitute_vars_formats_image_path_counters() {
+    let mut state = ApeState::new();
+    state.set_float("tenThousands", 3.0);
+    state.set_float("shipCounter", 7.0);
+    state.set_string("mazeType", "2");
+    assert_eq!(
+        state.substitute_vars("pooper/num$tenThousands$.PCX"),
+        "pooper/num3.PCX"
+    );
+    assert_eq!(
+        state.substitute_vars("Bugaboo\\ship$shipCounter$.PCX"),
+        "Bugaboo\\ship7.PCX"
+    );
+    assert_eq!(state.substitute_vars("pooper/maze$mazeType$.PCX"), "pooper/maze2.PCX");
+    assert_eq!(state.substitute_vars("plain/path.pcx"), "plain/path.pcx");
+}
