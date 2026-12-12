@@ -1247,7 +1247,7 @@ entries once they're no longer relevant.
   render toggles `r_drawentities`/`gl_cleartoblack` (see "Battle-verb
   + render-toggle receivers" entry below). Stored-but-not-applied:
   `r_mapsizewarning` (no warning is emitted),
-  `photo_toggle` (Cordicam photo mode, 1 site), and the Mario orbit
+  the Mario orbit
   follow-cam itself (mode state recorded and bounds applied — see
   "Camera-mode receivers" entry below). Bind dispatch and the
    invoke/save-load drains live in `run_walking` only (not the
@@ -1391,6 +1391,33 @@ entries once they're no longer relevant.
   sampling (console_test) and an inspected `--minigame-demo ox`
   screenshot with `ANOX_CURSOR_TRAIL=1` (row of fading yellow
   arrow ghosts along the scripted mouse sweep).
+  "Cordicam photo mode": survey found Console `photo_toggle` x1
+  (global02 switch 1010001, gated on owning the Cordicam Digital
+  Camera `special` item via is_in_inventory branches) and Extern
+  `photo_findentity <var> sequence|targetname <spec>` x48: bricksc
+  `@poo` over 12 sequence specs (evidence hunt), bricksd/tours
+  singletons, whitendon CLUE1-3 treeclue/fenceclue/roofclue and
+  redcount1-8 redbipidri1-8 by targetname. `anox.exe` strings show
+  captures save as `%s/save/%s/photos/anoxsaveshot%d.tga` (%N
+  sequential); `gamex86.dll` has a `PHOTO` string. Semantics
+  inferred from APE contexts: spec identifies the entity to
+  photograph (BSP `sequence` key or `targetname`), var is the
+  success flag the owning switch later checks. Implemented:
+  `photo_toggle` -> pending toggle drained in run_walking
+  (`photo_mode` freezes wish movement, mouse-look stays live,
+  center crosshair via `photo_crosshair`); mouse1 shutter calls
+  `capture_photo` (headless render of the live scene, next free
+  `photos/anoxsaveshot<N>.tga` via `save_tga_rgb24` uncompressed
+  24-bit bottom-up TGA, cwd-relative `photos/` instead of the
+  retail save-slot dir — documented approximation), then frames
+  each pending target (`photo_target_origin` + `photo_in_frame`,
+  12-degree cone) setting its var to 1.0 and completing it.
+  Targets/photo_mode are map-scoped. Verified by
+  photo_verbs_classify_process_and_map_scope_clear (console_test),
+  photo_target_resolution_framing_and_tga (game_test: resolution,
+  framing, crosshair, byte-exact TGA), and a temporary-example
+  end-to-end probe on real populated zordos (npc_zordo framed,
+  var set, TGA visually inspected — correct frame/orientation).
 
 ## Workflow conventions
 

@@ -10,16 +10,18 @@ use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
     battle_force_victory, battle_grid_particles, changelevel_volumes, clamp_yaw_degrees,
     classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs,
-    parse_doors, party_member_spec, pick_waypoints, process_ape_effects, rearm_monster_triggers,
-    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
+    parse_doors, party_member_spec, photo_crosshair, photo_in_frame, photo_target_origin,
+    pick_waypoints, process_ape_effects, rearm_monster_triggers, resolve_battlestart_bed,
+    resolve_equipped_weapons, resolve_music_segment_clip, save_game, save_tga_rgb24,
     shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
     standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
     swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
     ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
     ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
-    MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog, SaveGame,
-    ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
+    MystechIngredient, MystechRecipe, PartyInventory, PhotoTarget, PhotoTargetKind, PlayerBox,
+    QuestLog, SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
+    WALK_SPEED,
 };
 use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
@@ -1879,4 +1881,85 @@ fn battle_grid_particles_mark_occupied_nodes_warm() {
     assert!(parts
         .iter()
         .all(|p| p.radius == 24.0 && p.additive && p.texture.is_none()));
+}
+
+#[test]
+fn photo_target_resolution_framing_and_tga() {
+    let entities: Vec<std::collections::HashMap<String, String>> = vec![
+        [
+            ("classname".to_string(), "npc_zordo".to_string()),
+            ("targetname".to_string(), "zordo".to_string()),
+            ("sequence".to_string(), "6:0110".to_string()),
+            ("origin".to_string(), "375 933 -2303".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        [
+            ("classname".to_string(), "info_player_start".to_string()),
+            ("origin".to_string(), "0 0 0".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+    ];
+    let by_seq = PhotoTarget {
+        var: "@poo".to_string(),
+        kind: PhotoTargetKind::Sequence,
+        spec: "6:0110".to_string(),
+        done: false,
+    };
+    let by_name = PhotoTarget {
+        var: "CLUE1".to_string(),
+        kind: PhotoTargetKind::Targetname,
+        spec: "ZORDO".to_string(),
+        done: false,
+    };
+    let miss = PhotoTarget {
+        var: "x".to_string(),
+        kind: PhotoTargetKind::Targetname,
+        spec: "nobody".to_string(),
+        done: false,
+    };
+    assert_eq!(
+        photo_target_origin(&entities, &by_seq),
+        Some(Vec3::new(375.0, 933.0, -2303.0))
+    );
+    assert_eq!(
+        photo_target_origin(&entities, &by_name),
+        Some(Vec3::new(375.0, 933.0, -2303.0)),
+        "targetname match is case-insensitive"
+    );
+    assert_eq!(photo_target_origin(&entities, &miss), None);
+
+    let eye = Vec3::ZERO;
+    let fwd = Vec3::X;
+    assert!(photo_in_frame(eye, fwd, Vec3::new(100.0, 5.0, 0.0), 12.0));
+    assert!(!photo_in_frame(eye, fwd, Vec3::new(100.0, 60.0, 0.0), 12.0));
+    assert!(
+        !photo_in_frame(eye, fwd, Vec3::new(-50.0, 0.0, 0.0), 12.0),
+        "behind camera"
+    );
+
+    // Crosshair: four arms around the center gap.
+    let cross = photo_crosshair(1280.0, 720.0);
+    assert_eq!(cross.quads.len(), 4);
+    assert!(cross.quads.iter().all(|q| q.color == [1.0, 1.0, 1.0, 0.9]));
+
+    // TGA: 18-byte header + bottom-up BGR rows.
+    let dir = unique_temp_dir("photo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.tga");
+    let rgba: Vec<u8> = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, // top row: red, green
+        0, 0, 255, 255, 255, 255, 255, 255, // bottom row: blue, white
+    ];
+    save_tga_rgb24(&path, &rgba, 2, 2).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 18 + 12);
+    assert_eq!(bytes[2], 2, "uncompressed true-color");
+    assert_eq!(u16::from_le_bytes([bytes[12], bytes[13]]), 2, "width");
+    assert_eq!(bytes[16], 24, "24bpp");
+    // Bottom-left origin: first stored pixel is bottom-left (blue -> BGR 255,0,0).
+    assert_eq!(&bytes[18..21], &[255, 0, 0]);
+    assert_eq!(&bytes[21..24], &[255, 255, 255], "bottom-right white");
+    assert_eq!(&bytes[24..27], &[0, 0, 255], "top-left red as BGR");
 }

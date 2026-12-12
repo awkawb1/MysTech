@@ -3301,6 +3301,25 @@ pub struct ArcadeGame {
     pub picture: String,
 }
 
+/// How a [`PhotoTarget`] identifies its BSP entity
+/// (`photo_findentity <var> sequence|targetname <spec>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotoTargetKind {
+    /// Entity whose `"sequence"` key equals the spec (bank:entry).
+    Sequence,
+    /// Entity whose `"targetname"` key equals the spec.
+    Targetname,
+}
+
+/// One registered photo-evidence target (see [`PhotoTargetKind`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhotoTarget {
+    pub var: String,
+    pub kind: PhotoTargetKind,
+    pub spec: String,
+    pub done: bool,
+}
+
 /// One executable engine action decoded from a single APE effect (or one
 /// `;`-separated console segment). Produced by [`classify_ape_effects`],
 /// executed by [`process_ape_effects`].
@@ -3599,6 +3618,17 @@ pub enum ApeEngineAction {
     CamMarioMode {
         enabled: bool,
     },
+    /// Console `photo_toggle`: toggle Cordicam photo mode (retail
+    /// global02 switch gates it on owning the Cordicam).
+    PhotoToggle,
+    /// Extern `photo_findentity <var> sequence|targetname <spec>`:
+    /// register an evidence target; a shutter capture framing the
+    /// entity sets `<var>` to 1 in `ApeState`.
+    PhotoFindEntity {
+        var: String,
+        kind: PhotoTargetKind,
+        spec: String,
+    },
     /// A surveyed retail console variable assignment (`gl_fog ...`,
     /// `fov 90`, `cl_forwardspeed 80`, ...): stored in
     /// [`ApeEffectRuntime::console_vars`]; receivers that exist in the
@@ -3765,6 +3795,23 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
         "cam_anoxmariomode" => vec![ApeEngineAction::CamMarioMode {
             enabled: arg(&args, 0) == "1",
         }],
+        "photo_findentity" => {
+            let kind = match arg(&args, 1).to_ascii_lowercase().as_str() {
+                "sequence" => Some(PhotoTargetKind::Sequence),
+                "targetname" => Some(PhotoTargetKind::Targetname),
+                _ => None,
+            };
+            match kind {
+                Some(kind) => vec![ApeEngineAction::PhotoFindEntity {
+                    var: arg(&args, 0),
+                    kind,
+                    spec: arg(&args, 2),
+                }],
+                None => vec![ApeEngineAction::Ignored {
+                    verb: "photo_findentity".to_string(),
+                }],
+            }
+        }
         "create_party" => vec![ApeEngineAction::CreateParty {
             id: arg(&args, 0).parse::<u32>().unwrap_or(0),
             members: args.get(1..).map(|m| m.to_vec()).unwrap_or_default(),
@@ -3899,6 +3946,7 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
             "cam_anoxmariomode" => out.push(ApeEngineAction::CamMarioMode {
                 enabled: arg(&args, 0) == "1",
             }),
+            "photo_toggle" => out.push(ApeEngineAction::PhotoToggle),
             "msound_playfile" => out.push(ApeEngineAction::PlaySound {
                 path: arg(&args, 0),
             }),
@@ -5057,6 +5105,13 @@ pub struct ApeEffectRuntime {
     /// Current retail camera mode (`caminit`/`camkill`/
     /// `cam_anoxmariomode`); persists across maps like cvars.
     pub camera_mode: CameraMode,
+    /// Cordicam photo mode on/off (`photo_toggle`); while on, walking
+    /// movement is frozen and mouse1 is the shutter (see
+    /// [`capture_photo`]).
+    pub photo_mode: bool,
+    pub pending_photo_toggle: bool,
+    /// Registered `photo_findentity` evidence targets for this map.
+    pub photo_targets: Vec<PhotoTarget>,
     /// Recent APE 2D cursor positions for the `gl_cursortrail` ghost
     /// trail (oldest first, capped at [`CURSOR_TRAIL_MAX`]); sampled
     /// in `build_ape_window_ui` while the cvar is on.
@@ -5127,6 +5182,9 @@ impl ApeEffectRuntime {
         self.pending_battlewin = false;
         self.pending_battle_resets.clear();
         self.cursor_trail.clear();
+        self.photo_mode = false;
+        self.pending_photo_toggle = false;
+        self.photo_targets.clear();
     }
 }
 
@@ -5280,6 +5338,151 @@ pub fn clamp_yaw_degrees(deg: f32, bounds: (f32, f32)) -> f32 {
     } else {
         max
     }
+}
+
+/// Resolves a [`PhotoTarget`] to a BSP entity origin: first entity
+/// whose `"sequence"`/`"targetname"` key matches the spec
+/// (case-insensitive), with a parseable `"origin"`.
+pub fn photo_target_origin(
+    entities: &[std::collections::HashMap<String, String>],
+    target: &PhotoTarget,
+) -> Option<Vec3> {
+    let key = match target.kind {
+        PhotoTargetKind::Sequence => "sequence",
+        PhotoTargetKind::Targetname => "targetname",
+    };
+    entities
+        .iter()
+        .find(|e| {
+            e.get(key)
+                .is_some_and(|v| v.eq_ignore_ascii_case(&target.spec))
+        })
+        .and_then(|e| e.get("origin"))
+        .and_then(|o| parse_vec3_field(o))
+}
+
+/// True when `origin` lies within `max_deg` of the `forward` ray from
+/// `eye` (shutter framing test for photo-evidence targets).
+pub fn photo_in_frame(eye: Vec3, forward: Vec3, origin: Vec3, max_deg: f32) -> bool {
+    let to = origin - eye;
+    if to.length_squared() < 1e-6 {
+        return true;
+    }
+    forward.normalize_or_zero().dot(to.normalize_or_zero()) >= max_deg.to_radians().cos()
+}
+
+/// Writes an RGBA8 frame as an uncompressed 24-bit TGA (retail photo
+/// captures are `anoxsaveshot<N>.tga` under the save dir's photos/).
+pub fn save_tga_rgb24(
+    path: &std::path::Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    let mut out = Vec::with_capacity(18 + (width * height * 3) as usize);
+    out.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&(width as u16).to_le_bytes());
+    out.extend_from_slice(&(height as u16).to_le_bytes());
+    out.push(24);
+    out.push(0); // bottom-left origin
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i]]);
+        }
+    }
+    std::fs::write(path, out)
+}
+
+/// Next free `anoxsaveshot<N>.tga` path under `dir` (created if absent).
+pub fn next_photo_path(dir: &std::path::Path) -> std::path::PathBuf {
+    let _ = std::fs::create_dir_all(dir);
+    let mut n = 0u32;
+    while dir.join(format!("anoxsaveshot{n}.tga")).exists() {
+        n += 1;
+    }
+    dir.join(format!("anoxsaveshot{n}.tga"))
+}
+
+/// Center crosshair overlay drawn while photo mode is on (plus shape
+/// from four thin white quads around a center gap).
+pub fn photo_crosshair(width: f32, height: f32) -> anox_render::UiBatch {
+    let cx = width * 0.5;
+    let cy = height * 0.5;
+    let gap = 7.0;
+    let len = 14.0;
+    let thick = 2.0;
+    let quad = |x: f32, y: f32, w: f32, h: f32| anox_render::UiQuad {
+        x,
+        y,
+        w,
+        h,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        color: [1.0, 1.0, 1.0, 0.9],
+    };
+    anox_render::UiBatch {
+        texture: anox_render::LoadedTexture::white_1x1(),
+        quads: vec![
+            quad(cx - gap - len, cy - thick * 0.5, len, thick),
+            quad(cx + gap, cy - thick * 0.5, len, thick),
+            quad(cx - thick * 0.5, cy - gap - len, thick, len),
+            quad(cx - thick * 0.5, cy + gap, thick, len),
+        ],
+    }
+}
+
+/// Shutter capture (Cordicam `photo_toggle` mode): renders the current
+/// scene headless, saves it as the next `photos/anoxsaveshot<N>.tga`
+/// (relative to the working directory — retail puts it under the save
+/// slot's dir, a documented approximation), then checks every pending
+/// photo target against the camera forward ray: framed targets are
+/// marked done and set to 1.0 in `ape_state`. Returns the saved path.
+pub fn capture_photo(
+    scene: &Scene,
+    eye: Vec3,
+    yaw: f32,
+    pitch: f32,
+    runtime: &mut ApeEffectRuntime,
+    ape_state: &mut anox_ape::ApeState,
+) -> Option<std::path::PathBuf> {
+    let forward = Vec3::new(
+        yaw.cos() * pitch.cos(),
+        yaw.sin() * pitch.cos(),
+        pitch.sin(),
+    );
+    let view = Mat4::look_at_rh(eye, eye + forward, Vec3::Z);
+    let proj = Mat4::perspective_rh(
+        75f32.to_radians(),
+        WIDTH as f32 / HEIGHT as f32,
+        1.0,
+        8000.0,
+    );
+    let d_xforms = door_transforms(&scene.doors);
+    let img = anox_render::render_headless_models_with_sky_doors_particles_and_ui(
+        &scene.map_mesh,
+        &scene.map_textures,
+        &scene.models,
+        scene.skybox.as_ref().map(|s| (s, eye)),
+        &d_xforms,
+        &[],
+        &[],
+        proj * view,
+        WIDTH,
+        HEIGHT,
+    );
+    let path = next_photo_path(std::path::Path::new("photos"));
+    save_tga_rgb24(&path, &img.rgba, img.width, img.height).ok()?;
+    let entities = parse_entities(&scene.bsp.entities);
+    for target in runtime.photo_targets.iter_mut().filter(|t| !t.done) {
+        if let Some(origin) = photo_target_origin(&entities, target) {
+            if photo_in_frame(eye, forward, origin, 12.0) {
+                target.done = true;
+                ape_state.set_float(&target.var, 1.0);
+                println!("photo: {} photographed ({} = 1)", target.spec, target.var);
+            }
+        }
+    }
+    Some(path)
 }
 
 /// Console `r_drawentities 0` receiver state (default: draw entities).
@@ -6881,6 +7084,19 @@ pub fn process_ape_effects(
                     "ape-effect: cam_anoxmariomode {enabled} (mode={:?})",
                     runtime.camera_mode
                 );
+            }
+            ApeEngineAction::PhotoToggle => {
+                runtime.pending_photo_toggle = true;
+                println!("ape-effect: photo_toggle (queued)");
+            }
+            ApeEngineAction::PhotoFindEntity { var, kind, spec } => {
+                runtime.photo_targets.push(PhotoTarget {
+                    var: var.clone(),
+                    kind: *kind,
+                    spec: spec.clone(),
+                    done: false,
+                });
+                println!("ape-effect: photo_findentity {var} {kind:?} {spec} (registered)");
             }
             ApeEngineAction::SetConsoleVar { name, value } => {
                 runtime
@@ -9357,6 +9573,18 @@ fn run_walking(
                         pending_ape_effects.push(anox_ape::ApeEffect::Console(cmd));
                     }
                 }
+                if mouse_pressed
+                    && button == MouseButton::Left
+                    && effect_runtime.photo_mode
+                    && battle.is_none()
+                    && cutscene.is_none()
+                {
+                    if let Some(path) =
+                        capture_photo(&scene, eye, yaw, pitch, &mut effect_runtime, &mut ape_state)
+                    {
+                        println!("photo: saved {}", path.display());
+                    }
+                }
                 mouse_left_down = mouse_pressed;
                 let game_window_active = ape_dialogue
                     .as_ref()
@@ -10018,6 +10246,14 @@ fn run_walking(
                     ape_dialogue = None;
                     active_dialogue = None;
                 }
+                if effect_runtime.pending_photo_toggle {
+                    effect_runtime.pending_photo_toggle = false;
+                    effect_runtime.photo_mode = !effect_runtime.photo_mode;
+                    println!(
+                        "walking: photo mode {}",
+                        if effect_runtime.photo_mode { "ON" } else { "OFF" }
+                    );
+                }
                 if let Some(slot) = effect_runtime.pending_save_slot.take() {
                     let path = console_slot_save_path(&slot);
                     let save = SaveGame {
@@ -10331,7 +10567,7 @@ fn run_walking(
                     let right_raw = forward_flat.cross(Vec3::Z).normalize_or_zero();
                     let right = if right_raw.length_squared() > 0.0 { right_raw } else { Vec3::X };
                     let mut wish = Vec3::ZERO;
-                    if !dialogue_active && !menu_open {
+                    if !dialogue_active && !menu_open && !effect_runtime.photo_mode {
                         if keys.forward {
                             wish += forward_flat;
                         }
@@ -10651,7 +10887,7 @@ fn run_walking(
                         let ui_key = (near, active_dialogue, menu_key, shop_key, renderer.as_ref().unwrap().size());
                         if ui_key != last_ui_key {
                             let (w, h) = renderer.as_ref().unwrap().size();
-                            let ui = if menu_open {
+                            let mut ui = if menu_open {
                                 build_fatima_menu_ui(
                                     &hud,
                                     &menu_data,
@@ -10692,6 +10928,9 @@ fn run_walking(
                             } else {
                                 hud.build_ui(w, h, None, None)
                             };
+                            if effect_runtime.photo_mode {
+                                ui.push(photo_crosshair(w as f32, h as f32));
+                            }
                             renderer.as_mut().unwrap().set_ui(&ui);
                             last_ui_key = ui_key;
                         }

@@ -90,8 +90,9 @@ Authoritative detail is in the `//!` module docs in `src/lib.rs` and the
   walking physics, battle verbs `battlewin`/`resetbattle`, render
   toggles `r_drawentities`/`gl_cleartoblack`, and camera modes
   (`caminit`/`camkill`/`cam_anoxmariomode` with firstperson/cylcam
-  bounds), the `showbattlegrid` tactical-grid overlay, and the
-  `gl_cursortrail` ghost-cursor trail),
+  bounds), the `showbattlegrid` tactical-grid overlay, the
+  `gl_cursortrail` ghost-cursor trail, and Cordicam photo mode
+  (`photo_toggle`/`photo_findentity` evidence captures)),
   party/camera queries, door targets, queued `playscene`/`chainscripts`,
   ambient scripts, `np=` particles, and audio verbs.
 - **Battle** — `.bed` tactical node graph (`alisttext` edges) plus

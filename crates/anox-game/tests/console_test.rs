@@ -17,7 +17,8 @@ use anox_game::{
     console_draw_entities, console_fog, console_fov_deg, console_mouse_sens, console_noclip,
     console_player_box, console_show_battle_grid, console_slot_save_path, console_walk_speed,
     parse_doors, process_ape_effects, push_cursor_trail, resolve_bind_command, ApeEffectRuntime,
-    ApeEngineAction, CameraMode, PartyInventory, PlayerBox, CURSOR_TRAIL_MAX, DEFAULT_MOUSE_SENS,
+    ApeEngineAction, CameraMode, PartyInventory, PhotoTargetKind, PlayerBox, CURSOR_TRAIL_MAX,
+    DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
 use glam::Vec3;
@@ -492,4 +493,53 @@ fn cursor_trail_toggle_and_sampling() {
 
     h.runtime.clear_map_scoped();
     assert!(h.runtime.cursor_trail.is_empty(), "trail is map-scoped");
+}
+
+#[test]
+fn photo_verbs_classify_process_and_map_scope_clear() {
+    let actions = classify_ape_effects(&[
+        ApeEffect::Console("photo_toggle".to_string()),
+        ApeEffect::Extern("photo_findentity @poo sequence 10:0701".to_string()),
+        ApeEffect::Extern("photo_findentity redcount1 targetname redbipidri1".to_string()),
+        ApeEffect::Extern("PHOTO_FindEntity CLUE1 targetname treeclue".to_string()),
+    ]);
+    assert!(
+        matches!(actions[0], ApeEngineAction::PhotoToggle),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[1], ApeEngineAction::PhotoFindEntity { var, kind, spec }
+            if var == "@poo" && *kind == PhotoTargetKind::Sequence && spec == "10:0701"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[2], ApeEngineAction::PhotoFindEntity { var, kind, spec }
+            if var == "redcount1" && *kind == PhotoTargetKind::Targetname && spec == "redbipidri1"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[3], ApeEngineAction::PhotoFindEntity { var, kind, spec }
+            if var == "CLUE1" && *kind == PhotoTargetKind::Targetname && spec == "treeclue"),
+        "{actions:?}"
+    );
+
+    let Some(mut h) = Harness::new() else { return };
+    h.console("photo_toggle");
+    assert!(h.runtime.pending_photo_toggle);
+    h.run(&[ApeEffect::Extern(
+        "photo_findentity @poo sequence 10:0701".to_string(),
+    )]);
+    assert_eq!(h.runtime.photo_targets.len(), 1);
+    assert_eq!(h.runtime.photo_targets[0].var, "@poo");
+    assert!(!h.runtime.photo_targets[0].done);
+    assert_eq!(h.runtime.ignored_counts.get("photo_findentity"), None);
+
+    h.runtime.photo_mode = true;
+    h.runtime.clear_map_scoped();
+    assert!(!h.runtime.pending_photo_toggle);
+    assert!(
+        !h.runtime.photo_mode,
+        "photo mode does not persist across maps"
+    );
+    assert!(h.runtime.photo_targets.is_empty());
 }
