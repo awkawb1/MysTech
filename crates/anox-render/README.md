@@ -35,7 +35,10 @@ live under `screenshots/` numbered in milestone order, indexed in
   screen-space 2D HUD / dialogue overlays (`.pcx` fonts/icons), and
   exponential-squared fog on the textured passes (`FogParams`,
   `LiveRenderer::set_fog`, `render_headless --fog` — skybox/particles/UI
-  stay unfogged; driven live by retail `gl_fog` console commands).
+  stay unfogged; driven live by retail `gl_fog` console commands), and
+  the `r_drawentities`/`gl_cleartoblack` receivers
+  (`LiveRenderer::set_draw_entities`/`set_clear_to_black`, headless
+  `_with_options` variant, `render_headless --no-entities`/`--clear-black`).
 
 No `examples/validate.rs` exists here (unlike the format crates):
 real-data correctness is shown by rendering maps/models to PNG.

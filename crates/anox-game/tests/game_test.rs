@@ -8,17 +8,18 @@ use anox_ape::{
 use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
-    changelevel_volumes, classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game,
-    load_map_npcs, parse_doors, party_member_spec, pick_waypoints, process_ape_effects,
-    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
-    shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
-    standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
-    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
-    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
-    ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
-    ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
-    MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog, SaveGame,
-    ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
+    battle_force_victory, changelevel_volumes, classify_ape_effects, craft_mystech, drop_to_floor,
+    fire_train, load_game, load_map_npcs, parse_doors, party_member_spec, pick_waypoints,
+    process_ape_effects, rearm_monster_triggers, resolve_battlestart_bed, resolve_equipped_weapons,
+    resolve_music_segment_clip, save_game, shop_buy_selected, shop_rows, shop_sell_selected,
+    solid_submodels, split_ape_command, standing_on_train, start_ape_dialogue,
+    start_ape_dialogue_multi, step_physics, swap_in_party_member, sync_ape_inventory_state,
+    sync_ape_quest_state, sync_ape_state_from_inventory, sync_ape_state_from_quest_log,
+    update_doors, update_trains, ApeEffectRuntime, ApeEngineAction, BattleCombatant,
+    CraftedMystech, DrawnPic, ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng,
+    MystechCraftError, MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog,
+    SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
+    WALK_SPEED,
 };
 use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
@@ -1720,4 +1721,72 @@ fn getbug_awards_persistent_inventory_and_updates_ape_queries() {
     assert_eq!(inventory.items.get("PurpleBeetle"), Some(&3));
     assert_eq!(state.item_count("purplebeetle"), 3);
     assert!(!runtime.ignored_counts.contains_key("getbug"));
+}
+
+#[test]
+fn battle_force_victory_fells_only_living_enemies() {
+    fn combatant(name: &str, is_party: bool, hp: i32) -> BattleCombatant {
+        BattleCombatant {
+            name: name.to_string(),
+            is_party,
+            hp,
+            max_hp: 100,
+            energy: 0,
+            max_energy: 50,
+            atb: 0.0,
+            atb_speed: 0.25,
+            melee_dmg: 1,
+            range_dmg: 1,
+            pos_uid: None,
+            origin: Vec3::ZERO,
+            yaw_deg: 0.0,
+            model_yaw_offset: 0.0,
+            base_z_offset: 0.0,
+            model_indices: Vec::new(),
+            ai: None,
+            hit_flash: 0.0,
+            lunge_timer: 0.0,
+            lunge_dir: Vec3::ZERO,
+            battle_drop: Vec::new(),
+        }
+    }
+    let mut combatants = vec![
+        combatant("Boots", true, 50),
+        combatant("Gorian Drug Runner", false, 30),
+        combatant("Rat", false, 0),
+    ];
+    assert_eq!(
+        battle_force_victory(&mut combatants),
+        1,
+        "only the living enemy falls"
+    );
+    assert_eq!(combatants[0].hp, 50, "party untouched");
+    assert_eq!(combatants[1].hp, 0);
+    assert_eq!(battle_force_victory(&mut combatants), 0, "already felled");
+}
+
+#[test]
+fn rearm_monster_triggers_matches_by_assigned_bed() {
+    let encounters = vec![
+        "bricksd\\bricksd1.bed".to_string(),
+        "bricksd\\bricksd2.bed".to_string(),
+        "bricksd\\bricksd3.bed".to_string(),
+    ];
+    // Trigger i is assigned encounters[i % 3]: 0,3 -> bed1; 1,4 -> bed2; 5 -> bed3.
+    let mut defeated: std::collections::HashSet<usize> = [0, 1, 3, 4, 5].into_iter().collect();
+    assert_eq!(
+        rearm_monster_triggers(&mut defeated, &encounters, "BRICKSD1"),
+        2
+    );
+    assert_eq!(defeated, std::collections::HashSet::from([1, 4, 5]));
+    assert_eq!(
+        rearm_monster_triggers(&mut defeated, &encounters, "bricksd/bricksd2.bed"),
+        2
+    );
+    assert_eq!(defeated, std::collections::HashSet::from([5]));
+    assert_eq!(
+        rearm_monster_triggers(&mut defeated, &encounters, "nope"),
+        0
+    );
+    assert_eq!(rearm_monster_triggers(&mut defeated, &[], "bricksd3"), 0);
 }

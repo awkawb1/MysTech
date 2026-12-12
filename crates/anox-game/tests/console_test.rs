@@ -13,10 +13,11 @@ use std::path::PathBuf;
 use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
-    classify_ape_effects, console_fog, console_fov_deg, console_mouse_sens, console_noclip,
-    console_player_box, console_slot_save_path, console_walk_speed, parse_doors,
-    process_ape_effects, resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory,
-    PlayerBox, DEFAULT_MOUSE_SENS,
+    classify_ape_effects, console_clear_to_black, console_draw_entities, console_fog,
+    console_fov_deg, console_mouse_sens, console_noclip, console_player_box,
+    console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
+    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory, PlayerBox,
+    DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
 use glam::Vec3;
@@ -318,4 +319,63 @@ fn console_bbox_parses_retail_values_feet_relative() {
     assert_eq!(console_player_box(&h.runtime), PlayerBox::DEFAULT);
     h.console("bbox 10 10 24 -10 -10 0");
     assert_eq!(console_player_box(&h.runtime), PlayerBox::DEFAULT);
+}
+
+#[test]
+fn battle_verbs_classify_process_and_map_scope_clear() {
+    // Classification: Console battlewin/resetbattle + Extern resetbattle.
+    let actions = classify_ape_effects(&[
+        ApeEffect::Console("battlewin".to_string()),
+        ApeEffect::Console("resetbattle levant225".to_string()),
+        ApeEffect::Extern("resetbattle warshipbay0".to_string()),
+    ]);
+    assert!(
+        matches!(actions[0], ApeEngineAction::BattleWin),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[1], ApeEngineAction::ResetBattle { bed } if bed == "levant225"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[2], ApeEngineAction::ResetBattle { bed } if bed == "warshipbay0"),
+        "{actions:?}"
+    );
+
+    let Some(mut h) = Harness::new() else { return };
+    h.console("battlewin");
+    assert!(h.runtime.pending_battlewin);
+    h.console("resetbattle levant225");
+    h.console("resetbattle warshipbay0");
+    assert_eq!(
+        h.runtime.pending_battle_resets,
+        ["levant225".to_string(), "warshipbay0".to_string()]
+    );
+    // Executed, not ignored and not merely stored as cvars.
+    assert_eq!(h.runtime.ignored_counts.get("battlewin"), None);
+    assert_eq!(h.runtime.ignored_counts.get("resetbattle"), None);
+    assert!(!h.runtime.console_vars.contains_key("battlewin"));
+
+    // Map-scoped clear drops both pendings.
+    h.runtime.clear_map_scoped();
+    assert!(!h.runtime.pending_battlewin);
+    assert!(h.runtime.pending_battle_resets.is_empty());
+}
+
+#[test]
+fn render_toggle_cvars_read_back() {
+    let Some(mut h) = Harness::new() else { return };
+    assert!(console_draw_entities(&h.runtime), "default draws entities");
+    assert!(
+        !console_clear_to_black(&h.runtime),
+        "default keeps BACKGROUND clear"
+    );
+
+    h.console("r_drawentities 0; gl_cleartoblack 1");
+    assert!(!console_draw_entities(&h.runtime));
+    assert!(console_clear_to_black(&h.runtime));
+
+    h.console("r_drawentities 1; gl_cleartoblack 0");
+    assert!(console_draw_entities(&h.runtime));
+    assert!(!console_clear_to_black(&h.runtime));
 }

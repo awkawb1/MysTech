@@ -1241,14 +1241,15 @@ entries once they're no longer relevant.
    verbs. Surveyed cvars store into `console_vars`, with walking-loop
    receivers for `fov` (projection), `cl_forwardspeed` (wish speed),
    `sensitivity`/`m_yaw`/`m_pitch` (mouse look), and `noclip` (free-fly
-   branch), plus `gl_fog` since Milestone 33 and `bbox` (player box
-   threaded through the physics chain — see "`bbox` player-box
-   receiver" entry below). Stored-but-not-applied: render toggles
-   (`gl_cleartoblack`, `gl_cursortrail`, `r_drawentities`,
-   `r_mapsizewarning`), `caminit`/`firstperson_*`/
-   `cylcam_*` camera modes, and battle-context verbs (`battlewin`,
-   `resetbattle`, `showbattlegrid` — no `BattleState` in
-   `process_ape_effects` scope). Bind dispatch and the
+  branch), plus `gl_fog` since Milestone 33, `bbox` (player box
+  threaded through the physics chain — see "`bbox` player-box
+  receiver" entry below), battle verbs `battlewin`/`resetbattle` and
+  render toggles `r_drawentities`/`gl_cleartoblack` (see "Battle-verb
+  + render-toggle receivers" entry below). Stored-but-not-applied:
+  `gl_cursortrail` (no cursor-trail rendering in the menu UI),
+  `r_mapsizewarning` (no warning is emitted), `showbattlegrid` (no
+  tactical-grid overlay exists to toggle), and
+  `caminit`/`firstperson_*`/`cylcam_*` camera modes. Bind dispatch and the
    invoke/save-load drains live in `run_walking` only (not the
    flythrough/minigame loops). Mini-game 2D control rendering and
    per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
@@ -1283,6 +1284,41 @@ entries once they're no longer relevant.
   and `player_box_shifts_drop_landing_by_its_mins_z` (game_test,
   real zordos fixture: translated retail box lands at the default
    eye height; a `mins_z` -16 box lands exactly 24 lower).
+  "Battle-verb + render-toggle receivers": survey of the remaining
+  stored verbs across all 175 APE switch trees (temporary probe over
+  `anox-ape`): Console `battlewin` x12 (tutorial whacks.ape),
+  `resetbattle <bed>` Console levant111-113/221-225 plus Extern
+  re-arms (warshipbay0-4 etc.), `showbattlegrid 0/1` x12,
+  `r_drawentities 0/1`, `gl_cleartoblack 0/1` (hive18 cinematic
+  switches), `gl_cursortrail`, `r_mapsizewarning 0`. Implemented:
+  `battlewin` -> `pending_battlewin`, drained in the `run_walking`
+  battle branch via `battle_force_victory` (living enemies hp=0, so
+  the normal Victory banner/rewards path runs; dropped with a log
+  when no battle is active and none is pending — APE effects cannot
+  see `BattleState`, same documented approximation class as
+  `battlestart` numbering). `resetbattle` (Console AND Extern)
+  -> `pending_battle_resets`, drained in exploration through
+  `rearm_monster_triggers`: trigger i's assigned bed is
+  `encounters[i % len]` (the walking loop's documented choice), and
+  defeated indices matching the normalized bed name (basename,
+  .bed stripped, case-insensitive) are re-armed. Render toggles:
+  `console_draw_entities`/`console_clear_to_black` feed
+  `LiveRenderer::set_draw_entities`/`set_clear_to_black` per frame
+  (exploration + battle branches); the headless core gained
+  `draw_entities`/`clear_to_black` params exposed via
+  `render_headless_models_with_sky_doors_particles_and_ui_with_options`
+  and `render_headless --no-entities`/`--clear-black` (the bare-map
+  example path routes through the options variant too). Verified by
+  console_test/game_test units (classification incl. Extern,
+  queueing, map-scope clear, force-victory, re-arm matching) and
+  inspected renders (populated zordos gunshop: all entity models
+  absent under --no-entities; skybox-less basement.bsp void:
+  BACKGROUND (63,63,124) -> black (0,0,0) under --clear-black).
+  Still stored-only: `showbattlegrid` (battle_render draws no grid
+  overlay to toggle), `gl_cursortrail` (paired with the
+  `anox_cursortrailstate` gamevar around the APE 2D cursor; no trail
+  rendering in our menu UI), `r_mapsizewarning` (nothing emits the
+  warning it suppresses), camera-mode cvars.
 
 ## Workflow conventions
 

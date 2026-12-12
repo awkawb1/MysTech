@@ -3744,6 +3744,8 @@ async fn render_headless_textured_async(
         width,
         height,
         fog,
+        true,
+        false,
     )
     .await
 }
@@ -3770,6 +3772,8 @@ pub fn try_render_headless_models(
         width,
         height,
         None,
+        true,
+        false,
     ))
 }
 
@@ -3811,6 +3815,8 @@ pub fn try_render_headless_models_with_sky(
         width,
         height,
         None,
+        true,
+        false,
     ))
 }
 
@@ -3864,6 +3870,8 @@ pub fn try_render_headless_models_with_sky_and_doors(
         width,
         height,
         None,
+        true,
+        false,
     ))
 }
 
@@ -4161,6 +4169,8 @@ pub fn try_render_headless_models_with_sky_doors_and_particles(
         width,
         height,
         None,
+        true,
+        false,
     ))
 }
 
@@ -4317,7 +4327,83 @@ pub fn try_render_headless_models_with_sky_doors_particles_and_ui_with_fog(
         width,
         height,
         fog,
+        true,
+        false,
     ))
+}
+
+/// [`try_render_headless_models_with_sky_doors_particles_and_ui_with_fog`]
+/// plus the retail `r_drawentities` / `gl_cleartoblack` receivers:
+/// `draw_entities=false` skips the entity-model pass, and
+/// `clear_to_black=true` clears the frame to opaque black instead of
+/// [`BACKGROUND`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky_doors_particles_and_ui_with_options(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+    fog: Option<FogParams>,
+    draw_entities: bool,
+    clear_to_black: bool,
+) -> Result<RenderedImage, String> {
+    pollster::block_on(render_headless_models_async(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+        fog,
+        draw_entities,
+        clear_to_black,
+    ))
+}
+
+/// Panicking [`try_render_headless_models_with_sky_doors_particles_and_ui_with_options`]
+/// variant (see its docs for the `draw_entities` / `clear_to_black` semantics).
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky_doors_particles_and_ui_with_options(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+    fog: Option<FogParams>,
+    draw_entities: bool,
+    clear_to_black: bool,
+) -> RenderedImage {
+    try_render_headless_models_with_sky_doors_particles_and_ui_with_options(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+        fog,
+        draw_entities,
+        clear_to_black,
+    )
+    .expect("headless full scene+UI wgpu render failed")
 }
 
 /// Renders the full 3D scene (map, skybox, entity models, animated doors,
@@ -4672,8 +4758,20 @@ async fn render_headless_models_async(
     width: u32,
     height: u32,
     fog: Option<FogParams>,
+    draw_entities: bool,
+    clear_to_black: bool,
 ) -> Result<RenderedImage, String> {
     let fog_uniform = fog.map(|f| f.uniform()).unwrap_or([0.0; 4]);
+    let clear_color = if clear_to_black {
+        wgpu::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        }
+    } else {
+        BACKGROUND
+    };
     let (device, queue) = create_headless_device().await?;
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -4979,7 +5077,7 @@ async fn render_headless_models_async(
                 view: &color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(BACKGROUND),
+                    load: wgpu::LoadOp::Clear(clear_color),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -5039,13 +5137,15 @@ async fn render_headless_models_async(
             }
         }
 
-        // Pass 2: opaque entity models.
-        for (vb, ib, _ub, obj_bg, tex_bg, idx_count) in &gpu_models {
-            pass.set_bind_group(0, obj_bg, &[]);
-            pass.set_bind_group(1, tex_bg, &[]);
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..*idx_count, 0, 0..1);
+        // Pass 2: opaque entity models (skipped under `r_drawentities 0`).
+        if draw_entities {
+            for (vb, ib, _ub, obj_bg, tex_bg, idx_count) in &gpu_models {
+                pass.set_bind_group(0, obj_bg, &[]);
+                pass.set_bind_group(1, tex_bg, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..*idx_count, 0, 0..1);
+            }
         }
 
         // Pass 3: translucent world & door faces (SURF_TRANS33 / SURF_TRANS66) blended
@@ -5238,6 +5338,14 @@ pub struct LiveRenderer {
     /// Current fog uniform `[density, r, g, b]` (zeros = off); set via
     /// [`LiveRenderer::set_fog`], consumed by `write_object_uniforms`.
     fog: [f32; 4],
+    /// Retail `r_drawentities` receiver state (default `true`): when
+    /// `false`, the entity-model pass is skipped entirely (map, doors,
+    /// particles, and UI still draw).
+    draw_entities: bool,
+    /// Retail `gl_cleartoblack` receiver state (default `false`): when
+    /// `true`, the frame clears to opaque black instead of
+    /// [`BACKGROUND`].
+    clear_to_black: bool,
     particle_uniform_bg: wgpu::BindGroup,
     particles_gpu: Vec<(wgpu::Buffer, wgpu::BindGroup, u32, bool)>,
     _ui_uniform_buffer: wgpu::Buffer,
@@ -5573,6 +5681,8 @@ impl LiveRenderer {
             overlay_pipelines,
             particle_uniform_buffer,
             fog: [0.0; 4],
+            draw_entities: true,
+            clear_to_black: false,
             particle_uniform_bg,
             particles_gpu: Vec::new(),
             _ui_uniform_buffer: ui_uniform_buffer,
@@ -5609,6 +5719,18 @@ impl LiveRenderer {
     /// particles, and UI stay unfogged). `None` or density <= 0 disables.
     pub fn set_fog(&mut self, fog: Option<FogParams>) {
         self.fog = fog.map(|f| f.uniform()).unwrap_or([0.0; 4]);
+    }
+
+    /// Retail `r_drawentities` receiver: `false` skips the entity-model
+    /// pass (map geometry, doors, particles, and UI still draw).
+    pub fn set_draw_entities(&mut self, draw: bool) {
+        self.draw_entities = draw;
+    }
+
+    /// Retail `gl_cleartoblack` receiver: `true` clears frames to opaque
+    /// black instead of [`BACKGROUND`].
+    pub fn set_clear_to_black(&mut self, clear_to_black: bool) {
+        self.clear_to_black = clear_to_black;
     }
 
     pub fn set_ui(&mut self, batches: &[UiBatch]) {
@@ -5851,7 +5973,16 @@ impl LiveRenderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(BACKGROUND),
+                        load: wgpu::LoadOp::Clear(if self.clear_to_black {
+                            wgpu::Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            }
+                        } else {
+                            BACKGROUND
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -5911,12 +6042,14 @@ impl LiveRenderer {
                 }
             }
 
-            for m in &self.models_gpu {
-                pass.set_bind_group(0, &m.obj_bind_group, &[]);
-                pass.set_bind_group(1, &m.texture_bind_group, &[]);
-                pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
-                pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
+            if self.draw_entities {
+                for m in &self.models_gpu {
+                    pass.set_bind_group(0, &m.obj_bind_group, &[]);
+                    pass.set_bind_group(1, &m.texture_bind_group, &[]);
+                    pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
+                    pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, 0..1);
+                }
             }
 
             let any_translucent = self.map_groups.iter().any(|g| g.alpha < 1.0)

@@ -51,7 +51,7 @@ use anox_render::{
     load_map_entities, load_md2_skin, load_md2_skins, load_mda_skins, load_skybox_for_bsp,
     load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
     render_headless_models_with_sky,
-    render_headless_models_with_sky_doors_particles_and_ui_with_fog, render_headless_scene,
+    render_headless_models_with_sky_doors_particles_and_ui_with_options, render_headless_scene,
     render_headless_textured, tag_attach_mat4, DrawGroup, FogParams, LoadedTexture, ModelMesh,
     SceneModel, TexturedMesh, UiBatch, UiQuad,
 };
@@ -312,6 +312,8 @@ fn main() {
     let mut particle_specs: Vec<(String, Vec3, f32)> = Vec::new();
     let mut hud_demo = false;
     let mut fog: Option<FogParams> = None;
+    let mut draw_entities = true;
+    let mut clear_to_black = false;
     let mut anim_name: Option<String> = None;
     let mut anim_t: f32 = 0.0;
     let mut morph_name: Option<String> = None;
@@ -352,6 +354,8 @@ fn main() {
                 &args.next().expect("--particle needs apd@x,y,z[,t]"),
             )),
             "--hud-demo" => hud_demo = true,
+            "--no-entities" => draw_entities = false,
+            "--clear-black" => clear_to_black = true,
             "--fog" => {
                 let spec = args.next().expect("--fog needs intensity,r,g,b");
                 let vals: Vec<f32> = spec
@@ -886,7 +890,7 @@ fn main() {
                 Vec::new()
             };
 
-            render_headless_models_with_sky_doors_particles_and_ui_with_fog(
+            render_headless_models_with_sky_doors_particles_and_ui_with_options(
                 &mesh,
                 &textures,
                 &scene_models,
@@ -898,6 +902,8 @@ fn main() {
                 WIDTH,
                 HEIGHT,
                 fog,
+                draw_entities,
+                clear_to_black,
             )
         } else if with_model {
             let entities = parse_entities(&bsp.entities);

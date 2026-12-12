@@ -3552,6 +3552,14 @@ pub enum ApeEngineAction {
     QuitConsole,
     /// Console `ui_closeallwindows`.
     CloseAllWindows,
+    /// Console `battlewin`: force-win the currently active battle
+    /// (retail tutorial/defeat-avoidance switches).
+    BattleWin,
+    /// Console/Extern `resetbattle <bed>`: re-arm defeated monster
+    /// triggers assigned to that `.bed` encounter.
+    ResetBattle {
+        bed: String,
+    },
     /// A surveyed retail console variable assignment (`gl_fog ...`,
     /// `fov 90`, `cl_forwardspeed 80`, ...): stored in
     /// [`ApeEffectRuntime::console_vars`]; receivers that exist in the
@@ -3710,6 +3718,7 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
             var: "cam_lift".to_string(),
             value: arg(&args, 0),
         }],
+        "resetbattle" => vec![ApeEngineAction::ResetBattle { bed: arg(&args, 0) }],
         "create_party" => vec![ApeEngineAction::CreateParty {
             id: arg(&args, 0).parse::<u32>().unwrap_or(0),
             members: args.get(1..).map(|m| m.to_vec()).unwrap_or_default(),
@@ -3835,6 +3844,8 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
                     out.push(ApeEngineAction::Ignored { verb: verb.clone() });
                 }
             }
+            "battlewin" => out.push(ApeEngineAction::BattleWin),
+            "resetbattle" => out.push(ApeEngineAction::ResetBattle { bed: arg(&args, 0) }),
             "msound_playfile" => out.push(ApeEngineAction::PlaySound {
                 path: arg(&args, 0),
             }),
@@ -4944,6 +4955,13 @@ pub struct ApeEffectRuntime {
     /// Pending console `quit` / `ui_closeallwindows`.
     pub pending_quit: bool,
     pub pending_close_dialogue: bool,
+    /// Pending console `battlewin`, drained by the battle branch
+    /// (fells every living enemy so the next `battle_advance`
+    /// resolves Victory through the normal rewards path).
+    pub pending_battlewin: bool,
+    /// Pending `resetbattle <bed>` names (Console + Extern), drained
+    /// in exploration to re-arm defeated monster triggers.
+    pub pending_battle_resets: Vec<String>,
     /// Segment name currently occupying the mixer's music channel.
     pub playing_music_segment: Option<String>,
     /// `LoadApe`-loaded secondary APE files (Milestone 29), in load order,
@@ -5022,6 +5040,8 @@ impl ApeEffectRuntime {
         self.pending_load_slot = None;
         self.pending_quit = false;
         self.pending_close_dialogue = false;
+        self.pending_battlewin = false;
+        self.pending_battle_resets.clear();
     }
 }
 
@@ -5034,7 +5054,6 @@ const CONSOLE_VAR_NAMES: &[&str] = &[
     "-actiona",
     "bbox",
     "bedvoladj",
-    "battlewin",
     "cam_anoxmariomode",
     "caminit",
     "camkill",
@@ -5061,7 +5080,6 @@ const CONSOLE_VAR_NAMES: &[&str] = &[
     "r_drawentities",
     "r_mapsizewarning",
     "rca",
-    "resetbattle",
     "return",
     "sensitivity",
     "showbattlegrid",
@@ -5151,6 +5169,60 @@ pub fn console_player_box(runtime: &ApeEffectRuntime) -> PlayerBox {
     } else {
         PlayerBox::DEFAULT
     }
+}
+
+/// Console `r_drawentities 0` receiver state (default: draw entities).
+pub fn console_draw_entities(runtime: &ApeEffectRuntime) -> bool {
+    console_var_f32(runtime, "r_drawentities")
+        .map(|v| v != 0.0)
+        .unwrap_or(true)
+}
+
+/// Console `gl_cleartoblack 1` receiver state (default: off).
+pub fn console_clear_to_black(runtime: &ApeEffectRuntime) -> bool {
+    console_var_f32(runtime, "gl_cleartoblack")
+        .map(|v| v != 0.0)
+        .unwrap_or(false)
+}
+
+/// Fells every living enemy combatant (retail `battlewin`): returns how
+/// many were standing. The next [`battle_advance`] then resolves
+/// Victory through the normal banner/rewards path.
+pub fn battle_force_victory(combatants: &mut [BattleCombatant]) -> usize {
+    let mut felled = 0;
+    for c in combatants.iter_mut() {
+        if !c.is_party && c.alive() {
+            c.hp = 0;
+            felled += 1;
+        }
+    }
+    felled
+}
+
+/// Re-arms defeated monster triggers assigned to `bed` (retail
+/// `resetbattle <bed>`): trigger `i` is assigned
+/// `encounters[i % encounters.len()]` by the walking loop (see
+/// `battle_encounters_for_map`), so defeated indices mapping to a
+/// case-insensitive, path/extension-normalized match are removed.
+/// Returns how many triggers were re-armed.
+pub fn rearm_monster_triggers(
+    defeated: &mut HashSet<usize>,
+    encounters: &[String],
+    bed: &str,
+) -> usize {
+    if encounters.is_empty() {
+        return 0;
+    }
+    let normalize = |name: &str| -> String {
+        let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        base.strip_suffix(".bed")
+            .unwrap_or(base)
+            .to_ascii_lowercase()
+    };
+    let target = normalize(bed);
+    let before = defeated.len();
+    defeated.retain(|&i| normalize(&encounters[i % encounters.len()]) != target);
+    before - defeated.len()
 }
 
 /// Console `noclip on|1` toggle state.
@@ -6587,6 +6659,14 @@ pub fn process_ape_effects(
             }
             ApeEngineAction::CloseAllWindows => {
                 runtime.pending_close_dialogue = true;
+            }
+            ApeEngineAction::BattleWin => {
+                runtime.pending_battlewin = true;
+                println!("ape-effect: battlewin (queued)");
+            }
+            ApeEngineAction::ResetBattle { bed } => {
+                runtime.pending_battle_resets.push(bed.clone());
+                println!("ape-effect: resetbattle {bed} (queued)");
             }
             ApeEngineAction::SetConsoleVar { name, value } => {
                 runtime
@@ -9776,6 +9856,13 @@ fn run_walking(
                 }
 
                 if let Some(bstate) = battle.as_mut() {
+                    if effect_runtime.pending_battlewin {
+                        effect_runtime.pending_battlewin = false;
+                        let felled = battle_force_victory(&mut bstate.combatants);
+                        println!("ape-effect: battlewin applied ({felled} enemies felled)");
+                    }
+                    renderer.as_mut().unwrap().set_draw_entities(console_draw_entities(&effect_runtime));
+                    renderer.as_mut().unwrap().set_clear_to_black(console_clear_to_black(&effect_runtime));
                     let outcome = battle_advance(bstate, dt, &mut battle_elapsed, &mut battle_ui_dirty);
                     battle_render(
                         &mut scene,
@@ -10203,6 +10290,17 @@ fn run_walking(
                     // script starts/stops. Ambient stops are cheap (zero-scale
                     // only) and run whenever exploration is idle.
                     if battle.is_none() && cutscene.is_none() && !dialogue_active && !menu_open {
+                        if !effect_runtime.pending_battle_resets.is_empty() {
+                            let resets: Vec<String> = std::mem::take(&mut effect_runtime.pending_battle_resets);
+                            for bed in &resets {
+                                let rearmed = rearm_monster_triggers(&mut monster_defeated, &scene.battle_encounters, bed);
+                                println!("ape-effect: resetbattle {bed} re-armed {rearmed} trigger(s)");
+                            }
+                        }
+                        if effect_runtime.pending_battlewin && effect_runtime.pending_battle.is_none() {
+                            effect_runtime.pending_battlewin = false;
+                            println!("ape-effect: battlewin with no battle active, dropped");
+                        }
                         if !effect_runtime.pending_ambient_stops.is_empty() {
                             let stops: Vec<String> = std::mem::take(&mut effect_runtime.pending_ambient_stops);
                             for name in &stops {
@@ -10385,6 +10483,8 @@ fn run_walking(
                             .frame(eye, forward_look, fallback_point, dt);
                         let view = Mat4::look_at_rh(render_eye, render_eye + render_look, Vec3::Z);
                         renderer.as_mut().unwrap().set_fog(console_fog(&effect_runtime));
+                        renderer.as_mut().unwrap().set_draw_entities(console_draw_entities(&effect_runtime));
+                        renderer.as_mut().unwrap().set_clear_to_black(console_clear_to_black(&effect_runtime));
                         let proj = Mat4::perspective_rh(console_fov_deg(&effect_runtime).to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
                         let view_proj = proj * view;
 
