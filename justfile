@@ -66,7 +66,7 @@ fmt:
 # (single-threaded by default - documented adapter-contention flake).
 [group('Test')]
 ci: test-render
-    {{nix}} bash -euo pipefail -c 'cargo build --workspace && cargo clippy --workspace -- -D warnings && cargo test --workspace --exclude anox-render'
+    {{nix}} bash -euo pipefail -c 'cargo fmt --all -- --check && cargo build --workspace && cargo clippy --workspace -- -D warnings && cargo test --workspace --exclude anox-render'
 
 # Run a single crate's corpus validator against ANOXDATA_PATH (or an explicit path).
 # Format crates use `examples/validate.rs`; anox-game runs both of its
