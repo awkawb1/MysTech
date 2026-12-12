@@ -194,6 +194,30 @@ pub fn decode_ape_picture_bytes(path: &str, bytes: &[u8]) -> Option<LoadedTextur
 // `trace_box` tests/validation (`examples/validate.rs`, `tests/bsp_test.rs`).
 pub const PLAYER_MINS: Vec3 = Vec3::new(-16.0, -16.0, -40.0);
 pub const PLAYER_MAXS: Vec3 = Vec3::new(16.0, 16.0, 16.0);
+/// Eye height above the feet in this project's eye-origin convention
+/// (the `+ 40` every spawn/drop site adds to a floor origin). Retail
+/// `bbox` values are feet-relative (`minz` is always 0 across the 7
+/// retail sites; `maxz` is the character height), so translating them
+/// into eye-relative [`PlayerBox`] coordinates subtracts this from z.
+pub const PLAYER_EYE_HEIGHT: f32 = 40.0;
+
+/// Player collision box (eye-relative mins/maxs) threaded through the
+/// physics chain. Retail maps shrink it via the `bbox` console command
+/// (e.g. ballotine/museumnight set `-10 -10 0 10 10 24` at map entry);
+/// [`console_player_box`] builds it from that cvar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerBox {
+    pub mins: Vec3,
+    pub maxs: Vec3,
+}
+
+impl PlayerBox {
+    /// The historical default box (`PLAYER_MINS`/`PLAYER_MAXS`).
+    pub const DEFAULT: Self = Self {
+        mins: PLAYER_MINS,
+        maxs: PLAYER_MAXS,
+    };
+}
 pub const GRAVITY: f32 = 800.0; // units/sec^2, roughly Quake II's
 pub const WALK_SPEED: f32 = 250.0;
 pub const JUMP_SPEED: f32 = 270.0;
@@ -474,10 +498,11 @@ pub fn trace_combined(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     start: Vec3,
     end: Vec3,
 ) -> Trace {
-    let (bmins, bmaxs) = (to_bsp_vec(PLAYER_MINS), to_bsp_vec(PLAYER_MAXS));
+    let (bmins, bmaxs) = (to_bsp_vec(player_box.mins), to_bsp_vec(player_box.maxs));
     let world = bsp.trace_box(
         bsp.models[0].head_node,
         to_bsp_vec(start),
@@ -506,7 +531,7 @@ pub fn trace_combined(
             // its live angle (replaces the old <45%-open passability
             // hack): fractions are rotation-invariant; the hit normal
             // is rotated back to world space.
-            let Some(local) = d.local_trace(start, end, PLAYER_MINS, PLAYER_MAXS) else {
+            let Some(local) = d.local_trace(start, end, player_box.mins, player_box.maxs) else {
                 continue;
             };
             let corners = local.corners.map(to_bsp_vec);
@@ -630,6 +655,7 @@ pub fn slide_move(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     start: Vec3,
     mut velocity: Vec3,
     dt: f32,
@@ -641,7 +667,7 @@ pub fn slide_move(
             break;
         }
         let end = origin + velocity * time_left;
-        let trace = trace_combined(bsp, solids, doors, origin, end);
+        let trace = trace_combined(bsp, solids, doors, player_box, origin, end);
         if trace.start_solid {
             velocity = Vec3::ZERO;
             break;
@@ -667,10 +693,11 @@ pub fn ground_probe(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     pos: Vec3,
 ) -> Option<(Vec3, Vec3)> {
     let down = pos - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE);
-    let t = trace_combined(bsp, solids, doors, pos, down);
+    let t = trace_combined(bsp, solids, doors, player_box, pos, down);
     if t.fraction < 1.0 {
         t.normal.map(|n| (t.end_pos, n))
     } else {
@@ -688,9 +715,10 @@ pub fn drop_to_floor(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     pos: Vec3,
 ) -> Vec3 {
-    ground_probe(bsp, solids, doors, pos)
+    ground_probe(bsp, solids, doors, player_box, pos)
         .map(|(p, _)| p)
         .unwrap_or(pos)
 }
@@ -703,7 +731,12 @@ pub fn drop_to_floor(
 /// standing player along with a moving `func_train` (previously: trains
 /// collided at their live offset but a standing player wasn't carried,
 /// same limitation as sliding doors).
-pub fn standing_on_train(bsp: &BspFile, train: &TrainState, eye: Vec3) -> bool {
+pub fn standing_on_train(
+    bsp: &BspFile,
+    train: &TrainState,
+    player_box: &PlayerBox,
+    eye: Vec3,
+) -> bool {
     let offset = train.collision_offset();
     let local_start = to_bsp_vec(eye - offset);
     let local_end = to_bsp_vec(eye - offset - Vec3::new(0.0, 0.0, GROUND_PROBE_DISTANCE));
@@ -711,8 +744,8 @@ pub fn standing_on_train(bsp: &BspFile, train: &TrainState, eye: Vec3) -> bool {
         train.head_node,
         local_start,
         local_end,
-        to_bsp_vec(PLAYER_MINS),
-        to_bsp_vec(PLAYER_MAXS),
+        to_bsp_vec(player_box.mins),
+        to_bsp_vec(player_box.maxs),
     );
     t.fraction < 1.0
 }
@@ -727,13 +760,14 @@ pub fn step_physics(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     eye: Vec3,
     vertical_vel: f32,
     horizontal_wish: Vec3,
     jump: bool,
     dt: f32,
 ) -> (Vec3, f32, bool) {
-    let grounded_before = ground_probe(bsp, solids, doors, eye).is_some();
+    let grounded_before = ground_probe(bsp, solids, doors, player_box, eye).is_some();
     let mut vz = vertical_vel;
     if jump && grounded_before {
         vz = JUMP_SPEED;
@@ -744,7 +778,8 @@ pub fn step_physics(
     }
 
     let velocity = Vec3::new(horizontal_wish.x, horizontal_wish.y, vz);
-    let (mut new_eye, _remaining_vel) = slide_move(bsp, solids, doors, eye, velocity, dt);
+    let (mut new_eye, _remaining_vel) =
+        slide_move(bsp, solids, doors, player_box, eye, velocity, dt);
 
     // Quake II PM_StepSlideMove: when grounded and horizontal motion was
     // impeded (e.g. stairs, curbs, or an 8-unit downward-sliding door lip),
@@ -758,6 +793,7 @@ pub fn step_physics(
                 bsp,
                 solids,
                 doors,
+                player_box,
                 eye,
                 eye + Vec3::new(0.0, 0.0, STEP_HEIGHT),
             );
@@ -766,6 +802,7 @@ pub fn step_physics(
                     bsp,
                     solids,
                     doors,
+                    player_box,
                     up_trace.end_pos,
                     Vec3::new(horizontal_wish.x, horizontal_wish.y, 0.0),
                     dt,
@@ -774,6 +811,7 @@ pub fn step_physics(
                     bsp,
                     solids,
                     doors,
+                    player_box,
                     step_hi,
                     step_hi - Vec3::new(0.0, 0.0, STEP_HEIGHT + 2.0),
                 );
@@ -791,7 +829,7 @@ pub fn step_physics(
         }
     }
 
-    let grounded_after = ground_probe(bsp, solids, doors, new_eye).is_some();
+    let grounded_after = ground_probe(bsp, solids, doors, player_box, new_eye).is_some();
     let vz_after = if grounded_after && vz < 0.0 { 0.0 } else { vz };
     (new_eye, vz_after, grounded_after)
 }
@@ -800,10 +838,12 @@ pub fn step_physics(
 /// using forward whisker traces so `--flythrough` routes around railings and
 /// corners instead of freezing at straight-line local minima, and pauses while
 /// a nearby door is actively opening.
+#[allow(clippy::too_many_arguments)]
 pub fn steer_with_avoidance(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
     doors: &[DoorState],
+    player_box: &PlayerBox,
     eye: Vec3,
     horiz_goal: Vec3,
     preferred_side: &mut f32,
@@ -815,7 +855,8 @@ pub fn steer_with_avoidance(
     // If a door right next to us is still opening, pause briefly so it clears
     // instead of steering away from the doorway.
     let waiting_for_door = doors.iter().any(|d| {
-        d.phase == DoorPhase::Opening && d.player_near(eye, PLAYER_MINS, PLAYER_MAXS, 72.0, 24.0)
+        d.phase == DoorPhase::Opening
+            && d.player_near(eye, player_box.mins, player_box.maxs, 72.0, 24.0)
     });
     if waiting_for_door {
         return (Vec3::ZERO, false);
@@ -823,7 +864,14 @@ pub fn steer_with_avoidance(
 
     let desired = horiz_goal.normalize();
     let probe_dist = 56.0;
-    let straight = trace_combined(bsp, solids, doors, eye, eye + desired * probe_dist);
+    let straight = trace_combined(
+        bsp,
+        solids,
+        doors,
+        player_box,
+        eye,
+        eye + desired * probe_dist,
+    );
     if straight.fraction > 0.75 && *avoid_ticks == 0 {
         return (desired * WALK_SPEED, false);
     }
@@ -834,13 +882,14 @@ pub fn steer_with_avoidance(
 
     // Check if jumping over a low obstacle (like a railing/step) clears the path.
     let high_start = eye + Vec3::new(0.0, 0.0, 28.0);
-    let head_clear = trace_combined(bsp, solids, doors, eye, high_start).fraction > 0.9;
+    let head_clear = trace_combined(bsp, solids, doors, player_box, eye, high_start).fraction > 0.9;
     let jump = head_clear
         && straight.fraction < 0.6
         && trace_combined(
             bsp,
             solids,
             doors,
+            player_box,
             high_start,
             high_start + desired * probe_dist,
         )
@@ -868,7 +917,7 @@ pub fn steer_with_avoidance(
             desired.x * s + desired.y * c,
             0.0,
         );
-        let t = trace_combined(bsp, solids, doors, eye, eye + cand * probe_dist);
+        let t = trace_combined(bsp, solids, doors, player_box, eye, eye + cand * probe_dist);
         let forward_bias = 0.25 * cand.dot(desired).max(0.0);
         let score = t.fraction + forward_bias;
         if score > best_score {
@@ -3007,6 +3056,7 @@ fn is_map_entry_effect(effect: &anox_ape::ApeEffect) -> bool {
                     | "target"
                     | "gl_fog"
                     | "gl_allow_fog"
+                    | "bbox"
             )
         }),
         _ => false,
@@ -5073,6 +5123,34 @@ pub fn console_fog(runtime: &ApeEffectRuntime) -> Option<FogParams> {
             .clamp(0.0, 1.0);
     }
     Some(FogParams { density, color })
+}
+
+/// Console `bbox <minx> <miny> <minz> <maxx> <maxy> <maxz>` player
+/// collision box. Retail values are feet-relative (surveyed all 7
+/// sites: ballotine `-10 -10 0 10 10 24` x5, museumnight
+/// `-12 -12 0 12 12 24` and `-16 -16 0 16 16 64`) while
+/// [`PlayerBox`] is eye-relative, so z is translated by
+/// [`PLAYER_EYE_HEIGHT`] — this keeps the feet plane invariant when a
+/// map-entry `bbox` shrinks the box mid-walk. Falls back to
+/// [`PlayerBox::DEFAULT`] when unset or malformed.
+pub fn console_player_box(runtime: &ApeEffectRuntime) -> PlayerBox {
+    let Some(raw) = runtime.console_vars.get("bbox") else {
+        return PlayerBox::DEFAULT;
+    };
+    let vals: Vec<f32> = raw
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    if vals.len() < 6 {
+        return PlayerBox::DEFAULT;
+    }
+    let mins = Vec3::new(vals[0], vals[1], vals[2] - PLAYER_EYE_HEIGHT);
+    let maxs = Vec3::new(vals[3], vals[4], vals[5] - PLAYER_EYE_HEIGHT);
+    if mins.x < maxs.x && mins.y < maxs.y && mins.z < maxs.z {
+        PlayerBox { mins, maxs }
+    } else {
+        PlayerBox::DEFAULT
+    }
 }
 
 /// Console `noclip on|1` toggle state.
@@ -7379,16 +7457,25 @@ pub fn find_demo_door(
                 center.y + n.y * 128.0,
                 door_mins.z + 44.0,
             );
-            let t_self = trace_combined(bsp, solids, doors, start, start);
+            let t_self = trace_combined(bsp, solids, doors, &PlayerBox::DEFAULT, start, start);
             if t_self.start_solid {
                 continue;
             }
-            let Some((grounded_start, _)) = ground_probe(bsp, solids, doors, start) else {
+            let Some((grounded_start, _)) =
+                ground_probe(bsp, solids, doors, &PlayerBox::DEFAULT, start)
+            else {
                 continue;
             };
             // Verify walking straight toward the door hits the door (not an intervening wall).
             let toward = Vec3::new(center.x, center.y, grounded_start.z);
-            let t_closed = trace_combined(bsp, solids, doors, grounded_start, toward);
+            let t_closed = trace_combined(
+                bsp,
+                solids,
+                doors,
+                &PlayerBox::DEFAULT,
+                grounded_start,
+                toward,
+            );
             if t_closed.fraction >= 0.95 {
                 continue; // door didn't block the trace
             }
@@ -7398,7 +7485,7 @@ pub fn find_demo_door(
                 center.y - n.y * 64.0,
                 grounded_start.z,
             );
-            if trace_combined(bsp, solids, doors, far, far).start_solid {
+            if trace_combined(bsp, solids, doors, &PlayerBox::DEFAULT, far, far).start_solid {
                 continue;
             }
             let hit_dist = grounded_start.distance(t_closed.end_pos);
@@ -7451,6 +7538,7 @@ fn run_door_demo(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         start_eye,
         far_target,
     );
@@ -7536,7 +7624,7 @@ fn run_door_demo(
                 };
 
                 update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, VIRTUAL_DT);
-                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, &PlayerBox::DEFAULT, eye, vertical_vel, wish, false, VIRTUAL_DT);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -7704,7 +7792,12 @@ fn run_train_demo(
         scene.trains[train_idx].closed_maxs.z - PLAYER_MINS.z,
     );
     assert!(
-        standing_on_train(&scene.bsp, &scene.trains[train_idx], rider_start),
+        standing_on_train(
+            &scene.bsp,
+            &scene.trains[train_idx],
+            &PlayerBox::DEFAULT,
+            rider_start
+        ),
         "rider_start should rest on the dockelevator's platform before it moves"
     );
     let mut rider_eye = rider_start;
@@ -7716,7 +7809,7 @@ fn run_train_demo(
             }
             if let Event::AboutToWait = event {
                 ticks += 1;
-                let riding = standing_on_train(&scene.bsp, &scene.trains[train_idx], rider_eye);
+                let riding = standing_on_train(&scene.bsp, &scene.trains[train_idx], &PlayerBox::DEFAULT, rider_eye);
                 let old_offset = scene.trains[train_idx].current_offset;
                 update_trains(&mut scene.trains, VIRTUAL_DT);
                 if riding {
@@ -7821,6 +7914,7 @@ fn run_save_demo(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     let yaw0 = 0.7f32;
@@ -7909,7 +8003,7 @@ fn run_save_demo(
                             .expect("create live renderer for onegatestn.bsp"),
                         );
                         let wp = pick_waypoints(&new_scene.bsp, 1);
-                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, wp[0] + Vec3::new(0.0, 0.0, 40.0));
+                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, &PlayerBox::DEFAULT, wp[0] + Vec3::new(0.0, 0.0, 40.0));
                         look_dir = Vec3::new(1.0, 0.0, 0.0);
                         let vp2 = proj * Mat4::look_at_rh(eye, eye + look_dir, Vec3::Z);
                         let d2 = door_transforms(&new_scene.doors);
@@ -8005,6 +8099,7 @@ fn run_flythrough(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     let mut vertical_vel = 0f32;
@@ -8047,6 +8142,7 @@ fn run_flythrough(
                     &scene.bsp,
                     &scene.solids,
                     &scene.doors,
+                    &PlayerBox::DEFAULT,
                     eye,
                     horiz,
                     &mut preferred_side,
@@ -8054,7 +8150,7 @@ fn run_flythrough(
                 );
 
                 let (new_eye, new_vz, _grounded) =
-                    step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump, VIRTUAL_DT);
+                    step_physics(&scene.bsp, &scene.solids, &scene.doors, &PlayerBox::DEFAULT, eye, vertical_vel, wish, jump, VIRTUAL_DT);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -8066,7 +8162,7 @@ fn run_flythrough(
                         let new_scene = load_scene(&data_dir, &map_file, populate);
                         let (spawn_origin, _spawn_angle) =
                             find_spawn_point(&new_scene.bsp, &cl.target_name).unwrap_or((Vec3::ZERO, 0.0));
-                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
+                        eye = drop_to_floor(&new_scene.bsp, &new_scene.solids, &new_scene.doors, &PlayerBox::DEFAULT, spawn_origin + Vec3::new(0.0, 0.0, 40.0));
                         vertical_vel = 0.0;
                         drop(renderer.take());
                         renderer = Some(
@@ -8355,12 +8451,25 @@ fn run_dialogue_demo(
                     npc.origin.y + s * dist,
                     npc.origin.z + 44.0,
                 );
-                if trace_combined(&scene.bsp, &scene.solids, &scene.doors, cand, cand).start_solid {
+                if trace_combined(
+                    &scene.bsp,
+                    &scene.solids,
+                    &scene.doors,
+                    &PlayerBox::DEFAULT,
+                    cand,
+                    cand,
+                )
+                .start_solid
+                {
                     continue;
                 }
-                let Some((grounded, _)) =
-                    ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand)
-                else {
+                let Some((grounded, _)) = ground_probe(
+                    &scene.bsp,
+                    &scene.solids,
+                    &scene.doors,
+                    &PlayerBox::DEFAULT,
+                    cand,
+                ) else {
                     continue;
                 };
                 // Verify clear eye-level visual line of sight (passes over waist-high
@@ -8444,7 +8553,7 @@ fn run_dialogue_demo(
                 };
 
                 update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, VIRTUAL_DT);
-                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, &PlayerBox::DEFAULT, eye, vertical_vel, wish, false, VIRTUAL_DT);
                 eye = new_eye;
                 vertical_vel = new_vz;
 
@@ -8569,6 +8678,7 @@ fn walking_load_map(
         &new_scene.bsp,
         &new_scene.solids,
         &new_scene.doors,
+        &console_player_box(runtime),
         spawn_origin + Vec3::new(0.0, 0.0, 40.0),
     );
     *vertical_vel = 0.0;
@@ -8797,6 +8907,7 @@ fn run_walking(
             &scene.bsp,
             &scene.solids,
             &scene.doors,
+            &PlayerBox::DEFAULT,
             waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
         )
     };
@@ -9927,7 +10038,8 @@ fn run_walking(
                     }
                     let wish = if wish.length_squared() > 0.0 { wish.normalize() * console_walk_speed(&effect_runtime) } else { Vec3::ZERO };
 
-                    update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
+                    let player_box = console_player_box(&effect_runtime);
+                    update_doors(&mut scene.doors, eye, player_box.mins, player_box.maxs, dt);
                     // Milestone 29 trains: advance `func_train` movers,
                     // fire arrival `sequence` switches (temple buttons),
                     // edge-trigger `trigger_elevator` proximity, and keep
@@ -9940,7 +10052,7 @@ fn run_walking(
                     let riding_train = scene
                         .trains
                         .iter()
-                        .position(|t| standing_on_train(&scene.bsp, t, eye));
+                        .position(|t| standing_on_train(&scene.bsp, t, &player_box, eye));
                     let old_train_offset = riding_train.map(|i| scene.trains[i].current_offset);
                     let arrived_seqs: Vec<String> = {
                         let arrived = update_trains(&mut scene.trains, dt);
@@ -9994,7 +10106,7 @@ fn run_walking(
                         vertical_vel = 0.0;
                     } else {
                         let (new_eye, new_vz, _grounded) =
-                            step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
+                            step_physics(&scene.bsp, &scene.solids, &scene.doors, &player_box, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
                         eye = new_eye;
                         vertical_vel = new_vz;
                     }
@@ -12430,6 +12542,7 @@ fn run_encounter_demo(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         start + Vec3::new(0.0, 0.0, 40.0),
     );
     let mut vertical_vel = 0.0f32;
@@ -12527,7 +12640,7 @@ fn run_encounter_demo(
                             let to_target = trig.origin - eye;
                             let horiz = Vec3::new(to_target.x, to_target.y, 0.0);
                             let wish = if horiz.length() > 4.0 { horiz.normalize() * WALK_SPEED } else { Vec3::ZERO };
-                            let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, false, VIRTUAL_DT);
+                            let (new_eye, new_vz, _) = step_physics(&scene.bsp, &scene.solids, &scene.doors, &PlayerBox::DEFAULT, eye, vertical_vel, wish, false, VIRTUAL_DT);
                             eye = new_eye;
                             vertical_vel = new_vz;
 
@@ -13077,12 +13190,25 @@ fn run_shop_demo(
                     zordo_origin.y + s * dist,
                     zordo_origin.z + 44.0,
                 );
-                if trace_combined(&scene.bsp, &scene.solids, &scene.doors, cand, cand).start_solid {
+                if trace_combined(
+                    &scene.bsp,
+                    &scene.solids,
+                    &scene.doors,
+                    &PlayerBox::DEFAULT,
+                    cand,
+                    cand,
+                )
+                .start_solid
+                {
                     continue;
                 }
-                if let Some((grounded, _)) =
-                    ground_probe(&scene.bsp, &scene.solids, &scene.doors, cand)
-                {
+                if let Some((grounded, _)) = ground_probe(
+                    &scene.bsp,
+                    &scene.solids,
+                    &scene.doors,
+                    &PlayerBox::DEFAULT,
+                    cand,
+                ) {
                     found = Some(grounded);
                     break 'outer;
                 }
@@ -17305,6 +17431,7 @@ fn run_menu_demo(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     let look_target = if waypoints.len() > 1 {
@@ -18030,6 +18157,7 @@ fn run_audio_demo(
         &scene.bsp,
         &scene.solids,
         &scene.doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     let look_target = if waypoints.len() > 1 {

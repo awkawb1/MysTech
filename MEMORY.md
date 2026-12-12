@@ -1241,10 +1241,11 @@ entries once they're no longer relevant.
    verbs. Surveyed cvars store into `console_vars`, with walking-loop
    receivers for `fov` (projection), `cl_forwardspeed` (wish speed),
    `sensitivity`/`m_yaw`/`m_pitch` (mouse look), and `noclip` (free-fly
-   branch), plus `gl_fog` since Milestone 33 (below). Stored-but-not-applied:
-   render toggles (`gl_cleartoblack`, `gl_cursortrail`,
-   `r_drawentities`, `r_mapsizewarning`), `bbox` (`step_physics` still
-   uses the `PLAYER_MINS`/`MAXS` consts), `caminit`/`firstperson_*`/
+   branch), plus `gl_fog` since Milestone 33 and `bbox` (player box
+   threaded through the physics chain — see "`bbox` player-box
+   receiver" entry below). Stored-but-not-applied: render toggles
+   (`gl_cleartoblack`, `gl_cursortrail`, `r_drawentities`,
+   `r_mapsizewarning`), `caminit`/`firstperson_*`/
    `cylcam_*` camera modes, and battle-context verbs (`battlewin`,
    `resetbattle`, `showbattlegrid` — no `BattleState` in
    `process_ape_effects` scope). Bind dispatch and the
@@ -1262,6 +1263,26 @@ entries once they're no longer relevant.
   identified by scanning that map's no-dialogue `.ape` switches because the
   retail data does not encode a separate entrypoint. Continue to avoid quest
   changes from arbitrary map/file order or battle outcomes.
+  "`bbox` player-box receiver": all 7 retail sites surveyed via the
+  `anox-ape` switch trees (ballotine `-10 -10 0 10 10 24` x5,
+  museumnight `-12 -12 0 12 12 24`, `-16 -16 0 16 16 64`;
+  `gamex86.dll` registers a `bbox` console command among its cvars).
+  Values are feet-relative (`minz` always 0, `maxz` = character
+  height), while `PlayerBox` is eye-relative (eye = feet + 40), so
+  `console_player_box` translates z by `PLAYER_EYE_HEIGHT` - literal
+  eye-relative application would drop the camera to floor level in
+  ballotine. All retail values translate to `mins_z` -40, so the
+  feet plane is invariant when a map-entry switch shrinks the box
+  mid-walk. `PlayerBox` is threaded through `trace_combined` ->
+  `ground_probe`/`slide_move`/`step_physics`, `standing_on_train`,
+  door `player_near`/`update_doors` proximity, and the walking-loop
+  drops/`walking_load_map`; `bbox` joins the map-entry whitelist.
+  Demo/flythrough loops keep `PlayerBox::DEFAULT` (like the other
+  receivers, walking-loop only). Verified by
+  `console_bbox_parses_retail_values_feet_relative` (console_test)
+  and `player_box_shifts_drop_landing_by_its_mins_z` (game_test,
+  real zordos fixture: translated retail box lands at the default
+   eye height; a `mins_z` -16 box lands exactly 24 lower).
 
 ## Workflow conventions
 

@@ -14,10 +14,12 @@ use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
     classify_ape_effects, console_fog, console_fov_deg, console_mouse_sens, console_noclip,
-    console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
-    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory, DEFAULT_MOUSE_SENS,
+    console_player_box, console_slot_save_path, console_walk_speed, parse_doors,
+    process_ape_effects, resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory,
+    PlayerBox, DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
+use glam::Vec3;
 
 fn zordos_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
@@ -283,4 +285,37 @@ fn console_fog_parses_retail_tuples_and_allow_toggle() {
     assert_eq!(console_fog(&h.runtime), None);
     h.console("gl_allow_fog 1");
     assert!(console_fog(&h.runtime).is_some());
+}
+
+#[test]
+fn console_bbox_parses_retail_values_feet_relative() {
+    let Some(mut h) = Harness::new() else { return };
+    assert_eq!(console_player_box(&h.runtime), PlayerBox::DEFAULT, "unset");
+
+    // Retail ballotine map-entry value: feet-relative (minz 0, height
+    // 24), translated to eye-relative by the 40-unit eye height.
+    h.console("bbox -10 -10 0 10 10 24");
+    assert_eq!(
+        console_player_box(&h.runtime),
+        PlayerBox {
+            mins: Vec3::new(-10.0, -10.0, -40.0),
+            maxs: Vec3::new(10.0, 10.0, -16.0),
+        }
+    );
+
+    // Retail museumnight full-size value (height 64).
+    h.console("bbox -16 -16 0 16 16 64");
+    assert_eq!(
+        console_player_box(&h.runtime),
+        PlayerBox {
+            mins: Vec3::new(-16.0, -16.0, -40.0),
+            maxs: Vec3::new(16.0, 16.0, 24.0),
+        }
+    );
+
+    // Malformed (too few components) and inverted boxes fall back.
+    h.console("bbox -10 -10 0");
+    assert_eq!(console_player_box(&h.runtime), PlayerBox::DEFAULT);
+    h.console("bbox 10 10 24 -10 -10 0");
+    assert_eq!(console_player_box(&h.runtime), PlayerBox::DEFAULT);
 }

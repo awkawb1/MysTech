@@ -17,8 +17,8 @@ use anox_game::{
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
     ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
     ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
-    MystechIngredient, MystechRecipe, PartyInventory, QuestLog, SaveGame, ShopCatalogItem,
-    ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
+    MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog, SaveGame,
+    ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
 };
 use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
@@ -577,6 +577,7 @@ fn walking_physics_and_doors_on_zordos_fixture() {
         &bsp,
         &solids,
         &doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     update_doors(&mut doors, start_eye, PLAYER_MINS, PLAYER_MAXS, 0.05);
@@ -585,6 +586,7 @@ fn walking_physics_and_doors_on_zordos_fixture() {
         &bsp,
         &solids,
         &doors,
+        &PlayerBox::DEFAULT,
         start_eye,
         0.0,
         Vec3::new(WALK_SPEED, 0.0, 0.0),
@@ -595,6 +597,71 @@ fn walking_physics_and_doors_on_zordos_fixture() {
     assert!(
         grounded,
         "player dropped onto floor should remain grounded on step"
+    );
+}
+
+#[test]
+fn player_box_shifts_drop_landing_by_its_mins_z() {
+    // The retail `bbox` receiver's feet-plane invariant: translated
+    // retail boxes (ballotine `-10 -10 0 10 10 24` -> eye-relative
+    // mins_z -40) land the eye at exactly the default height, while a
+    // box with a higher mins_z (shorter legs) lands proportionally
+    // lower - the eye rests at `floor_z - mins_z`.
+    let Ok(raw) = std::fs::read(zordos_fixture()) else {
+        eprintln!("skipping: zordos.bsp fixture not present");
+        return;
+    };
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let solids = solid_submodels(&bsp);
+    let doors = parse_doors(&bsp);
+    let waypoints = pick_waypoints(&bsp, 8);
+    assert!(!waypoints.is_empty());
+
+    // Find a sampled waypoint whose default drop lands on a clean
+    // floor (re-dropping from 20 units above that landing returns to
+    // it): some sampled origins sit under platform brushes, where a
+    // downward hull trace legitimately behaves differently.
+    let ballotine_box = PlayerBox {
+        mins: Vec3::new(-10.0, -10.0, -40.0),
+        maxs: Vec3::new(10.0, 10.0, -16.0),
+    };
+    let short_legs = PlayerBox {
+        mins: Vec3::new(-10.0, -10.0, -16.0),
+        maxs: Vec3::new(10.0, 10.0, 8.0),
+    };
+    let mut start: Option<Vec3> = None;
+    for wp in &waypoints {
+        let base = drop_to_floor(
+            &bsp,
+            &solids,
+            &doors,
+            &PlayerBox::DEFAULT,
+            *wp + Vec3::new(0.0, 0.0, 40.0),
+        );
+        let candidate = base + Vec3::new(0.0, 0.0, 20.0);
+        let relanded = drop_to_floor(&bsp, &solids, &doors, &PlayerBox::DEFAULT, candidate);
+        if (relanded.z - base.z).abs() < 1e-3 {
+            start = Some(candidate);
+            break;
+        }
+    }
+    let start = start.expect("a clean floor among sampled waypoints");
+
+    let default_eye = drop_to_floor(&bsp, &solids, &doors, &PlayerBox::DEFAULT, start);
+    let ballotine_eye = drop_to_floor(&bsp, &solids, &doors, &ballotine_box, start);
+    assert!(
+        (ballotine_eye.z - default_eye.z).abs() < 1e-3,
+        "feet-relative retail box must land at the default eye height: {} vs {}",
+        ballotine_eye.z,
+        default_eye.z
+    );
+
+    let short_eye = drop_to_floor(&bsp, &solids, &doors, &short_legs, start);
+    assert!(
+        (default_eye.z - short_eye.z - 24.0).abs() < 1e-3,
+        "mins_z -16 vs -40 must land exactly 24 lower: {} vs {}",
+        short_eye.z,
+        default_eye.z
     );
 }
 
@@ -618,6 +685,7 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
         &bsp,
         &solids,
         &doors,
+        &PlayerBox::DEFAULT,
         waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
     );
     // Above the map's own world bounds (not just "500 units up", which can
@@ -656,11 +724,11 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
         moving: false,
     };
     assert!(
-        standing_on_train(&bsp, &train, grounded_eye),
+        standing_on_train(&bsp, &train, &PlayerBox::DEFAULT, grounded_eye),
         "a real floor point should register as standing on the world's own head_node"
     );
     assert!(
-        !standing_on_train(&bsp, &train, airborne_eye),
+        !standing_on_train(&bsp, &train, &PlayerBox::DEFAULT, airborne_eye),
         "a point 500 units in open air should not register as standing on anything"
     );
 
@@ -671,7 +739,7 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
     let mut rider = grounded_eye;
     let mut ticks = 0;
     while train.moving && ticks < 1000 {
-        let riding = standing_on_train(&bsp, &train, rider);
+        let riding = standing_on_train(&bsp, &train, &PlayerBox::DEFAULT, rider);
         let old_offset = train.current_offset;
         update_trains(std::slice::from_mut(&mut train), 0.05);
         if riding {
@@ -1481,7 +1549,8 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
         let corners = local.corners.map(conv);
         let direct =
             bsp.trace_box_oriented(door.head_node, conv(local.start), conv(local.end), corners);
-        let combined = anox_game::trace_combined(&bsp, &solids, &doors, start, end);
+        let combined =
+            anox_game::trace_combined(&bsp, &solids, &doors, &PlayerBox::DEFAULT, start, end);
         assert!(
             combined.fraction <= direct.fraction + 1e-6,
             "frac={frac}: combined {} must not pass the door's direct oriented hit {}",
