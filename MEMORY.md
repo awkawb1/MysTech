@@ -748,6 +748,32 @@ entries once they're no longer relevant.
   its real Pong-style court: both paddles, the ball in play, and the live
   `0-0` score (`screenshots/30-minigame-zong2.png`, replacing the earlier
   score-only shot).
+- **Train player-carrying implemented**: `func_train`s (Milestone 29)
+  always collided at their live animated offset, but a player standing on
+  a moving platform just stayed put and fell off - the same documented
+  limitation as sliding doors, now fixed for trains. `anox-game` gained
+  `standing_on_train(bsp, train, eye)` - a short downward probe scoped to
+  one specific train's `head_node` at its *current* `collision_offset`
+  (mirrors `trace_combined`'s per-solid loop, which doesn't report *which*
+  solid was hit, so a dedicated single-solid probe was needed). The real
+  walking loop now checks which train (if any) the player is standing on
+  *before* `update_trains` moves it, then adds that train's exact
+  per-tick `current_offset` delta straight onto `eye` once it has moved -
+  the same `new_offset - old_offset` pattern a Quake-style `func_plat`
+  rider would get. Verified two ways: a new `anox-game` unit test
+  (`standing_on_train_carries_the_player_with_its_live_offset`, using the
+  real `zordos.bsp` fixture) confirms the probe correctly distinguishes a
+  real floor point from one 1000 units above the map's own world bounds,
+  and that a simulated rider ends up carried the train's exact travel
+  delta; `--train-demo` was extended to track a simulated rider standing
+  on `bricksb.bsp`'s real `dockelevator` platform through its full
+  `PathTarget corner4` ride and assert it arrives carried the exact
+  `+1792` delta (`train-demo: rider carried Vec3(0.0, 0.0, 1792.0)`,
+  confirmed against the live retail geometry, not just a synthetic test).
+  Doors still don't carry a standing player (a sliding `func_door` could in
+  principle push/carry someone the same way) - this fix is scoped to
+  `func_train` only, since that's the only mover with a standing player
+  riding it in real retail usage (`dockelevator` and similar).
 
 ## Environment quirks
 
@@ -1084,14 +1110,14 @@ entries once they're no longer relevant.
   theoretical only). Deferred with counted logs in
   `ApeEffectRuntime::ignored_counts`: Miles `playmusicseg`/
   `loadmusicseg`/`stopmusicseg`/`setmusicdir` (`.sgt` segments can't play
-  through the mp3/wav mixer), train player-carrying (trains collide at
-  their animated offset but a standing player isn't carried - same limit
-  as sliding doors), and console cvar/bind chatter (`bind`, `gl_fog`,
-  `fov`, ...). Mini-game 2D control rendering and per-member weapon
-  `equip_item` were resolved in Milestone 30 (see that entry below). The
-  Tours validation seeds the `briefcase_follow_mode`/`handoff`
-  game-engine preconditions for switch `182001`; implementing every
-  non-APE engine event that sets such inputs is still separate work.
+  through the mp3/wav mixer), and console cvar/bind chatter (`bind`,
+  `gl_fog`, `fov`, ...). Mini-game 2D control rendering and per-member
+  weapon `equip_item` were resolved in Milestone 30 (see that entry
+  below); train player-carrying was resolved in a later follow-up (see
+  "Known bugs fixed" below). The Tours validation seeds the
+  `briefcase_follow_mode`/`handoff` game-engine preconditions for switch
+  `182001`; implementing every non-APE engine event that sets such
+  inputs is still separate work.
   No-dialogue map-transition handling evaluates switch trees against the
   live `ApeState` and only applies quest changes from a switch branch that
   emits an actual `Console("map ...")` effect. The map-entry switch is still
