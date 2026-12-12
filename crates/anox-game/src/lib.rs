@@ -11860,7 +11860,6 @@ fn run_minigame_demo(
                         eprintln!("minigame-demo: session closed at frame {frame} ({} effects)", effects.len());
                     }
                 }
-
                 // Generic "click/confirm to continue" (Milestone 31): scripted
                 // counterpart to the interactive launcher's confirm-key edge
                 // handler - advances a plain window with no choices and no
@@ -11932,14 +11931,31 @@ fn run_minigame_demo(
                     }
                 }
 
-                // Screenshot at the usual fixed frame, or immediately once
-                // the session closes early (some real rounds - e.g. zong2,
-                // once its Gosub-into-window help screen is dismissed - can
-                // finish well before frame 200) - using `last_live`, the
-                // most recent frame the session was still open, since by
-                // the time `session` itself is `None` its final on-screen
-                // state is already gone.
-                if !saved && (frame >= 200 || (session.is_none() && last_live.is_some())) {
+                // Screenshot as soon as the *dynamic* per-tick draw state
+                // (`DrawPic`/`CreateAPE2DControl` output) shows real content,
+                // at the usual fixed frame, or immediately once the session
+                // closes early. Deliberately keyed on `runtime.drawn_pics`/
+                // `ape2d_controls`, not a window's own `images` - those are
+                // static per-window fragments present even on a game's
+                // static intro splash (bugaboo/pooper), so triggering on
+                // them fires too early and only ever captures that splash.
+                // `drawn_pics`/`ape2d_controls` only populate during actual
+                // per-tick gameplay rendering, confirmed on zong2: it draws
+                // its ball/paddle dots for exactly ~10 frames right after
+                // the help screen, then stops once a point is scored and
+                // the round's win-timer countdown begins (no more drawing
+                // until the round closes) - a fixed 200-frame or "last
+                // frame before close" capture both land *after* that
+                // window and show nothing. `last_live`, the most recent
+                // frame the session was still open, is the fallback for
+                // games that close early without ever populating either
+                // field (by the time `session` itself is `None`, its final
+                // on-screen state is already gone).
+                let content_ready = session
+                    .as_ref()
+                    .is_some_and(|s| is_ape_game_window(&s.active))
+                    && (!runtime.drawn_pics.is_empty() || !runtime.ape2d_controls.is_empty());
+                if !saved && (content_ready || frame >= 200 || (session.is_none() && last_live.is_some())) {
                     if let Some(sess) = session.as_ref().or(last_live.as_ref()) {
                         let shot_ui = hud.build_ape_window_ui(
                             &data_dir,
