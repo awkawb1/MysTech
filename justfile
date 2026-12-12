@@ -144,7 +144,11 @@ render-headless *args:
         fi
     done
     extra=()
-    if [[ "$has_source" -eq 0 && -n "${ANOXDATA_PATH:-}" ]]; then
+    if [[ "$has_source" -eq 0 ]]; then
+        if [[ -z "${ANOXDATA_PATH:-}" ]]; then
+            echo "error: set ANOXDATA_PATH in .env (see .env.example) or pass --data-dir <path> / --bsp <path>" >&2
+            exit 1
+        fi
         extra=(--data-dir "$ANOXDATA_PATH")
     fi
     {{nix}} cargo run -p anox-render --release --example render_headless -- "${extra[@]}" "$@"

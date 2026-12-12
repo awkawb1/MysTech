@@ -255,7 +255,9 @@ fn retail_zordos_dialogue_follows_window_and_choice_flows() {
         return;
     };
     let ape = ApeFile::parse(&bytes).expect("parse retail zordos.ape fixture");
-    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let Ok(bsp_bytes) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
     let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
     let npcs = load_map_npcs("zordos.bsp", &bsp, Some(&ape));
     let zordo = npcs
@@ -391,8 +393,10 @@ fn retail_zordos_shop_switch_builds_shop_and_trades() {
         return;
     };
     let ape = ApeFile::parse(&bytes).expect("parse retail zordos.ape fixture");
-    let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture"))
-        .expect("parse zordos.bsp fixture");
+    let Ok(raw) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp fixture");
     let mut doors = parse_doors(&bsp);
 
     // Synthetic catalog with HealGrease's real prices (buy 12, no sell_value).
@@ -778,7 +782,9 @@ fn milestone29_classifies_camera_party_and_musicseg_verbs() {
 fn milestone29_process_executes_party_camera_and_queries() {
     use anox_ape::ApeEffect;
 
-    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let Ok(bsp_bytes) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
     let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
     let mut doors = parse_doors(&bsp);
     let mut trains: Vec<TrainState> = Vec::new();
@@ -927,7 +933,10 @@ fn legacy_musicseg_commands_load_play_and_stop_gog_music_replacements() {
             < 0.01
     );
 
-    let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).unwrap()).unwrap();
+    let Ok(raw) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
+    let bsp = BspFile::parse(&raw).unwrap();
     let mut doors = parse_doors(&bsp);
     let mut trains = Vec::new();
     let mut inventory = PartyInventory::default();
@@ -1173,7 +1182,9 @@ fn milestone29_save_round_trips_multi_party_state() {
 fn milestone30_classifies_and_processes_2d_controls_and_pics() {
     use anox_ape::ApeEffect;
 
-    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let Ok(bsp_bytes) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
     let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
     let mut doors = parse_doors(&bsp);
     let mut trains: Vec<TrainState> = Vec::new();
@@ -1287,7 +1298,9 @@ fn milestone30_classifies_and_processes_2d_controls_and_pics() {
 fn milestone30_equip_item_records_per_member_weapon_and_persists() {
     use anox_ape::ApeEffect;
 
-    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let Ok(bsp_bytes) = std::fs::read(zordos_fixture()) else {
+        return;
+    };
     let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
     let mut doors = parse_doors(&bsp);
     let mut trains: Vec<TrainState> = Vec::new();

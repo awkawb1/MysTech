@@ -1,13 +1,16 @@
 use anox_mda::{ArmorError, MdaFile};
 
-fn fixture(name: &str) -> String {
+fn fixture(name: &str) -> Option<String> {
+    // Fixtures are gitignored retail samples: absent on a fresh clone,
+    // in which case callers skip (full-corpus check: examples/validate.rs).
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(path).unwrap()
+    std::fs::read_to_string(path).ok()
 }
 
 #[test]
 fn simple_basemodel_and_headtri() {
-    let mda = MdaFile::parse(&fixture("stiletto_dance.mda")).unwrap();
+    let Some(text) = fixture("stiletto_dance.mda") else { return };
+    let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(
         mda.basemodel,
         Some("models/stiletto/stiletto_dance.md2".to_string())
@@ -18,7 +21,8 @@ fn simple_basemodel_and_headtri() {
 
 #[test]
 fn profile_skin_pass_nesting() {
-    let mda = MdaFile::parse(&fixture("deadbird2.mda")).unwrap();
+    let Some(text) = fixture("deadbird2.mda") else { return };
+    let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.basemodel, Some("models/cine/deadbird2.md2".to_string()));
     assert!(mda.headtri.is_none());
 
@@ -33,7 +37,8 @@ fn profile_skin_pass_nesting() {
 
 #[test]
 fn test_marker_blob_header_parses_but_has_an_undecodable_byte() {
-    let mda = MdaFile::parse(&fixture("boots.mda")).unwrap();
+    let Some(text) = fixture("boots.mda") else { return };
+    let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.basemodel, Some("models/boots/boots.md2".to_string()));
     // No plaintext profile block for this file - it's entirely inside the blob.
     assert!(!mda.statements.iter().any(|s| s.name == "profile"));
@@ -62,7 +67,8 @@ fn test_marker_blob_header_parses_but_has_an_undecodable_byte() {
 /// self-consistent.
 #[test]
 fn bone_blob_decodes_and_cross_checks_against_headtri() {
-    let mda = MdaFile::parse(&fixture("newface_boots.mda")).unwrap();
+    let Some(text) = fixture("newface_boots.mda") else { return };
+    let mda = MdaFile::parse(&text).unwrap();
     assert_eq!(mda.headtri, Some([677, 623, 624]));
 
     assert_eq!(mda.encoded_blobs.len(), 3);
@@ -88,7 +94,8 @@ fn bone_blob_decodes_and_cross_checks_against_headtri() {
 
 #[test]
 fn decodes_anip_bone_mrph_and_applies_facial_morph() {
-    let mda = MdaFile::parse(&fixture("newface_boots.mda")).unwrap();
+    let Some(text) = fixture("newface_boots.mda") else { return };
+    let mda = MdaFile::parse(&text).unwrap();
 
     let anip = mda.decode_anip().unwrap().expect("expected $ANIP");
     assert_eq!(anip.sequences.len(), 67);

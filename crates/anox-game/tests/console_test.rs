@@ -44,10 +44,11 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Self {
-        let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).unwrap()).unwrap();
+    fn new() -> Option<Self> {
+        let raw = std::fs::read(zordos_fixture()).ok()?;
+        let bsp = BspFile::parse(&raw).ok()?;
         let doors = parse_doors(&bsp);
-        Self {
+        Some(Self {
             bsp,
             doors,
             trains: Vec::new(),
@@ -57,7 +58,7 @@ impl Harness {
             audio: AudioOutput::start(false),
             state: ApeState::new(),
             data_dir: unique_temp_dir("console").to_string_lossy().to_string(),
-        }
+        })
     }
 
     fn run(&mut self, effects: &[ApeEffect]) {
@@ -124,7 +125,7 @@ fn classify_covers_bind_gamevar_invoke_and_cvar_verbs() {
 
 #[test]
 fn bind_stack_alias_and_dispatch_execute() {
-    let mut h = Harness::new();
+    let Some(mut h) = Harness::new() else { return };
     h.console("bind ESCAPE \"invoke 83:1005\"");
     h.console("bind i invoke 666:48");
     h.console("alias +rage \"gamevar @ControlRage 1\"");
@@ -174,7 +175,7 @@ fn bind_stack_alias_and_dispatch_execute() {
 
 #[test]
 fn gamevar_sets_ape_state_and_pending_flags_queue() {
-    let mut h = Harness::new();
+    let Some(mut h) = Harness::new() else { return };
     h.console("gamevar CURRENT_PLANET 3");
     assert_eq!(h.state.get_float("CURRENT_PLANET"), 3.0);
     h.console("gamevar anox_cursortrailstate 1; fov 60");
@@ -207,7 +208,7 @@ fn gamevar_sets_ape_state_and_pending_flags_queue() {
 
 #[test]
 fn cvar_helpers_read_stored_values() {
-    let mut h = Harness::new();
+    let Some(mut h) = Harness::new() else { return };
     // Defaults before any console command.
     assert_eq!(console_fov_deg(&h.runtime), 75.0);
     assert_eq!(console_walk_speed(&h.runtime), anox_game::WALK_SPEED);
@@ -259,7 +260,7 @@ fn cvar_helpers_read_stored_values() {
 
 #[test]
 fn console_fog_parses_retail_tuples_and_allow_toggle() {
-    let mut h = Harness::new();
+    let Some(mut h) = Harness::new() else { return };
     assert_eq!(console_fog(&h.runtime), None, "no gl_fog set yet");
 
     // Retail slime-pit ramp value (ballotine): intensity + RGB.

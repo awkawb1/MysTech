@@ -1,17 +1,19 @@
 use anox_ctc::{CtcError, CtcModel};
 use std::fs;
 
-fn fixture(name: &str) -> Vec<u8> {
+fn fixture(name: &str) -> Option<Vec<u8>> {
+    // Fixtures are gitignored retail samples: absent on a fresh clone,
+    // in which case callers skip (full-corpus check: examples/validate.rs).
     fs::read(format!(
         "{}/tests/fixtures/{name}",
         env!("CARGO_MANIFEST_DIR")
     ))
-    .unwrap()
+    .ok()
 }
 
 #[test]
 fn backdrop_a_three_skins() {
-    let data = fixture("backdrop_a.ctc");
+    let Some(data) = fixture("backdrop_a.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.header.version, 11);
     assert_eq!(model.header.num_skins, 3);
@@ -23,7 +25,7 @@ fn backdrop_a_three_skins() {
 
 #[test]
 fn spiece3_two_skins() {
-    let data = fixture("spiece3.ctc");
+    let Some(data) = fixture("spiece3.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.header.num_skins, 2);
     assert_eq!(model.skins.len(), 2);
@@ -32,7 +34,7 @@ fn spiece3_two_skins() {
 
 #[test]
 fn newsring_three_skins_with_blank_first_slot() {
-    let data = fixture("newsring.ctc");
+    let Some(data) = fixture("newsring.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.header.num_skins, 3);
     assert_eq!(model.skins.len(), 3);
@@ -44,7 +46,7 @@ fn newsring_three_skins_with_blank_first_slot() {
 
 #[test]
 fn rowdy_ctc_new_version_8_parses_byte_exact() {
-    let data = fixture("rowdy.ctc_new");
+    let Some(data) = fixture("rowdy.ctc_new") else { return };
     let model = CtcModel::parse(&data).unwrap();
 
     assert_eq!(model.header.version, 8);
@@ -117,7 +119,7 @@ fn rowdy_ctc_new_version_8_parses_byte_exact() {
 #[test]
 fn version_9_and_10_remain_unsupported() {
     for bad_version in [9u16, 10] {
-        let mut data = fixture("backdrop_a.ctc");
+        let Some(mut data) = fixture("backdrop_a.ctc") else { continue };
         data[4..8].copy_from_slice(&(bad_version as u32).to_le_bytes());
         let err = CtcModel::parse(&data).unwrap_err();
         assert!(matches!(err, CtcError::UnsupportedVersion(v) if v == bad_version));
@@ -132,7 +134,7 @@ fn every_fixture_payload_reaches_eof() {
         "newsring.ctc",
         "sparks.ctc",
     ] {
-        let data = fixture(name);
+        let Some(data) = fixture(name) else { continue };
         let model = CtcModel::parse(&data).unwrap();
         let skins_end = 144 + 64 * model.header.num_skins as usize;
         assert_eq!(skins_end + model.payload.len(), data.len(), "{name}");
@@ -141,7 +143,7 @@ fn every_fixture_payload_reaches_eof() {
 
 #[test]
 fn sparks_has_bones_and_frames_and_stgw_magic() {
-    let data = fixture("sparks.ctc");
+    let Some(data) = fixture("sparks.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 26);
     assert!(!model.sections.frames.is_empty());
@@ -153,7 +155,7 @@ fn backdrop_a_has_no_bones_but_still_has_stgw_chunk() {
     // backdrop_a is a static prop, not a character - raw[15] (bone count)
     // is 0 for it, but the STGW sub-chunk is present regardless of
     // whether the model has a skeleton.
-    let data = fixture("backdrop_a.ctc");
+    let Some(data) = fixture("backdrop_a.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 0);
     assert!(model.sections.stgw_chunk.starts_with(b"STGW"));
@@ -161,7 +163,7 @@ fn backdrop_a_has_no_bones_but_still_has_stgw_chunk() {
 
 #[test]
 fn newsring_bone_count_matches_header() {
-    let data = fixture("newsring.ctc");
+    let Some(data) = fixture("newsring.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), model.header.raw[15] as usize);
     assert_eq!(model.sections.bones.len(), 84);
@@ -171,7 +173,7 @@ fn newsring_bone_count_matches_header() {
 fn sparks_bone_vertex_indices_are_in_bounds() {
     // bones.vertex_a/vertex_b are indices into vertex_block_a - confirmed
     // across 139/140 real character files (see module docs).
-    let data = fixture("sparks.ctc");
+    let Some(data) = fixture("sparks.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 26);
     let va_len = model.sections.vertex_block_a.len() as u32;
@@ -191,7 +193,7 @@ fn sparks_bone_vertex_indices_are_in_bounds() {
 
 #[test]
 fn stiletto_vertex_weights_sum_to_one() {
-    let data = fixture("stiletto.ctc");
+    let Some(data) = fixture("stiletto.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     let weights = model
         .vertex_weights
@@ -214,7 +216,7 @@ fn stiletto_vertex_weights_sum_to_one() {
 
 #[test]
 fn stiletto_bone_vertex_indices_are_in_bounds() {
-    let data = fixture("stiletto.ctc");
+    let Some(data) = fixture("stiletto.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 324);
     let va_len = model.sections.vertex_block_a.len() as u32;
@@ -230,7 +232,7 @@ fn backdrop_a_vertex_weights_parse_despite_zero_bones() {
     // parses (every vertex gets a trivial 1-entry, weight-1.0 list) since
     // the per-vertex weight table exists independent of whether a
     // skeleton does - confirmed across all 140/140 real version-11 files.
-    let data = fixture("backdrop_a.ctc");
+    let Some(data) = fixture("backdrop_a.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 0);
     let weights = model
@@ -247,7 +249,7 @@ fn all_section_arrays_agree_with_their_header_counts() {
         "newsring.ctc",
         "sparks.ctc",
     ] {
-        let data = fixture(name);
+        let Some(data) = fixture(name) else { continue };
         let model = CtcModel::parse(&data).unwrap();
         let raw = &model.header.raw;
         assert_eq!(
@@ -276,7 +278,7 @@ fn all_section_arrays_agree_with_their_header_counts() {
 
 #[test]
 fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
-    let data = fixture("stiletto.ctc");
+    let Some(data) = fixture("stiletto.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
 
     let verts = model.vertices();
@@ -349,7 +351,7 @@ fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
 
 #[test]
 fn backdrop_a_decoded_triangles_and_corner_colors() {
-    let data = fixture("backdrop_a.ctc");
+    let Some(data) = fixture("backdrop_a.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.vertices().len(), 24);
     assert_eq!(model.triangles().len(), 18);
@@ -365,7 +367,7 @@ fn backdrop_a_decoded_triangles_and_corner_colors() {
 
 #[test]
 fn stiletto_skin_frame_produces_upright_finite_character_pose() {
-    let data = fixture("stiletto.ctc");
+    let Some(data) = fixture("stiletto.ctc") else { return };
     let model = CtcModel::parse(&data).unwrap();
 
     for frame in [0usize, 10, model.num_keyframes() - 1] {

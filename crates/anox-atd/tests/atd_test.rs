@@ -1,13 +1,16 @@
 use anox_atd::AtdFile;
 
-fn fixture(name: &str) -> String {
+fn fixture(name: &str) -> Option<String> {
+    // Fixtures are gitignored retail samples: absent on a fresh clone,
+    // in which case callers skip (full-corpus check: examples/validate.rs).
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(path).unwrap()
+    std::fs::read_to_string(path).ok()
 }
 
 #[test]
 fn whitenoise_minimal_properties() {
-    let atd = AtdFile::parse(&fixture("camsheet.atd")).unwrap();
+    let Some(text) = fixture("camsheet.atd") else { return };
+    let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("whitenoise"));
     assert_eq!(atd.get("width"), Some("64"));
     assert_eq!(atd.get("height"), Some("64"));
@@ -16,7 +19,8 @@ fn whitenoise_minimal_properties() {
 
 #[test]
 fn interform_mother_father_properties() {
-    let atd = AtdFile::parse(&fixture("anoxlogo_not.atd")).unwrap();
+    let Some(text) = fixture("anoxlogo_not.atd") else { return };
+    let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("interform"));
     assert_eq!(
         atd.get("mother"),
@@ -28,7 +32,8 @@ fn interform_mother_father_properties() {
 
 #[test]
 fn animation_bitmap_and_frame_sections() {
-    let atd = AtdFile::parse(&fixture("boots1.atd")).unwrap();
+    let Some(text) = fixture("boots1.atd") else { return };
+    let atd = AtdFile::parse(&text).unwrap();
     assert_eq!(atd.get("type"), Some("animation"));
 
     let bitmaps: Vec<_> = atd.sections_named("bitmap").collect();
