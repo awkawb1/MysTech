@@ -691,13 +691,36 @@ entries once they're no longer relevant.
   fallback in the scripted demo (screenshotting the most recent live frame
   when the session closes earlier than the usual fixed frame count, since
   some real rounds finish well before that). Final screenshot shows real
-  live score tracking, `"Boots: [2]"` vs `"Wibble: [0]"`
-  (`screenshots/30-minigame-zong2.png`) - a real win, not a placeholder.
-  The ball/paddle sprites themselves still don't render (zong2's gameplay
-  draws via `DrawPic`, gated behind some further condition - likely needing
-  genuine analog mouse-Y motion the scripted/synthetic input doesn't
-  provide - not yet traced further; a real, separate, narrower gap, not
-  silently claimed solved).
+  live score tracking, `"Boots: [2]"` vs `"Wibble: [0]"` - a real win, not a
+  placeholder.
+- **Follow-up: `zong2`'s ball/paddle sprites traced and fixed too - they do
+  render, the demo just never caught them on screen**. Added a per-frame
+  debug trace of `runtime.drawn_pics.len()` plus `@ZZwintimer`/`@PScore`/
+  `@CScore` and found: `DrawPic` for the ball (`@ZZ_PIC_GREEN$`/
+  `@ZZ_PIC_BLUE$`) and background (`@ZZ_PIC_BLACK$`/`@ZZ_PIC_BACKGRND$`) genuinely
+  fires for exactly frames 2-11 of the scripted run (`drawn_pics=32` each of
+  those ticks) - then `@PScore` reaches `2`, `@ZZwintimer` gets set, and
+  drawing stops entirely (gated behind `If (@ZZwintimer > 0)`'s `[false]`
+  branch in `think_switch 500000003`, confirmed by a full-corpus `DrawPic`
+  call-site scan across every switch in the file) until the round closes at
+  frame 41. The `last_live` fallback added for the window call/return stack
+  work (above) captures the *last* live frame before close - which, for
+  this specific round, is well inside the post-score "nothing draws"
+  window, explaining why the earlier screenshot showed real score text but
+  no ball/paddles. The scripted demo's screenshot trigger was keyed on a
+  window's own `images` field (always-present static fragments - fires too
+  early on `bugaboo`/`pooper`'s static intro splash, which also has
+  non-empty `images`) or a fixed 200-frame count (lands after `zong2`'s
+  10-frame drawing window has already closed) - neither signal fits
+  `zong2`. Fixed by keying the early-trigger on the *dynamic* per-tick
+  `runtime.drawn_pics`/`ape2d_controls` fields instead of `images` - these
+  only populate during actual gameplay rendering (`ox`'s `CreateAPE2DControl`
+  buttons, `zong2`'s `DrawPic`ed ball/paddles), never on a static intro
+  screen, so `bugaboo`/`pooper` are unaffected (confirmed via re-screenshotting
+  all four games side by side, zero regressions) while `zong2` now captures
+  its real Pong-style court: both paddles, the ball in play, and the live
+  `0-0` score (`screenshots/30-minigame-zong2.png`, replacing the earlier
+  score-only shot).
 
 ## Environment quirks
 
