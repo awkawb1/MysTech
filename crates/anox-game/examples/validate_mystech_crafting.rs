@@ -4,7 +4,9 @@ use std::process;
 
 use anox_adat::AdatArchive;
 use anox_ape::{ApeEffect, ApeFile, SwitchNode};
-use anox_game::{classify_ape_effects, load_fatima_menu, mystech_beetle_name, ApeEngineAction};
+use anox_game::{
+    classify_ape_effects, custom_tier_for_total, load_fatima_menu, mystech_beetle_name, ApeEngineAction,
+};
 use anox_gdb::{GdbDatabase, GdbKind};
 
 fn walk_switch(node: &SwitchNode, visit: &mut dyn FnMut(&SwitchNode)) {
@@ -92,6 +94,26 @@ fn main() {
         }
     }
     assert_eq!(node_count, 128, "retail HexNode requirement count");
+
+    // CobaltCrawler wildcard bug item + retail tier beetle totals
+    // (free-form custom tier derivation bands: 2/3/9/22/34).
+    assert!(
+        bug_names.contains("cobaltcrawler"),
+        "CobaltCrawler wildcard bug item must exist in OBJECTS.dat"
+    );
+    let cobalt = gdb.get("CobaltCrawler").expect("CobaltCrawler object");
+    assert_eq!(cobalt.classname(), Some("get_cobaltbeetle"));
+    let expected_totals: [(u8, u32); 5] = [(1, 2), (2, 3), (3, 9), (4, 22), (5, 34)];
+    for recipe in &menu.mystech_recipes {
+        let total: u32 = 1 + recipe.node_requirements.iter().map(|n| n.count).sum::<u32>();
+        let expected = expected_totals
+            .iter()
+            .find(|(tier, _)| *tier == recipe.tier)
+            .map(|(_, total)| *total)
+            .expect("tier 1..=5");
+        assert_eq!(total, expected, "{} tier {} beetle total", recipe.name, recipe.tier);
+        assert_eq!(custom_tier_for_total(total), recipe.tier, "{} derived tier", recipe.name);
+    }
 
     let mut getbug_calls = 0usize;
     for dat in ["GAMEFLOW.dat", "BATTLE.dat"] {

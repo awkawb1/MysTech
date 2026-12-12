@@ -2185,6 +2185,11 @@ pub struct PartyInventory {
     /// points (the player eye is the leader), battle spawns party members
     /// at `.bed` start nodes regardless.
     pub party_positions: std::collections::BTreeMap<u32, Vec3>,
+    /// Player-assembled custom Hex Core devices (free-form crafting on
+    /// multi-function hosts), in craft order. Retail `#mystech` slags
+    /// stay plain `items` entries; customs need structured records
+    /// because their element/tier/damage are computed, not catalogued.
+    pub custom_mystech: Vec<CustomMystech>,
 }
 
 impl Default for PartyInventory {
@@ -2213,6 +2218,7 @@ impl Default for PartyInventory {
             active_party_id: 0,
             operating_party_id: 0,
             party_positions: Default::default(),
+            custom_mystech: Vec::new(),
         }
     }
 }
@@ -6680,6 +6686,24 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     if let Some(ref host) = save.inventory.active_elementor_host {
         contents.push_str(&format!("elementor_host={host}\n"));
     }
+    for custom in &save.inventory.custom_mystech {
+        let fns = custom
+            .functions
+            .iter()
+            .map(|e| mystech_beetle_name(*e))
+            .collect::<Vec<_>>()
+            .join(",");
+        let nodes = custom
+            .nodes
+            .iter()
+            .map(|n| format!("{}={}:{}", n.color.label(), mystech_beetle_name(n.beetle), n.count))
+            .collect::<Vec<_>>()
+            .join(";");
+        contents.push_str(&format!(
+            "custom_mystech={}|{}|{}|{}|{}\n",
+            custom.name, custom.host_item, custom.tier, fns, nodes
+        ));
+    }
     for (member, item) in &save.inventory.equipped_gear {
         contents.push_str(&format!("gear={member}|{item}\n"));
     }
@@ -6775,6 +6799,40 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
             }
             "equipped" => inventory.equipped_mystech = Some(value.to_string()),
             "elementor_host" => inventory.active_elementor_host = Some(value.to_string()),
+            "custom_mystech" => {
+                let parts: Vec<&str> = value.split('|').collect();
+                if parts.len() == 5 {
+                    let functions: Vec<anox_gdb::MystechElement> = parts[3]
+                        .split(',')
+                        .filter_map(anox_gdb::mystech_element_from_beetle)
+                        .collect();
+                    let nodes: Vec<anox_gdb::HexNodeReq> = if parts[4].is_empty() {
+                        Vec::new()
+                    } else {
+                        parts[4]
+                            .split(';')
+                            .filter_map(|entry| {
+                                let (color, rest) = entry.split_once('=')?;
+                                let (beetle, count) = rest.split_once(':')?;
+                                Some(anox_gdb::HexNodeReq {
+                                    color: anox_gdb::HexColor::from_name(color),
+                                    beetle: anox_gdb::mystech_element_from_beetle(beetle)?,
+                                    count: count.parse().ok()?,
+                                })
+                            })
+                            .collect()
+                    };
+                    if !functions.is_empty() {
+                        inventory.custom_mystech.push(CustomMystech {
+                            name: parts[0].to_string(),
+                            host_item: parts[1].to_string(),
+                            tier: parts[2].parse().unwrap_or(1),
+                            functions,
+                            nodes,
+                        });
+                    }
+                }
+            }
             "gear" => {
                 if let Some((member, item)) = value.split_once('|') {
                     inventory
@@ -9037,8 +9095,31 @@ fn run_walking(
                                 }
                             }
                             KeyCode::Enter if !repeat && menu_state.tab == 2 => {
-                                if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
-                                    if let Some(host) = menu_data
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if let Some(entry) = entries.get(menu_state.selected) {
+                                    if entry.title.eq_ignore_ascii_case("CUSTOM DEVICE") {
+                                        match inventory.custom_mystech.last() {
+                                            Some(custom) => {
+                                                inventory.equipped_mystech = Some(custom.name.clone());
+                                                menu_state.notice =
+                                                    format!("Equipped {}.", custom.name);
+                                                println!("mystech: equipped custom {}", custom.name);
+                                            }
+                                            None => {
+                                                menu_state.notice =
+                                                    "No custom device crafted yet. Design one here, then press C.".to_string();
+                                            }
+                                        }
+                                    } else if inventory
+                                        .custom_mystech
+                                        .iter()
+                                        .any(|c| c.name.eq_ignore_ascii_case(&entry.title))
+                                    {
+                                        inventory.equipped_mystech = Some(entry.title.clone());
+                                        menu_state.notice =
+                                            format!("Equipped {}.", entry.title);
+                                        println!("mystech: equipped custom {}", entry.title);
+                                    } else if let Some(host) = menu_data
                                         .elementor_hosts
                                         .iter()
                                         .find(|host| host.item_name.eq_ignore_ascii_case(&entry.title))
@@ -9081,7 +9162,52 @@ fn run_walking(
                                 }
                             }
                             KeyCode::KeyC if !repeat && menu_state.tab == 2 => {
-                                if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                let custom_row = entries
+                                    .get(menu_state.selected)
+                                    .is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE"));
+                                let custom_owned = entries.get(menu_state.selected).is_some_and(|e| {
+                                    inventory
+                                        .custom_mystech
+                                        .iter()
+                                        .any(|c| c.name.eq_ignore_ascii_case(&e.title))
+                                });
+                                if custom_row {
+                                    match craft_custom_mystech(
+                                        &menu_data,
+                                        &mut inventory,
+                                        &menu_state.custom_plan,
+                                        ape_state.get_float("ELEMENTOR_ACTIVE") > 0.0,
+                                    ) {
+                                        Ok(custom) => {
+                                            menu_state.notice = format!(
+                                                "Crafted {} with {}.",
+                                                custom.name, custom.host_item
+                                            );
+                                            println!(
+                                                "mystech: crafted custom {} ({}) on {}",
+                                                custom.name,
+                                                custom.summary(),
+                                                custom.host_item
+                                            );
+                                            sync_ape_state_from_inventory(
+                                                &inventory,
+                                                &mut ape_state,
+                                            );
+                                        }
+                                        Err(error) => {
+                                            menu_state.notice =
+                                                mystech_craft_error_message(&error);
+                                        }
+                                    }
+                                } else if custom_owned {
+                                    if let Some(entry) = entries.get(menu_state.selected) {
+                                        menu_state.notice = format!(
+                                            "{} is already crafted. ENTER equips it.",
+                                            entry.title
+                                        );
+                                    }
+                                } else if let Some(entry) = entries.get(menu_state.selected) {
                                     match craft_mystech(
                                         &menu_data,
                                         &mut inventory,
@@ -9109,6 +9235,39 @@ fn run_walking(
                                                 mystech_craft_error_message(&error);
                                         }
                                     }
+                                }
+                            }
+                            // Custom-device plan editing (CUSTOM DEVICE row
+                            // only): F next field, Q/E cycle beetle,
+                            // Z/X node count (function fields: move focus).
+                            KeyCode::KeyF if !repeat && menu_state.tab == 2 => {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if entries.get(menu_state.selected).is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE")) {
+                                    menu_state.custom_plan.advance_focus();
+                                }
+                            }
+                            KeyCode::KeyQ if !repeat && menu_state.tab == 2 => {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if entries.get(menu_state.selected).is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE")) {
+                                    menu_state.custom_plan.cycle_focused_beetle(-1);
+                                }
+                            }
+                            KeyCode::KeyE if !repeat && menu_state.tab == 2 => {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if entries.get(menu_state.selected).is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE")) {
+                                    menu_state.custom_plan.cycle_focused_beetle(1);
+                                }
+                            }
+                            KeyCode::KeyZ if !repeat && menu_state.tab == 2 => {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if entries.get(menu_state.selected).is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE")) {
+                                    menu_state.custom_plan.adjust_focused(-1);
+                                }
+                            }
+                            KeyCode::KeyX if !repeat && menu_state.tab == 2 => {
+                                let entries = mystech_tab_entries(&menu_data, &inventory);
+                                if entries.get(menu_state.selected).is_some_and(|e| e.title.eq_ignore_ascii_case("CUSTOM DEVICE")) {
+                                    menu_state.custom_plan.adjust_focused(1);
                                 }
                             }
                             _ => {}
@@ -10152,15 +10311,20 @@ pub struct EquippedMystech {
     pub tier: u8,
     pub buy_value: i64,
     pub desc: String,
+    /// Extra filled functions beyond the primary (custom devices only;
+    /// retail slags are one-function, always 0).
+    pub extra_functions: u8,
+    /// Flat damage bonus from extra functions (custom devices only).
+    pub bonus_damage: i32,
 }
 
 impl EquippedMystech {
     pub fn energy_cost(&self) -> i32 {
-        10 * self.tier as i32
+        10 * self.tier as i32 + 5 * self.extra_functions as i32
     }
 
     pub fn damage(&self) -> i32 {
-        (self.buy_value / 10) as i32
+        (self.buy_value / 10) as i32 + self.bonus_damage
     }
 }
 
@@ -10231,6 +10395,25 @@ pub fn resolve_equipped_mystech(
     inventory: &PartyInventory,
 ) -> Option<EquippedMystech> {
     let name = inventory.equipped_mystech.as_ref()?;
+    // Player-assembled custom devices resolve from the structured
+    // inventory record first (no catalog entry exists for them).
+    if let Some(custom) = inventory
+        .custom_mystech
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+    {
+        let buy_value = mystech_tier_buy_value(custom.tier);
+        let base = (buy_value / 10) as i32;
+        return Some(EquippedMystech {
+            name: name.clone(),
+            element: *custom.functions.first()?,
+            tier: custom.tier,
+            buy_value,
+            desc: custom.summary(),
+            extra_functions: custom.functions.len().saturating_sub(1) as u8,
+            bonus_damage: custom.damage() - base,
+        });
+    }
     let mut gdb = GdbDatabase::new();
     if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
         let gdb_names: Vec<String> = oa
@@ -10256,6 +10439,8 @@ pub fn resolve_equipped_mystech(
         tier,
         buy_value,
         desc,
+        extra_functions: 0,
+        bonus_damage: 0,
     })
 }
 
@@ -13592,7 +13777,7 @@ fn run_mystech_demo(
         .iter()
         .position(|e| e.title.eq_ignore_ascii_case("FreezeCubist"))
     {
-        menu_state.move_sel(idx as isize, menu_data.tabs[2].len());
+        menu_state.move_sel(idx as isize, mystech_tab_entries(&menu_data, &inventory).len());
     }
 
     let default_party = PartyInventory::default().active_party;
@@ -13831,7 +14016,7 @@ fn run_hexcore_demo(
         .iter()
         .position(|entry| entry.title.eq_ignore_ascii_case("FreezeCubist"))
         .expect("FreezeCubist Fatima row");
-    menu_state.move_sel(recipe_row as isize, menu_data.tabs[2].len());
+    menu_state.move_sel(recipe_row as isize, mystech_tab_entries(&menu_data, &inventory).len());
     assert!(
         mystech_recipe_missing_ingredients(recipe, &inventory).is_empty(),
         "the scripted inventory should satisfy the real recipe"
@@ -13977,6 +14162,145 @@ fn run_hexcore_demo(
                         HEIGHT,
                     );
                     let path = format!("{out_dir}/31-hexcore-crafted.png");
+                    image::save_buffer(
+                        &path,
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|error| panic!("writing {path}: {error}"));
+                    println!("hexcore-demo: wrote {path}");
+                    phase = 2;
+                    window.request_redraw();
+                } else if phase == 2 {
+                    // Free-form custom assembly: grant a 3-function host
+                    // plus beetles, design Freeze+Poison with Green x7 +
+                    // White x1 nodes (10 beetles -> tier 3), and show the
+                    // CUSTOM DEVICE row's live plan detail.
+                    inventory.items.insert("Three-Three-Three Host".to_string(), 1);
+                    inventory.items.insert("CyanBeetle".to_string(), 1);
+                    inventory.items.insert("GreenBeetle".to_string(), 8);
+                    inventory.items.insert("WhiteBeetle".to_string(), 1);
+                    inventory.active_elementor_host =
+                        Some("Three-Three-Three Host".to_string());
+                    menu_state.custom_plan.functions = [
+                        Some(anox_gdb::MystechElement::Freeze),
+                        Some(anox_gdb::MystechElement::Poison),
+                        None,
+                    ];
+                    menu_state.custom_plan.nodes[1].1 = Some(anox_gdb::MystechElement::Poison);
+                    menu_state.custom_plan.nodes[1].2 = 7;
+                    menu_state.custom_plan.nodes[2].1 = Some(anox_gdb::MystechElement::Bane);
+                    menu_state.custom_plan.nodes[2].2 = 1;
+                    let entries = mystech_tab_entries(&menu_data, &inventory);
+                    let custom_row = entries
+                        .iter()
+                        .position(|entry| entry.title.eq_ignore_ascii_case("CUSTOM DEVICE"))
+                        .expect("CUSTOM DEVICE plan row");
+                    menu_state.move_sel(custom_row as isize - menu_state.selected as isize, entries.len());
+                    let ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &inventory,
+                        &QuestLog::default(),
+                        &menu_state,
+                        true,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    renderer.as_mut().unwrap().set_ui(&ui);
+                    let d_xforms = door_transforms(&scene.doors);
+                    if let Err(error) = renderer
+                        .as_mut()
+                        .unwrap()
+                        .render_with_doors(view_proj, eye, None, &d_xforms)
+                    {
+                        eprintln!("hexcore-demo: live render error: {error}");
+                    }
+                    let image = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|sky| (sky, eye)),
+                        &d_xforms,
+                        &[],
+                        &ui,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/32-hexcore-custom-ready.png");
+                    image::save_buffer(
+                        &path,
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|error| panic!("writing {path}: {error}"));
+                    println!("hexcore-demo: wrote {path}");
+                    phase = 3;
+                    window.request_redraw();
+                } else if phase == 3 {
+                    let custom = craft_custom_mystech(
+                        &menu_data,
+                        &mut inventory,
+                        &menu_state.custom_plan,
+                        true,
+                    )
+                    .expect("designed custom device should craft from granted beetles");
+                    inventory.equipped_mystech = Some(custom.name.clone());
+                    let equipped = resolve_equipped_mystech(&data_dir, &inventory)
+                        .expect("custom device resolves into the battle equipment slot");
+                    assert_eq!(equipped.element, anox_gdb::MystechElement::Freeze);
+                    assert_eq!(equipped.tier, 3, "10 beetles derives tier 3");
+                    assert_eq!(equipped.energy_cost(), 35, "tier 3 + one extra function");
+                    assert_eq!(equipped.damage(), 250, "tier 3 base 200 + 25% multi-function bonus");
+                    assert_eq!(inventory.items.get("Three-Three-Three Host"), Some(&1), "host is preserved");
+                    menu_state.notice = format!(
+                        "Crafted {} from {} beetles; now equipped.",
+                        custom.name,
+                        custom.total_beetles()
+                    );
+                    println!(
+                        "hexcore-demo: crafted custom {} ({}) on {}",
+                        custom.name,
+                        custom.summary(),
+                        custom.host_item
+                    );
+                    let ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &inventory,
+                        &QuestLog::default(),
+                        &menu_state,
+                        true,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    renderer.as_mut().unwrap().set_ui(&ui);
+                    let d_xforms = door_transforms(&scene.doors);
+                    if let Err(error) = renderer
+                        .as_mut()
+                        .unwrap()
+                        .render_with_doors(view_proj, eye, None, &d_xforms)
+                    {
+                        eprintln!("hexcore-demo: live render error: {error}");
+                    }
+                    let image = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|sky| (sky, eye)),
+                        &d_xforms,
+                        &[],
+                        &ui,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/32-hexcore-custom-crafted.png");
                     image::save_buffer(
                         &path,
                         &image.rgba,
@@ -15194,6 +15518,10 @@ pub struct FatimaMenuState {
     pub scroll: usize,
     /// Result text from the last Fatima action (craft/equip/select host).
     pub notice: String,
+    /// In-progress custom Hex Core assembly plan edited on the Mystech
+    /// tab's CUSTOM DEVICE row (session-only; crafted devices persist
+    /// in the inventory/save instead).
+    pub custom_plan: CustomDevicePlan,
 }
 
 impl FatimaMenuState {
@@ -15245,26 +15573,32 @@ impl MystechRecipe {
     /// Function-slot beetle plus all explicit Hex Core nodes. Repeated beetle
     /// types are combined so ingredient checks and consumption are atomic.
     pub fn ingredients(&self) -> Vec<MystechIngredient> {
-        let mut ingredients = Vec::<MystechIngredient>::new();
-        let mut add = |name: &str, count: u32| {
-            if let Some(existing) = ingredients
-                .iter_mut()
-                .find(|ingredient| ingredient.name.eq_ignore_ascii_case(name))
-            {
-                existing.count = existing.count.saturating_add(count);
-            } else if count > 0 {
-                ingredients.push(MystechIngredient {
-                    name: name.to_string(),
-                    count,
-                });
-            }
-        };
-        add(&self.function_beetle, 1);
-        for node in &self.node_requirements {
-            add(mystech_beetle_name(node.beetle), node.count);
-        }
-        ingredients
+        let mut items: Vec<(String, u32)> = vec![(self.function_beetle.clone(), 1)];
+        items.extend(
+            self.node_requirements
+                .iter()
+                .map(|node| (mystech_beetle_name(node.beetle).to_string(), node.count)),
+        );
+        aggregate_ingredients(items)
     }
+}
+
+/// Combines `(beetle_name, count)` pairs into aggregated ingredient
+/// lines (case-insensitive merge, zero counts dropped), preserving
+/// first-seen order.
+fn aggregate_ingredients(items: Vec<(String, u32)>) -> Vec<MystechIngredient> {
+    let mut ingredients = Vec::<MystechIngredient>::new();
+    for (name, count) in items {
+        if let Some(existing) = ingredients
+            .iter_mut()
+            .find(|ingredient| ingredient.name.eq_ignore_ascii_case(&name))
+        {
+            existing.count = existing.count.saturating_add(count);
+        } else if count > 0 {
+            ingredients.push(MystechIngredient { name, count });
+        }
+    }
+    ingredients
 }
 
 /// Inventory item and physical slot layout for one real `get_host` object.
@@ -15373,21 +15707,65 @@ pub fn mystech_recipe_missing_ingredients(
     recipe: &MystechRecipe,
     inventory: &PartyInventory,
 ) -> Vec<MystechIngredient> {
-    recipe
-        .ingredients()
-        .into_iter()
-        .filter_map(|ingredient| {
-            let owned = inventory_item_count(inventory, &ingredient.name);
-            if owned < ingredient.count {
-                Some(MystechIngredient {
-                    name: ingredient.name,
-                    count: ingredient.count - owned,
-                })
-            } else {
-                None
-            }
-        })
-        .collect()
+    missing_with_cobalt(inventory, &recipe.ingredients())
+}
+
+/// Shortfall per ingredient after owned counts plus `CobaltCrawler`
+/// wildcards (the retail `bug` item classed `get_cobaltbeetle`, granted
+/// ×7 by `getbug` in four retail maps: hephpoor/redlight/tenements/
+/// whitendon). Cobalt beetles substitute any required beetle 1:1 and
+/// are consumed only for the shortfall.
+fn missing_with_cobalt(
+    inventory: &PartyInventory,
+    ingredients: &[MystechIngredient],
+) -> Vec<MystechIngredient> {
+    let mut cobalt_left = inventory_item_count(inventory, "CobaltCrawler");
+    let mut missing = Vec::new();
+    for ingredient in ingredients {
+        let owned = inventory_item_count(inventory, &ingredient.name);
+        let mut short = ingredient.count.saturating_sub(owned);
+        let cover = short.min(cobalt_left);
+        cobalt_left -= cover;
+        short -= cover;
+        if short > 0 {
+            missing.push(MystechIngredient {
+                name: ingredient.name.clone(),
+                count: short,
+            });
+        }
+    }
+    missing
+}
+
+/// Consumes `ingredients` from inventory, substituting `CobaltCrawler`
+/// wildcards for any shortfall. Assumes [`missing_with_cobalt`] was
+/// empty. Returns the consumed list (ingredient lines in order, plus a
+/// trailing `CobaltCrawler` line when wildcards were spent).
+fn consume_ingredients_cobalt(
+    inventory: &mut PartyInventory,
+    ingredients: &[MystechIngredient],
+) -> Vec<MystechIngredient> {
+    let mut consumed = Vec::new();
+    let mut cobalt_used = 0u32;
+    for ingredient in ingredients {
+        let take = inventory_item_count(inventory, &ingredient.name).min(ingredient.count);
+        if take > 0 {
+            remove_inventory_items(inventory, &ingredient.name, take);
+            consumed.push(MystechIngredient {
+                name: ingredient.name.clone(),
+                count: take,
+            });
+        }
+        cobalt_used += ingredient.count - take;
+    }
+    if cobalt_used > 0 {
+        remove_inventory_items(inventory, "CobaltCrawler", cobalt_used);
+        consumed.push(MystechIngredient {
+            name: "CobaltCrawler".to_string(),
+            count: cobalt_used,
+        });
+    }
+    consumed
 }
 
 /// Crafts one of the 40 retail one-function MysTech devices from its exact
@@ -15420,10 +15798,7 @@ pub fn craft_mystech(
         return Err(MystechCraftError::MissingIngredients(missing));
     }
 
-    let ingredients = recipe.ingredients();
-    for ingredient in &ingredients {
-        remove_inventory_items(inventory, &ingredient.name, ingredient.count);
-    }
+    let ingredients = consume_ingredients_cobalt(inventory, &recipe.ingredients());
     add_inventory_items(inventory, &recipe.name, 1);
     inventory.active_elementor_host = Some(host.item_name.clone());
     Ok(CraftedMystech {
@@ -15431,6 +15806,326 @@ pub fn craft_mystech(
         host_item: host.item_name,
         consumed: ingredients,
     })
+}
+
+/// Retail `buy_value` tier table (500/1000/2000/4000/8000 for tiers
+/// 1-5, matching every attack device's `desc` tier word).
+pub fn mystech_tier_buy_value(tier: u8) -> i64 {
+    match tier {
+        1 => 500,
+        2 => 1000,
+        3 => 2000,
+        4 => 4000,
+        _ => 8000,
+    }
+}
+
+/// Retail tier word from device descs (`fair`/`good`/`great`/
+/// `excellent`/`most excellent`).
+pub fn mystech_tier_word(tier: u8) -> &'static str {
+    match tier {
+        1 => "fair",
+        2 => "good",
+        3 => "great",
+        4 => "excellent",
+        _ => "most excellent",
+    }
+}
+
+/// Derives a custom device's tier from its total beetle count. Retail
+/// slags total exactly 2/3/9/22/34 beetles at tiers 1-5 (function
+/// beetle + node beetles, surveyed across all 40 devices); custom
+/// totals map by midpoints between those retail totals — a documented
+/// derivation, since retail custom-device tiering lived in the exe.
+pub fn custom_tier_for_total(total: u32) -> u8 {
+    match total {
+        0..=2 => 1,
+        3..=5 => 2,
+        6..=15 => 3,
+        16..=27 => 4,
+        _ => 5,
+    }
+}
+
+/// All eight elemental function beetles, in retail family order.
+pub const ALL_MYTECH_ELEMENTS: [anox_gdb::MystechElement; 8] = [
+    anox_gdb::MystechElement::Fire,
+    anox_gdb::MystechElement::Poison,
+    anox_gdb::MystechElement::Insanity,
+    anox_gdb::MystechElement::Erratic,
+    anox_gdb::MystechElement::Slow,
+    anox_gdb::MystechElement::Freeze,
+    anox_gdb::MystechElement::Bane,
+    anox_gdb::MystechElement::PsySlave,
+];
+
+/// The seven retail Hex Core node colors, in tie-break order for plans.
+pub fn hex_node_colors() -> [anox_gdb::HexColor; 7] {
+    use anox_gdb::HexColor;
+    [
+        HexColor::Red,
+        HexColor::Green,
+        HexColor::White,
+        HexColor::Yellow,
+        HexColor::Purple,
+        HexColor::Cyan,
+        HexColor::Blue,
+    ]
+}
+
+/// A player-assembled custom Hex Core device: one beetle per filled
+/// host function group (primary first) plus colored node fills.
+/// Created by [`craft_custom_mystech`] and stored structured in
+/// `PartyInventory::custom_mystech` (retail slags are plain items).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomMystech {
+    pub name: String,
+    pub host_item: String,
+    pub functions: Vec<anox_gdb::MystechElement>,
+    pub nodes: Vec<anox_gdb::HexNodeReq>,
+    pub tier: u8,
+}
+
+impl CustomMystech {
+    pub fn total_beetles(&self) -> u32 {
+        self.functions.len() as u32 + self.nodes.iter().map(|n| n.count).sum::<u32>()
+    }
+
+    /// Battle damage: tier base (`buy_value / 10`, the retail-slag
+    /// formula) plus 25% of base per extra function beyond the first
+    /// (documented reimplementation choice for multi-function hosts).
+    pub fn damage(&self) -> i32 {
+        let base = (mystech_tier_buy_value(self.tier) / 10) as i32;
+        let extra = self.functions.len().saturating_sub(1) as i32;
+        base + base * extra / 4
+    }
+
+    /// Battle energy cost: `10 * tier` (retail-slag formula) plus 5
+    /// per extra function beyond the first.
+    pub fn energy_cost(&self) -> i32 {
+        10 * self.tier as i32 + 5 * self.functions.len().saturating_sub(1) as i32
+    }
+
+    pub fn summary(&self) -> String {
+        let elems = self
+            .functions
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        format!(
+            "{elems} custom: {} (tier {}), {} beetles, damage {}, energy {}",
+            mystech_tier_word(self.tier),
+            self.tier,
+            self.total_beetles(),
+            self.damage(),
+            self.energy_cost()
+        )
+    }
+}
+
+/// Editable assembly plan for a custom Hex Core device (Fatima Mystech
+/// tab CUSTOM DEVICE row): one beetle choice per host function group
+/// (Function 1 is required) plus a beetle choice and 0-7 count per
+/// node color. `focus` indexes the 10 editable fields (3 functions,
+/// then 7 node colors) for the tab's Q/E/Z/X/F keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomDevicePlan {
+    pub functions: [Option<anox_gdb::MystechElement>; 3],
+    /// `(color, beetle, count)` per `hex_node_colors()` order.
+    pub nodes: Vec<(anox_gdb::HexColor, Option<anox_gdb::MystechElement>, u32)>,
+    pub focus: usize,
+}
+
+impl Default for CustomDevicePlan {
+    fn default() -> Self {
+        Self {
+            functions: [Some(anox_gdb::MystechElement::Fire), None, None],
+            nodes: hex_node_colors()
+                .into_iter()
+                .map(|color| (color, None, 0))
+                .collect(),
+            focus: 0,
+        }
+    }
+}
+
+impl CustomDevicePlan {
+    pub const FIELD_COUNT: usize = 10;
+
+    pub fn advance_focus(&mut self) {
+        self.focus = (self.focus + 1) % Self::FIELD_COUNT;
+    }
+
+    /// Human label for the focused field (FUNCTION 1 / HEX NODE RED).
+    pub fn focused_label(&self) -> String {
+        if self.focus < 3 {
+            format!("FUNCTION {}", self.focus + 1)
+        } else {
+            format!("HEX NODE {}", self.nodes[self.focus - 3].0.label())
+        }
+    }
+
+    /// Cycles the focused field's beetle. Function 2/3 and node fields
+    /// include `None` as the first option; Function 1 always has one.
+    pub fn cycle_focused_beetle(&mut self, dir: i32) {
+        let options: Vec<Option<anox_gdb::MystechElement>> = if self.focus == 0 {
+            ALL_MYTECH_ELEMENTS.iter().copied().map(Some).collect()
+        } else {
+            let mut v = vec![None];
+            v.extend(ALL_MYTECH_ELEMENTS.iter().copied().map(Some));
+            v
+        };
+        let current = if self.focus < 3 {
+            self.functions[self.focus]
+        } else {
+            self.nodes[self.focus - 3].1
+        };
+        let idx = options.iter().position(|o| *o == current).unwrap_or(0) as i32;
+        let next = options
+            .get((idx + dir).rem_euclid(options.len() as i32) as usize)
+            .copied()
+            .flatten()
+            .or(if self.focus == 0 { Some(current.unwrap_or(ALL_MYTECH_ELEMENTS[0])) } else { None });
+        if self.focus < 3 {
+            self.functions[self.focus] = next;
+        } else {
+            self.nodes[self.focus - 3].1 = next;
+        }
+    }
+
+    /// Node fields: count ±1 clamped to the retail 0-7 range. Function
+    /// fields: moves focus backward/forward instead.
+    pub fn adjust_focused(&mut self, delta: i32) {
+        if self.focus < 3 {
+            if delta < 0 {
+                self.focus = self.focus.saturating_sub(1);
+            } else {
+                self.focus = (self.focus + 1) % Self::FIELD_COUNT;
+            }
+        } else {
+            let node = &mut self.nodes[self.focus - 3];
+            node.2 = (node.2 as i32 + delta).clamp(0, 7) as u32;
+        }
+    }
+
+    /// Function beetles actually used for a host with `groups` function
+    /// groups (unset trailing groups are skipped).
+    pub fn present_functions(&self, groups: usize) -> Vec<anox_gdb::MystechElement> {
+        self.functions.iter().take(groups).filter_map(|f| *f).collect()
+    }
+
+    pub fn node_reqs(&self) -> Vec<anox_gdb::HexNodeReq> {
+        self.nodes
+            .iter()
+            .filter_map(|(color, beetle, count)| match (*beetle, *count) {
+                (Some(beetle), count) if count > 0 => Some(anox_gdb::HexNodeReq {
+                    color: color.clone(),
+                    beetle,
+                    count,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// True when a node has a count but no beetle chosen (craft error).
+    pub fn has_invalid_node(&self) -> bool {
+        self.nodes.iter().any(|(_, beetle, count)| *count > 0 && beetle.is_none())
+    }
+
+    pub fn total_beetles(&self, groups: usize) -> u32 {
+        self.present_functions(groups).len() as u32
+            + self.nodes.iter().map(|(_, _, count)| *count).sum::<u32>()
+    }
+
+    pub fn tier(&self, groups: usize) -> u8 {
+        custom_tier_for_total(self.total_beetles(groups))
+    }
+
+    /// Aggregated beetle ingredients for this plan on a `groups`-group
+    /// host (function beetles first, then node beetles).
+    pub fn ingredients(&self, groups: usize) -> Vec<MystechIngredient> {
+        let mut items: Vec<(String, u32)> = self
+            .present_functions(groups)
+            .iter()
+            .map(|e| (mystech_beetle_name(*e).to_string(), 1))
+            .collect();
+        items.extend(
+            self.node_reqs()
+                .iter()
+                .map(|n| (mystech_beetle_name(n.beetle).to_string(), n.count)),
+        );
+        aggregate_ingredients(items)
+    }
+}
+
+/// Crafts a custom multi-function device from a [`CustomDevicePlan`]
+/// on the active owned host: every function group the host has takes
+/// the plan's beetle (Function 1 required), node counts fill the hex
+/// sockets, CobaltCrawler wildcards cover shortfalls, and the host
+/// stays in inventory. Tier derives from total beetles via
+/// [`custom_tier_for_total`].
+pub fn craft_custom_mystech(
+    data: &FatimaMenuData,
+    inventory: &mut PartyInventory,
+    plan: &CustomDevicePlan,
+    elementor_active: bool,
+) -> Result<CustomMystech, MystechCraftError> {
+    if !elementor_active {
+        return Err(MystechCraftError::ElementorLocked);
+    }
+    let host = active_owned_elementor_host(data, inventory)
+        .cloned()
+        .ok_or(MystechCraftError::NoOwnedHost)?;
+    if host.open_function_slots() == 0 {
+        return Err(MystechCraftError::NoOpenFunctionSlot);
+    }
+    let groups = host.functions.len();
+    let functions = plan.present_functions(groups);
+    if functions.is_empty() {
+        return Err(MystechCraftError::NotCraftable(
+            "custom device needs a Function1 beetle".to_string(),
+        ));
+    }
+    if plan.has_invalid_node() {
+        return Err(MystechCraftError::NotCraftable(
+            "a hex node has a count but no beetle chosen".to_string(),
+        ));
+    }
+    let ingredients = plan.ingredients(groups);
+    let missing = missing_with_cobalt(inventory, &ingredients);
+    if !missing.is_empty() {
+        return Err(MystechCraftError::MissingIngredients(missing));
+    }
+    let consumed = consume_ingredients_cobalt(inventory, &ingredients);
+    let tier = plan.tier(groups);
+    let elems = functions
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let base_name = format!("Custom {elems} ({})", mystech_tier_word(tier));
+    let mut name = base_name.clone();
+    let mut suffix = 2u32;
+    while inventory.custom_mystech.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
+        || inventory.items.keys().any(|k| k.eq_ignore_ascii_case(&name))
+    {
+        name = format!("{base_name} #{suffix}");
+        suffix += 1;
+    }
+    let custom = CustomMystech {
+        name: name.clone(),
+        host_item: host.item_name.clone(),
+        functions,
+        nodes: plan.node_reqs(),
+        tier,
+    };
+    inventory.custom_mystech.push(custom.clone());
+    inventory.active_elementor_host = Some(host.item_name.clone());
+    println!("mystech: crafted custom {name} on {} (consumed {consumed:?})", host.item_name);
+    let _ = consumed;
+    Ok(custom)
 }
 
 fn mystech_craft_error_message(error: &MystechCraftError) -> String {
@@ -15608,6 +16303,17 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
         }
     }
 
+    // Free-form Hex Core assembly row (multi-function custom devices);
+    // its detail body is rendered live from FatimaMenuState::custom_plan.
+    mystech.insert(
+        0,
+        FatimaEntry {
+            title: "CUSTOM DEVICE".to_string(),
+            subtitle: "HEX CORE CUSTOM ASSEMBLY".to_string(),
+            body: "Assemble your own multi-function MysTech device.".to_string(),
+        },
+    );
+
     println!(
         "fatima-menu: loaded {} party, {} quests, {} mystech ({} hosts, {} recipes), {} items, {} glossary entries",
         party.len(),
@@ -15662,9 +16368,26 @@ pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
 pub fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: usize) -> usize {
     if tab == 3 {
         build_owned_items_tab(inventory).len()
+    } else if tab == 2 {
+        mystech_tab_entries(data, inventory).len()
     } else {
         data.tab_len(tab)
     }
+}
+
+/// Live MysTech tab rows: the static catalog (CUSTOM DEVICE plan row,
+/// hosts, retail recipes) followed by one row per player-crafted
+/// custom device in `inventory.custom_mystech` (craft order).
+pub fn mystech_tab_entries(data: &FatimaMenuData, inventory: &PartyInventory) -> Vec<FatimaEntry> {
+    let mut entries = data.tabs[2].clone();
+    for custom in &inventory.custom_mystech {
+        entries.push(FatimaEntry {
+            title: custom.name.clone(),
+            subtitle: format!("CUSTOM DEVICE | TIER {} | {}", custom.tier, custom.host_item),
+            body: custom.summary(),
+        });
+    }
+    entries
 }
 
 fn mystech_detail_body(
@@ -15673,8 +16396,102 @@ fn mystech_detail_body(
     entry: &FatimaEntry,
     elementor_active: bool,
     notice: &str,
+    custom_plan: &CustomDevicePlan,
 ) -> String {
     let mut body = entry.body.clone();
+    if entry.title.eq_ignore_ascii_case("CUSTOM DEVICE") {
+        // Compact rendering: the detail pane fits ~12 lines, so only
+        // filled fields are listed and tier+status share one line.
+        let host = active_owned_elementor_host(data, inventory);
+        let groups = host.map(|h| h.functions.len()).unwrap_or(1);
+        let mut text = format!(
+            "HOST: {}\nF field | Q/E beetle | Z/X count | C craft",
+            host.map(|h| format!("{} ({})", h.item_name, h.host_name))
+                .unwrap_or_else(|| "NONE OWNED".to_string())
+        );
+        for i in 0..groups {
+            let marker = if custom_plan.focus == i { ">" } else { " " };
+            match custom_plan.functions[i] {
+                Some(beetle) => {
+                    let name = mystech_beetle_name(beetle);
+                    text.push_str(&format!("\n{marker}FUNCTION {}: {} (owned {})", i + 1, name, inventory_item_count(inventory, name)));
+                }
+                None => text.push_str(&format!("\n{marker}FUNCTION {}: - (empty)", i + 1)),
+            }
+        }
+        if groups < 3 {
+            text.push_str(&format!("\n FUNCTIONS {}+: bigger host needed", groups + 1));
+        }
+        let mut any_node = false;
+        for (idx, (color, beetle, count)) in custom_plan.nodes.iter().enumerate() {
+            let focused = custom_plan.focus == idx + 3;
+            if *count == 0 && beetle.is_none() && !focused {
+                continue;
+            }
+            any_node = true;
+            let marker = if focused { ">" } else { " " };
+            match beetle {
+                Some(b) => {
+                    let name = mystech_beetle_name(*b);
+                    text.push_str(&format!("\n{marker}HEX {}: {} x{} (owned {})", color.label(), name, count, inventory_item_count(inventory, name)));
+                }
+                None => text.push_str(&format!("\n{marker}HEX {}: - x{}", color.label(), count)),
+            }
+        }
+        if !any_node {
+            text.push_str("\nHEX NODES: -");
+        }
+        let tier = custom_plan.tier(groups);
+        let status: String = if !elementor_active {
+            "LOCKED (tutorial)".to_string()
+        } else if host.is_none() {
+            "NEED A HOST".to_string()
+        } else if custom_plan.present_functions(groups).is_empty() {
+            "NEED FUNCTION 1".to_string()
+        } else if custom_plan.has_invalid_node() {
+            "NODE NEEDS BEETLE (Q/E)".to_string()
+        } else {
+            let missing = missing_with_cobalt(inventory, &custom_plan.ingredients(groups));
+            if missing.is_empty() {
+                "READY - press C".to_string()
+            } else {
+                format!(
+                    "MISSING: {}",
+                    missing.iter().map(|i| format!("{} x{}", i.name, i.count)).collect::<Vec<_>>().join(", ")
+                )
+            }
+        };
+        text.push_str(&format!(
+            "\n{} (tier {}) | {} beetles | {}",
+            mystech_tier_word(tier),
+            tier,
+            custom_plan.total_beetles(groups),
+            status
+        ));
+        return append_mystech_notice(text, notice);
+    }
+    if let Some(custom) = inventory
+        .custom_mystech
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&entry.title))
+    {
+        let mut text = format!(
+            "{}\nHOST: {} | FUNCTIONS: {}",
+            custom.summary(),
+            custom.host_item,
+            custom.functions.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join(", ")
+        );
+        for node in &custom.nodes {
+            text.push_str(&format!(
+                "\nHEX NODE {}: {} x{}",
+                node.color.label(),
+                mystech_beetle_name(node.beetle),
+                node.count
+            ));
+        }
+        text.push_str("\nPress ENTER to equip this custom device.");
+        return append_mystech_notice(text, notice);
+    }
     if let Some(host) = data
         .elementor_hosts
         .iter()
@@ -15955,8 +16772,15 @@ pub fn build_fatima_menu_ui(
     // Active selection row highlight in left pane
     const VISIBLE_ROWS: usize = 11;
     let owned_items_tab = build_owned_items_tab(inventory);
+    let mystech_entries = if state.tab == 2 {
+        mystech_tab_entries(data, inventory)
+    } else {
+        Vec::new()
+    };
     let items: &[FatimaEntry] = if state.tab == 3 {
         &owned_items_tab
+    } else if state.tab == 2 {
+        &mystech_entries
     } else {
         &data.tabs[state.tab]
     };
@@ -16038,7 +16862,7 @@ pub fn build_fatima_menu_ui(
             "PARTY: {}   QUESTS: {}   MYSTECH: {}   ITEMS: {}   GLOSSARY: {}   CREDITS: {}",
             data.tabs[0].len(),
             data.tabs[1].len(),
-            data.tabs[2].len(),
+            if state.tab == 2 { mystech_entries.len() } else { data.tabs[2].len() },
             inventory.items.len(),
             data.tabs[4].len(),
             inventory.credits,
@@ -16129,7 +16953,17 @@ pub fn build_fatima_menu_ui(
                     String::new()
                 }
             } else if state.tab == 2 {
-                if let Some(host) = data
+                if inventory.custom_mystech.iter().any(|c| c.name.eq_ignore_ascii_case(&entry.title)) {
+                    if inventory
+                        .equipped_mystech
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&entry.title))
+                    {
+                        " [EQUIPPED]".to_string()
+                    } else {
+                        " [CUSTOM]".to_string()
+                    }
+                } else if let Some(host) = data
                     .elementor_hosts
                     .iter()
                     .find(|host| host.item_name.eq_ignore_ascii_case(&entry.title))
@@ -16196,7 +17030,7 @@ pub fn build_fatima_menu_ui(
 
         if let Some(sel) = items.get(state.selected) {
             let detail_body = if state.tab == 2 {
-                mystech_detail_body(data, inventory, sel, elementor_active, &state.notice)
+                mystech_detail_body(data, inventory, sel, elementor_active, &state.notice, &state.custom_plan)
             } else {
                 append_mystech_notice(sel.body.clone(), &state.notice)
             };
