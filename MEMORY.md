@@ -862,23 +862,25 @@ entries once they're no longer relevant.
 
 ## Open / unverified
 
-- **`anox-ape` (`.ape` dialogue/script format) remaining unknowns**: the
-  core string encoding (see `GOALS.md`) is fully confirmed across all
-  137/137 real `GAMEFLOW.dat` files, but several things weren't pinned
-  down: (1) the file header's two values beyond their constant observed
-  values (`magic=317`, `field1=-1` - no other format in this project uses
-  317 as a magic, so this isn't a cross-reference to anything else known);
-  (2) a repeating ~48-byte binary sub-record appears between tag strings
-  in every dialogue block (observed 3x identically = 144 bytes in one
-  gap), containing what look like embedded `f32` values - plausibly
-  camera or timing data, not decoded at the field level; (3) no explicit
-  "number of player choices" field was found, so `ApeFile::dialogue_lines`
-  detects a block's end heuristically (next occurrence of a
-  non-empty/non-empty/`"left"`-or-`"right"` triple) rather than from a
-  confirmed count - this works on every sampled file but isn't proven
-  universal; (4) `BATTLE.dat`'s 38 `.ape` files are now confirmed to share
-  the identical format (`anox-ape`'s `validate` passes 38/38 with 3,211
-  strings and 0 problems). Checked against the
+- **`anox-ape` (`.ape` dialogue/script format) former unknowns —
+  resolved by the compiled-format parser**: the three items once listed
+  here all dissolved once `dparse.exe`'s compiled layout was decoded
+  (re-confirmed corpus-wide: 175/175 files parse byte-0-to-exact-EOF
+  with zero skipped bytes; the parser has no skip/seek and rejects
+  unknown fragment tags): (1) header values are dparse constants —
+  `magic=317` (dparse v3.17), dialogue header `-1`, switch header `-2`
+  (section sentinels), all enforced on parse and gated in
+  `examples/validate.rs`; (2) the "~48-byte binary sub-records between
+  tag strings with embedded `f32`-looking values" are the `'M'` cam and
+  `'Y'` talk fragments between a window's title/body strings — `'M'`
+  encodes to a modal/minimum **46 bytes** (5,348/6,766 records; 4 short
+  strings + 12 `u16` params) and `'Y'` to 46–62 bytes (modal 52);
+  (3) player choices need no count field: each `'C'` fragment carries
+  its own `flow_id`, and `ApeFile::dialogue_lines` projects
+  strictly-parsed compiled windows (1,355 choices / 363 lines
+  corpus-wide) instead of the old string-triple heuristic. Also:
+  `BATTLE.dat`'s 38 `.ape` files share the identical format
+  (`anox-ape`'s `validate` passes 38/38). Checked against the
   still-open `.mda` head-attachment mystery (see below) on the chance
   dialogue data referenced a separate head model somewhere: it doesn't -
   `.ape`'s `picture` field is a flat 2D UI portrait texture (`.pcx`), not
@@ -950,13 +952,31 @@ entries once they're no longer relevant.
   translucent glass pass enables `FrontFace::Cw` + `Face::Back` culling
   everywhere (headless and live) to avoid double-blending both sides of
   display glass.
-- **`func_door_rotating` collision approximation (Milestone 12)**:
-  `BspFile::trace_box` operates in axis-aligned space, so while sliding
-  doors (`func_door`) collide at their exact live translated submodel
-  offset (`DoorState::current_collision_offset`), rotating doors
-  (`func_door_rotating`) collide at their closed `base_offset` while
-  `open_fraction < 0.45` and become passable once swung past 45%. Both
-  door kinds animate smoothly via per-door `Mat4` transforms in
+- **`func_door_rotating` exact collision — API done, game wiring
+  pending**: `BspFile::trace_box_oriented` (corner-offset boxes; the
+  axis-aligned `trace_box` delegates to it and is bit-identical —
+  4,900/4,900 randomized world traces match exactly in `anox-bsp`'s
+  validator) plus `DoorState::local_trace` in `anox-render` (rotates
+  segment + box corners into door-local space at the live angle;
+  door-local identity at 0° matches plain traces on all 147 retail
+  rotating doors × 3 axes, 441/441). Still approximate in `anox-game`'s
+  `trace_combined`: rotating doors use the Milestone 12 hack via
+  `current_collision_offset` (closed hull while `open_fraction < 0.45`,
+  then passable) — swapping that loop to `local_trace` +
+  `trace_box_oriented` (rotating hit normals back with
+  `DoorLocalTrace::to_world_dir`) is the remaining one-spot follow-up,
+  deferred while another agent is mid-edit in `anox-game` (Miles
+  segments). Corpus notes from the survey: 14/147 rotating doors do
+  not block a closed center trace along their thinnest axis — 8 have
+  brush `contents` without the solid bit (small rotating props,
+  pass-through at every angle, consistent with trace semantics
+  everywhere) and 6 are frame/chunky doors whose AABB center lies
+  outside the panel (they block along their panel axes instead);
+  fully-open ≥90° doors pass the center trace for 76/94 (the rest
+  legitimately still cross it at full swing).
+- Sliding doors (`func_door`) collide at their exact live translated
+  submodel offset (`DoorState::current_collision_offset`); both door
+  kinds animate smoothly via per-door `Mat4` transforms in
   `LiveRenderer::render_with_doors` and
   `render_headless_models_with_sky_and_doors`.
 - **`trigger_changelevel` exact containment — API done, game wiring
