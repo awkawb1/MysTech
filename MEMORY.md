@@ -959,18 +959,22 @@ entries once they're no longer relevant.
   door kinds animate smoothly via per-door `Mat4` transforms in
   `LiveRenderer::render_with_doors` and
   `render_headless_models_with_sky_and_doors`.
-- **`trigger_changelevel` volumes are tested as a world-space AABB, not
-  exact brush-polytope containment**: `ChangeLevel::mins`/`maxs` come
-  straight from the trigger's own `Model::mins`/`maxs` (confirmed already
-  in world space for real trigger entities - they carry no `"origin"`
-  key in any real map checked). A precise version would point-classify
-  against the trigger's own small `head_node` sub-tree (the same approach
-  `BspFile::leaf_at` uses for the world tree) rather than a bounding-box
-  approximation; not done here since the simpler check is correct for the
-  common case of a simple box-shaped trigger brush, and an AABB can only
-  be *more* permissive than the real brush (never cause a legitimate
-  crossing to be missed for a convex box-shaped trigger, though it could
-  trigger slightly early/late for a non-box-shaped one).
+- **`trigger_changelevel` exact containment — API done, game wiring
+  pending**: `BspFile::point_in_model(model_index, point)` now provides
+  exact point-in-brush testing against a trigger submodel's own
+  `head_node` tree (with `leaf_at_in` as the generalized walk;
+  `leaf_at` delegates to it with the worldspawn head). Corpus facts
+  behind it, all 104 triggers in 58 maps: none carries an `"origin"`
+  entity key, every trigger model's `Model::origin` is `0`, and the
+  AABB center is exact-inside for 104/104 — including 6 single-leaf
+  triggers (`head_node < 0`, one 6-sided brush with
+  `contents = 0x08010000`, solid bit clear) where leaf classification
+  alone cannot discriminate and the brush side-plane test decides.
+  Interior-grid AABB-vs-exact disagreement is 300/13,000 (2.3%, angled
+  brushes); points just outside the AABB are never exact-inside.
+  `anox-game`'s `ChangeLevel` test still uses the world-space AABB
+  (`Model::mins`/`maxs`) — swapping its call site to `point_in_model`
+  is a one-line follow-up once that crate is free.
 - **`trigger_changelevel`'s real fields, confirmed by hand against
   several real maps' `ENTITIES` text** (not assumed from vanilla Quake
   II): `"map"` (destination `MAPS.dat` base name, no extension) and
