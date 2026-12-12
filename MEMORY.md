@@ -816,13 +816,26 @@ entries once they're no longer relevant.
   `frame_tail` per-corner vertex colors) are now decoded and validated
   140/140, and - as of the animation-playback work - `block_g.flags` is
   now also resolved (see "Known bugs fixed": it's a 1-based start keyframe
-  index). Still unconfirmed: rest-pose floats in `block_164[16..100]`
-  (though a full-corpus pass found a real partial lead - byte offset 20
-  correlates with parent-to-bone bind-pose rest length for 92.6% of
-  single-child "chain" edges but only 67.1% of multi-child "fan-out" edges;
-  byte offsets 48/64/80 are confirmed always exactly `0.0`, refuting an
-  earlier narrow-sample note that one of them mirrored a child's field; see
-  `anox-ctc`'s module docs and `examples/survey_restpose*.rs`), and
+  index). The rest-pose floats in `block_164[16..100]` are now also
+  resolved (full layout in `anox-ctc`'s module docs, "`block_164` record
+  fields", re-checked by `examples/validate.rs`): bytes `8..12` duplicate
+  `child_count` (always equal, 2,622/2,622; stored counts match derived
+  children except `rho\rho.ctc` bones 4/8); bytes `12..24` are
+  `rest_offset` — the bone's origin in parent-local space (2,470/2,470
+  edges; roots: `(-x, +y, -z)` of bind world position, 152/152), which
+  explains the earlier byte-20 "rest length" lead (it is `rest_offset[2]`,
+  equal to the Euclidean distance only for z-aligned chain offsets);
+  bytes `24..32` are rest pitch/bank (degrees) of the relative bind
+  rotation — heading is not stored, and forward reconstruction from the
+  matrices matches for 2,468/2,470 edges (the 2 misses store pitch exactly
+  `90.0°`, the gimbal singularity); bytes `32..36` are an authored
+  LightWave bone-length property (equals the first child's
+  `rest_offset[2]` for 1,271/1,691 bones with children, but leaf bones
+  carry nonzero tip lengths — not derivable from joints); bytes `36..100`
+  are the forward `bind_matrix` = `inverse(inv_bind_matrix)` (2,063
+  bones / 125 files, max diff `3.1e-5`), stored all-zero in 16 whole
+  files (incl. `rho`, `paco`, `stiletto`). The always-zero offsets
+  48/64/80 were that matrix's homogeneous column. Still unconfirmed:
   the runtime role of the secondary vertex-pair `bones` records
   (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
   remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
