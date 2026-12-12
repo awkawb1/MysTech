@@ -1277,6 +1277,13 @@ entries once they're no longer relevant.
   save it in `screenshots/` numbered in milestone order (`01-`, `02-`, ...),
   and reference it in `screenshots/README.md` (moved out of the top-level
   README, which now only links there).
+- **Keep every crate README current** - all 16 crates gained a
+  `crates/<crate>/README.md` on 2026-12-12 (mirroring `anox-adat`'s
+  template; `src/lib.rs` module docs stay authoritative). Per the
+  `AGENTS.md` working convention, any API/coverage/count/dependency
+  change to a crate must update its README in the same commit - treat
+  a missing README update like a missing test. The READMEs were
+  created from the then-current docs, so no backfill was needed.
 - **Format reverse-engineering always validates against the full real
   corpus, never a handful of samples** - every "(confirmed)" claim in a
   module doc traces back to an `examples/validate.rs` run against a live
