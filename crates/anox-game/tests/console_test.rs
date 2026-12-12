@@ -15,9 +15,9 @@ use anox_bsp::BspFile;
 use anox_game::{
     classify_ape_effects, console_clear_to_black, console_degree_bounds, console_draw_entities,
     console_fog, console_fov_deg, console_mouse_sens, console_noclip, console_player_box,
-    console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
-    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, CameraMode, PartyInventory, PlayerBox,
-    DEFAULT_MOUSE_SENS,
+    console_show_battle_grid, console_slot_save_path, console_walk_speed, parse_doors,
+    process_ape_effects, resolve_bind_command, ApeEffectRuntime, ApeEngineAction, CameraMode,
+    PartyInventory, PlayerBox, DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
 use glam::Vec3;
@@ -378,6 +378,13 @@ fn render_toggle_cvars_read_back() {
     h.console("r_drawentities 1; gl_cleartoblack 0");
     assert!(console_draw_entities(&h.runtime));
     assert!(!console_clear_to_black(&h.runtime));
+
+    // showbattlegrid defaults off; tutorial switches turn it on.
+    assert!(!console_show_battle_grid(&h.runtime));
+    h.console("showbattlegrid 1");
+    assert!(console_show_battle_grid(&h.runtime));
+    h.console("showbattlegrid 0");
+    assert!(!console_show_battle_grid(&h.runtime));
 }
 
 #[test]

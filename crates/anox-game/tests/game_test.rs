@@ -8,9 +8,9 @@ use anox_ape::{
 use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
-    battle_force_victory, changelevel_volumes, clamp_yaw_degrees, classify_ape_effects,
-    craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs, parse_doors,
-    party_member_spec, pick_waypoints, process_ape_effects, rearm_monster_triggers,
+    battle_force_victory, battle_grid_particles, changelevel_volumes, clamp_yaw_degrees,
+    classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs,
+    parse_doors, party_member_spec, pick_waypoints, process_ape_effects, rearm_monster_triggers,
     resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
     shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
     standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
@@ -1819,4 +1819,64 @@ fn clamp_yaw_degrees_handles_plain_and_wrapping_arcs() {
 
     // Inputs normalize into [0, 360).
     assert_eq!(clamp_yaw_degrees(450.0, (40.0, 200.0)), 90.0);
+}
+
+#[test]
+fn battle_grid_particles_mark_occupied_nodes_warm() {
+    fn pos(uid: u32, x: f32) -> anox_battle::BattlePosition {
+        anox_battle::BattlePosition {
+            uid: Some(uid),
+            origin: [x, 0.0, -100.0],
+            angles: [0.0, 0.0, 0.0],
+            message: None,
+            area_name: None,
+            adjacency: Vec::new(),
+            fields: Vec::new(),
+        }
+    }
+    fn combatant(is_party: bool, hp: i32, pos_uid: Option<u32>) -> BattleCombatant {
+        BattleCombatant {
+            name: "X".to_string(),
+            is_party,
+            hp,
+            max_hp: 100,
+            energy: 0,
+            max_energy: 50,
+            atb: 0.0,
+            atb_speed: 0.25,
+            melee_dmg: 1,
+            range_dmg: 1,
+            pos_uid,
+            origin: Vec3::ZERO,
+            yaw_deg: 0.0,
+            model_yaw_offset: 0.0,
+            base_z_offset: 0.0,
+            model_indices: Vec::new(),
+            ai: None,
+            hit_flash: 0.0,
+            lunge_timer: 0.0,
+            lunge_dir: Vec3::ZERO,
+            battle_drop: Vec::new(),
+        }
+    }
+    let positions = vec![pos(1, 0.0), pos(2, 32.0), pos(3, 64.0)];
+    let combatants = vec![combatant(false, 10, Some(2)), combatant(true, 10, Some(1))];
+    let parts = battle_grid_particles(&positions, &combatants, 0.0);
+    assert_eq!(parts.len(), 3, "one marker per tactical node");
+    assert_eq!(
+        parts[0].position,
+        [0.0, 0.0, -98.0],
+        "origin raised 2 units"
+    );
+    assert_eq!(parts[0].normal_mode, anox_apd::NormalMode::Up);
+    assert_eq!(parts[0].color[0], 1.0, "occupied node 1 warm");
+    assert_eq!(parts[1].color[0], 1.0, "occupied node 2 warm");
+    assert!(
+        parts[2].color[0] < 0.5,
+        "free node cool cyan: {:?}",
+        parts[2].color
+    );
+    assert!(parts
+        .iter()
+        .all(|p| p.radius == 24.0 && p.additive && p.texture.is_none()));
 }

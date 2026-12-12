@@ -5264,6 +5264,52 @@ pub fn console_clear_to_black(runtime: &ApeEffectRuntime) -> bool {
         .unwrap_or(false)
 }
 
+/// Console `showbattlegrid 1` receiver state (default: off; retail
+/// tutorial switches in `whacks.ape` turn the tactical grid on while
+/// teaching movement).
+pub fn console_show_battle_grid(runtime: &ApeEffectRuntime) -> bool {
+    console_var_f32(runtime, "showbattlegrid")
+        .map(|v| v != 0.0)
+        .unwrap_or(false)
+}
+
+/// Flat ground markers for every tactical node (retail
+/// `showbattlegrid`): one `Up`-mode soft disc per
+/// [`anox_battle::BattlePosition`], warm-tinted while a living
+/// combatant occupies the node (matched via `pos_uid`), cool cyan
+/// when free, with a gentle alpha pulse. Adjacency edges are not
+/// drawn (documented scope limit — no line pass exists here).
+pub fn battle_grid_particles(
+    positions: &[anox_battle::BattlePosition],
+    combatants: &[BattleCombatant],
+    elapsed: f32,
+) -> Vec<ParticleInstance> {
+    let pulse = 0.55 + 0.2 * (elapsed * 2.0).sin();
+    positions
+        .iter()
+        .map(|pos| {
+            let occupied =
+                pos.uid.is_some() && combatants.iter().any(|c| c.alive() && c.pos_uid == pos.uid);
+            ParticleInstance {
+                generator_index: 0,
+                position: [pos.origin[0], pos.origin[1], pos.origin[2] + 2.0],
+                velocity: [0.0, 0.0, 0.0],
+                radius: 24.0,
+                color: if occupied {
+                    [1.0, 0.65, 0.25, pulse]
+                } else {
+                    [0.35, 0.85, 1.0, pulse]
+                },
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                normal_mode: anox_apd::NormalMode::Up,
+                additive: true,
+                texture: None,
+            }
+        })
+        .collect()
+}
+
 /// Fells every living enemy combatant (retail `battlewin`): returns how
 /// many were standing. The next [`battle_advance`] then resolves
 /// Victory through the normal banner/rewards path.
@@ -10370,6 +10416,7 @@ fn run_walking(
                             pre_battle_model_count = scene.models.len();
                             let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
                             bstate.cam_yaw_bounds = console_degree_bounds(&effect_runtime, "cylcam_yawbounds");
+                            bstate.show_grid = console_show_battle_grid(&effect_runtime);
                             bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                             bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                             drop(renderer.take());
@@ -10465,6 +10512,7 @@ fn run_walking(
                                     pre_battle_model_count = scene.models.len();
                                     let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
                                     bstate.cam_yaw_bounds = console_degree_bounds(&effect_runtime, "cylcam_yawbounds");
+                                    bstate.show_grid = console_show_battle_grid(&effect_runtime);
                                     bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                                     bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                                     drop(renderer.take());
@@ -10731,6 +10779,12 @@ pub struct BattleState {
     /// `battle_render` clamps the orbit azimuth into it. `None` for
     /// standalone battle demos (no APE console state).
     pub cam_yaw_bounds: Option<(f32, f32)>,
+    /// Retail `showbattlegrid` receiver state: draw flat grid markers
+    /// at every tactical node ([`battle_grid_particles`]). Captured
+    /// from the runtime cvar when the battle starts in the walking
+    /// loop; `false` for standalone battle demos (no APE console
+    /// state), unless `ANOX_SHOW_BATTLE_GRID` is set (demo aid).
+    pub show_grid: bool,
     /// The real owned `#mystech` device (if any) backing the `[2] MYSTECH`
     /// command (Milestone 24), resolved from `PartyInventory::equipped_mystech`
     /// by `resolve_equipped_mystech` - `None` for every caller that doesn't
@@ -11542,6 +11596,7 @@ pub fn load_battle_state(
         cam_target,
         cam_orbit_speed,
         cam_yaw_bounds: None,
+        show_grid: false,
         equipped_mystech: None,
         equipped_weapons: BTreeMap::new(),
     }
@@ -12488,6 +12543,14 @@ pub fn battle_render(
     }
     state.active_fx.retain(|fx| fx.elapsed < fx.duration);
 
+    if state.show_grid {
+        live_particles.extend(battle_grid_particles(
+            &state.encounter.positions,
+            &state.combatants,
+            elapsed_total,
+        ));
+    }
+
     let particle_batches: Vec<ParticleBatch> = if !live_particles.is_empty() {
         build_particle_batches(
             &live_particles,
@@ -12909,6 +12972,11 @@ fn run_encounter_demo(
                                 pre_battle_model_count = scene.models.len();
                                 let default_party = PartyInventory::default().active_party;
                                 let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &default_party);
+                                // Demo aid: ANOX_SHOW_BATTLE_GRID=1 turns the
+                                // retail showbattlegrid overlay on for screenshots.
+                                if std::env::var_os("ANOX_SHOW_BATTLE_GRID").is_some() {
+                                    bstate.show_grid = true;
+                                }
                                 for c in bstate.combatants.iter_mut().filter(|c| !c.is_party) {
                                     c.hp = 1;
                                 }

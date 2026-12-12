@@ -1247,8 +1247,7 @@ entries once they're no longer relevant.
   render toggles `r_drawentities`/`gl_cleartoblack` (see "Battle-verb
   + render-toggle receivers" entry below). Stored-but-not-applied:
   `gl_cursortrail` (no cursor-trail rendering in the menu UI),
-  `r_mapsizewarning` (no warning is emitted), `showbattlegrid` (no
-  tactical-grid overlay exists to toggle), and
+  `r_mapsizewarning` (no warning is emitted),
   `photo_toggle` (Cordicam photo mode, 1 site), and the Mario orbit
   follow-cam itself (mode state recorded and bounds applied — see
   "Camera-mode receivers" entry below). Bind dispatch and the
@@ -1352,6 +1351,28 @@ entries once they're no longer relevant.
   clamp_yaw_degrees_handles_plain_and_wrapping_arcs (game_test);
   live mouse/battle paths are compile-verified only (no scripted
   demo reaches them).
+  "showbattlegrid tactical-grid overlay": survey found `showbattlegrid
+  1/0` x6/6 in tutorial `whacks.ape` switches (+ biggun). Implemented
+  as flat `Up`-mode additive soft-disc particles at every
+  `BattlePosition` origin (`battle_grid_particles`): warm amber while
+  a living combatant occupies the node (matched via `pos_uid`), cool
+  cyan when free, alpha pulse 0.55+0.2*sin(2t), radius 24, z = origin
+  +2. `console_show_battle_grid` (default off) is captured into
+  `BattleState::show_grid` at walking-loop battle starts (both
+  auto-trigger and battlestart sites); standalone `--battle` keeps
+  it off (no APE console state) and `--encounter-demo` honors an
+  `ANOX_SHOW_BATTLE_GRID=1` env aid for screenshots. Adjacency
+  edges (`alisttext`) are not drawn — there is no line pass in
+  `anox-render`, and the soft-disc default glow texture is what
+  retail grid markers are approximated with here (documented scope
+  limit). Verified by battle_grid_particles_mark_occupied_nodes_
+  warm (game_test), extended render_toggle_cvars_read_back
+  (console_test), and inspected encounter-demo renders: amber
+  pools under occupied nodes + cyan free-node pool in bricksd0
+  (pixel-diff vs grid-off: changes confined to the node cluster,
+  max channel delta 190). Note the green streak artifacts in
+  those captures are a pre-existing APD cast-particle artifact
+  (identical with grid off), not grid markers.
 
 ## Workflow conventions
 
