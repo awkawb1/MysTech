@@ -7,6 +7,15 @@
 //!   a `soundfile=` audio clip with one or more `actor<N>=` `.lip` tracks.
 //! - **`.wav`** ([`WavAudio`]): 1,932 uncompressed PCM RIFF/WAVE sound effects
 //!   and battle voices (8-bit or 16-bit, mono or stereo, 11025/22050/44100 Hz).
+//! - **DirectMusic** ([`dmusic`]): native parsers for `.sgt` segment files,
+//!   `.sty` style files, band forms, and `.dls` downloadable-sounds banks,
+//!   plus an offline renderer ([`dmusic_render::render_segment`]) that
+//!   expands sequence/style content with DLS sample voices (or a GM
+//!   fallback synth) into an [`AudioClip`]. The GOG retail install ships
+//!   no `.sgt`/`.sty`/`.dls` payloads (music was pre-rendered to MP3), so
+//!   these parsers are validated against spec-built synthetic fixtures
+//!   derived from Microsoft's `dmusicf.h` layouts — see the `dmusic`
+//!   module docs.
 //!
 //! Together these cover **3,557 / 3,570** entries in retail `SOUND.dat`
 //! (the remaining 13 entries are 2 `.mp3` clips, 9 Magpie UI `.bmp` icons, and
@@ -45,6 +54,16 @@
 //!   - 10 stereo 44100 Hz 16-bit
 //!   - 10 mono 11025 Hz 16-bit
 //!   - 1 stereo 22050 Hz 16-bit
+
+pub mod dmusic;
+pub mod dmusic_render;
+
+pub use dmusic::{
+    BandFile, BandInstrument, BandTrackItem, ChordItem, CommandItem, CurveItem, DlsFile, DlsInstrument,
+    DlsRegion, DlsWave, SegmentFile, SegmentHeader, SeqItem, StyleFile, StyleNote, StylePart, StylePattern,
+    TempoItem, TimeSignature, UnfoInfo, WaveSample as DlsWaveSample,
+};
+pub use dmusic_render::{render_segment, RenderOptions, RenderedSegment, SegmentSources};
 
 use std::fmt;
 
@@ -155,6 +174,7 @@ pub enum SoundError {
     InvalidWav(&'static str),
     UnsupportedWavFormat { format_tag: u16, bits_per_sample: u16 },
     InvalidMp3(String),
+    InvalidDmusic(String),
 }
 
 impl fmt::Display for SoundError {
@@ -168,6 +188,7 @@ impl fmt::Display for SoundError {
                 write!(f, "unsupported WAV format tag {format_tag} ({bits_per_sample}-bit)")
             }
             Self::InvalidMp3(msg) => write!(f, "invalid MP3 file: {msg}"),
+            Self::InvalidDmusic(msg) => write!(f, "invalid DirectMusic file: {msg}"),
         }
     }
 }
@@ -654,6 +675,12 @@ struct ActiveVoice {
     /// ambient names), matched case-insensitively by
     /// [`AudioMixer::stop_sfx_named`].
     name: Option<String>,
+    /// Optional loop region in clip frames (DirectMusic segment
+    /// `loop_start`/`loop_end`): playback wraps from `loop_end` back to
+    /// `loop_start` while plays remain, instead of wrapping at the clip
+    /// end. `plays_remaining` then counts loop-region passes.
+    loop_start_frame: Option<f64>,
+    loop_end_frame: Option<f64>,
 }
 
 /// Pure-Rust real-time stereo software audio mixer (44.1 kHz) supporting one
@@ -697,6 +724,8 @@ impl AudioMixer {
             pan: 0.0,
             plays_remaining: if looping { None } else { Some(1) },
             name: None,
+            loop_start_frame: None,
+            loop_end_frame: None,
         });
     }
 
@@ -717,6 +746,44 @@ impl AudioMixer {
             pan: 0.0,
             plays_remaining: Some(play_count.max(1)),
             name: None,
+            loop_start_frame: None,
+            loop_end_frame: None,
+        });
+    }
+
+    /// Starts a music clip that loops the region
+    /// `[loop_start_frame, loop_end_frame)` (clip frames) instead of the
+    /// whole clip — the DirectMusic segment `loop_start`/`loop_end`
+    /// semantics. The intro before `loop_start_frame` plays once; each
+    /// arrival at `loop_end_frame` wraps back to `loop_start_frame` while
+    /// plays remain. `plays` counts loop-region passes (`None` = forever,
+    /// `Some(0)` treated as one pass). A degenerate region (`end <= start`
+    /// or beyond the clip) falls back to whole-clip looping.
+    pub fn play_music_with_loop(
+        &mut self,
+        clip: std::sync::Arc<AudioClip>,
+        volume: f32,
+        plays: Option<u32>,
+        loop_start_frame: Option<usize>,
+        loop_end_frame: Option<usize>,
+    ) {
+        self.music_paused = false;
+        let frames = clip.frame_count() as f64;
+        let (ls, le) = match (loop_start_frame, loop_end_frame) {
+            (Some(s), Some(e)) if e > s && (e as f64) <= frames && s < e => {
+                (Some(s as f64), Some(e as f64))
+            }
+            _ => (None, None),
+        };
+        self.music = Some(ActiveVoice {
+            clip,
+            frame_pos: 0.0,
+            volume: volume.clamp(0.0, 2.0),
+            pan: 0.0,
+            plays_remaining: plays.map(|n| n.max(1)),
+            name: None,
+            loop_start_frame: ls,
+            loop_end_frame: le,
         });
     }
 
@@ -751,6 +818,8 @@ impl AudioMixer {
             pan: pan.clamp(-1.0, 1.0),
             plays_remaining: Some(1),
             name: None,
+            loop_start_frame: None,
+            loop_end_frame: None,
         });
     }
 
@@ -772,6 +841,8 @@ impl AudioMixer {
             pan: pan.clamp(-1.0, 1.0),
             plays_remaining: if looping { None } else { Some(1) },
             name: Some(name.into()),
+            loop_start_frame: None,
+            loop_end_frame: None,
         });
     }
 
@@ -820,7 +891,25 @@ impl AudioMixer {
             let pan_l = ((1.0 - v.pan) * 0.5).sqrt() * v.volume;
             let pan_r = ((1.0 + v.pan) * 0.5).sqrt() * v.volume;
             for f in 0..num_frames {
-                if v.frame_pos >= clip_frames as f64 {
+                // Loop region (DirectMusic segments): wrap at loop_end
+                // back to loop_start while plays remain. The loop region
+                // counts as one play per pass through it.
+                if let (Some(ls), Some(le)) = (v.loop_start_frame, v.loop_end_frame) {
+                    if v.frame_pos >= le {
+                        let span = le - ls;
+                        loop {
+                            match &mut v.plays_remaining {
+                                None => {}
+                                Some(remaining) if *remaining > 1 => *remaining -= 1,
+                                Some(_) => return false,
+                            }
+                            v.frame_pos -= span;
+                            if v.frame_pos < le {
+                                break;
+                            }
+                        }
+                    }
+                } else if v.frame_pos >= clip_frames as f64 {
                     match &mut v.plays_remaining {
                         None => v.frame_pos %= clip_frames as f64,
                         Some(remaining) if *remaining > 1 => {
@@ -835,10 +924,17 @@ impl AudioMixer {
                 dst[f * 2 + 1] += r * pan_r;
                 v.frame_pos += step;
             }
-            v.plays_remaining.is_none()
-                || v.plays_remaining.is_some_and(|remaining| {
-                    remaining > 1 || v.frame_pos < clip_frames as f64
-                })
+            if let (Some(_ls), Some(le)) = (v.loop_start_frame, v.loop_end_frame) {
+                v.plays_remaining.is_none()
+                    || v.plays_remaining.is_some_and(|remaining| {
+                        remaining > 1 || v.frame_pos < le
+                    })
+            } else {
+                v.plays_remaining.is_none()
+                    || v.plays_remaining.is_some_and(|remaining| {
+                        remaining > 1 || v.frame_pos < clip_frames as f64
+                    })
+            }
         };
 
         if !self.music_paused {

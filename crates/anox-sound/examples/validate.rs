@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use anox_adat::AdatArchive;
-use anox_sound::{LipTrack, Mp3Audio, SoundScene, WavAudio};
+use anox_sound::dmusic::{DlsFile, SegmentFile, StyleFile};
+use anox_sound::{render_segment, LipTrack, Mp3Audio, RenderOptions, SegmentSources, SoundScene, WavAudio};
 
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -114,6 +115,15 @@ fn main() {
         }
     }
 
+    // DirectMusic census: the GOG install ships no .sgt/.sty/.dls payloads
+    // (music was pre-rendered to MP3), but an original-CD install would.
+    // Parse every loose DirectMusic file found and smoke-render every
+    // segment against the full loose style/bank pool.
+    let (mut sgt_ok, mut sgt_fail, mut sgt_rendered_sec) = (0usize, 0usize, 0.0f64);
+    let (mut sty_ok, mut sty_fail) = (0usize, 0usize);
+    let (mut dls_ok, mut dls_fail, mut dls_waves) = (0usize, 0usize, 0usize);
+
+    let mut dmusic_files: Vec<PathBuf> = Vec::new();
     // Also validate loose retail MUSIC/ and SOUND/ directories alongside SOUND.dat if present.
     if let Some(root) = sound_dat.parent() {
         for sub in ["MUSIC", "SOUND"] {
@@ -124,6 +134,12 @@ fn main() {
             let mut files = Vec::new();
             walk_files(&dir, &mut files);
             files.sort();
+            for f in &files {
+                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "sgt" || ext == "sty" || ext == "dls" {
+                    dmusic_files.push(f.clone());
+                }
+            }
             for f in files {
                 let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
                 if ext == "mp3" {
@@ -155,6 +171,91 @@ fn main() {
         }
     }
 
+    // Parse the DirectMusic pool, then smoke-render each segment (duration
+    // capped; expansion still walks the whole segment tick range).
+    {
+        let mut styles: Vec<StyleFile> = Vec::new();
+        let mut banks: Vec<DlsFile> = Vec::new();
+        let mut segments: Vec<(PathBuf, SegmentFile)> = Vec::new();
+        for f in &dmusic_files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
+            match ext.as_str() {
+                "sty" => match StyleFile::parse(&bytes) {
+                    Ok(sty) => {
+                        sty_ok += 1;
+                        styles.push(sty);
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL STY {}: {e}", f.display());
+                        sty_fail += 1;
+                    }
+                },
+                "dls" => match DlsFile::parse(&bytes) {
+                    Ok(dls) => {
+                        dls_ok += 1;
+                        dls_waves += dls.waves.len();
+                        banks.push(dls);
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL DLS {}: {e}", f.display());
+                        dls_fail += 1;
+                    }
+                },
+                "sgt" => match SegmentFile::parse(&bytes) {
+                    Ok(seg) => {
+                        sgt_ok += 1;
+                        segments.push((f.clone(), seg));
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL SGT {}: {e}", f.display());
+                        sgt_fail += 1;
+                    }
+                },
+                _ => {}
+            }
+        }
+        let sources = SegmentSources {
+            styles: styles.iter().collect(),
+            dls: banks.iter().collect(),
+        };
+        let opts = RenderOptions { max_duration_sec: 60.0, ..RenderOptions::default() };
+        for (path, seg) in &segments {
+            match render_segment(seg, &sources, &opts) {
+                Ok(rendered) => {
+                    sgt_rendered_sec += rendered.duration_sec();
+                }
+                Err(e) => {
+                    eprintln!("FAIL SGT RENDER {}: {e}", path.display());
+                    sgt_fail += 1;
+                }
+            }
+        }
+        if segments.is_empty() && dmusic_files.is_empty() {
+            println!("DIRECTMUSIC: no .sgt/.sty/.dls files found under MUSIC/ or SOUND/ (expected on the GOG MP3 install)");
+        }
+    }
+
+    println!(
+        "STY: {}/{} ok ({} failures)",
+        sty_ok,
+        sty_ok + sty_fail,
+        sty_fail
+    );
+    println!(
+        "DLS: {}/{} ok ({} waves decoded, {} failures)",
+        dls_ok,
+        dls_ok + dls_fail,
+        dls_waves,
+        dls_fail
+    );
+    println!(
+        "SGT: {}/{} ok ({:.1} rendered seconds capped at 60s each, {} failures)",
+        sgt_ok,
+        sgt_ok + sgt_fail,
+        sgt_rendered_sec,
+        sgt_fail
+    );
     println!(
         "LIP: {}/{} ok ({} keyframes, {} with eyes column, {} failures)",
         lip_ok,
@@ -186,7 +287,7 @@ fn main() {
         mp3_fail
     );
 
-    if lip_fail > 0 || scn_fail > 0 || wav_fail > 0 || mp3_fail > 0 {
+    if lip_fail > 0 || scn_fail > 0 || wav_fail > 0 || mp3_fail > 0 || sgt_fail > 0 || sty_fail > 0 || dls_fail > 0 {
         process::exit(1);
     }
 }
