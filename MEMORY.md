@@ -615,6 +615,37 @@ entries once they're no longer relevant.
   first slice: freeform combinations, simultaneous multi-function host
   loadouts, CobaltCrawler area targeting/Hecatomb, and Lifeflower petal
   leveling are not simulated yet.
+- **Milestone 32 free-form Hex Core crafting**: the two middle items of
+  that list are now implemented. Retail tier totals surveyed across all
+  40 devices are exactly 2/3/9/22/34 beetles (function + nodes) for
+  tiers 1-5, giving the custom tier derivation (`custom_tier_for_total`
+  bands by midpoints: ≤2, 3-5, 6-15, 16-27, 28+). `CustomDevicePlan`
+  edits one beetle per host function group (Function 1 required;
+  Function 2/3 optional) plus per-color node beetle+count (0-7);
+  `craft_custom_mystech` consumes ingredients atomically on the active
+  owned host (host preserved) and records a structured
+  `CustomMystech` in `PartyInventory::custom_mystech` (persisted as
+  `custom_mystech=` save lines; retail slags stay plain items).
+  `CobaltCrawler` (the `get_cobaltbeetle` bug item granted ×7 by
+  `getbug` in hephpoor/redlight/tenements/whitendon) now substitutes
+  any missing recipe/custom ingredient 1:1 in both craft paths
+  (`missing_with_cobalt`/`consume_ingredients_cobalt`) — note this is
+  the cobalt *beetle* as wildcard ingredient, not CobaltCrawler-area-
+  targeting/Hecatomb device effects, which remain unimplemented, as
+  does Lifeflower petal leveling. Multi-function battle profile is a
+  documented formula extension: damage = tier base (`buy/10`) + 25%
+  of base per extra filled function, energy = `10*tier + 5` per extra
+  function (`EquippedMystech::extra_functions`/`bonus_damage`, retail
+  slags always 0). Fatima MysTech tab gained a CUSTOM DEVICE plan row
+  (F/Q/E/Z/X editing, C craft, ENTER equip) plus appended rows for
+  owned customs; verified live via extended `--hexcore-demo` phases
+  2-3 (screenshots/32-hexcore-custom-{ready,crafted}.png - the first
+  capture caught the plan detail overflowing the pane into the
+  footer, fixed by compact filled-fields-only rendering) and
+  `tests/hexcore_custom_test.rs` (tier bands, plan helpers, cobalt
+  wildcard crafts for both paths, error paths, save round-trip).
+  `examples/validate_mystech_crafting.rs` now also gates the
+  CobaltCrawler item and the retail tier totals.
 - **No retail field gives a mystech device's energy cost or in-battle
   damage number directly** - `EquippedMystech::energy_cost`/`damage` are
   reimplementation formulas (`10 * tier`, `buy_value / 10`) chosen only to
