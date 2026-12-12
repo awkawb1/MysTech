@@ -2,7 +2,7 @@
 
 Roadmap and milestone tracker for **MysTech** (a from-scratch Rust reimplementation of the Anachronox engine).
 
-Every format milestone is only considered complete once validated against the **entire** retail corpus (`examples/validate.rs`), and every visual/renderer milestone once verified by inspecting a rendered PNG and saving a numbered screenshot under `screenshots/` (linked in `README.md`).
+Every format milestone is only considered complete once validated against the **entire** retail corpus (`examples/validate.rs`), and every visual/renderer milestone once verified by inspecting a rendered PNG and saving a numbered screenshot under `screenshots/` (linked in `screenshots/README.md`).
 
 See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed working notes, known bugs, and open reverse-engineering leads.
 

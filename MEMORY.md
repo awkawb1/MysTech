@@ -1275,7 +1275,8 @@ entries once they're no longer relevant.
 - **Always save a milestone screenshot in `screenshots/`** - whenever a new
   milestone is reached, render and visually inspect a representative PNG,
   save it in `screenshots/` numbered in milestone order (`01-`, `02-`, ...),
-  and reference it in `README.md`.
+  and reference it in `screenshots/README.md` (moved out of the top-level
+  README, which now only links there).
 - **Format reverse-engineering always validates against the full real
   corpus, never a handful of samples** - every "(confirmed)" claim in a
   module doc traces back to an `examples/validate.rs` run against a live
