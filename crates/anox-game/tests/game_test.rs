@@ -14,7 +14,7 @@ use anox_game::{
     split_ape_command, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
     swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
-    ApeEffectRuntime, ApeEngineAction, BattleCombatant, LootRng, PartyInventory, QuestLog,
+    ApeEffectRuntime, ApeEngineAction, BattleCombatant, DrawnPic, LootRng, PartyInventory, QuestLog, resolve_equipped_weapons,
     SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
     WALK_SPEED,
 };
@@ -369,6 +369,8 @@ fn retail_zordos_shop_switch_builds_shop_and_trades() {
             sell_value: None,
             desc: "Heals user 100 HP.".to_string(),
             is_mystech_attack: false,
+            damage: None,
+            usable_by: None,
         },
     );
 
@@ -897,4 +899,149 @@ fn milestone29_save_round_trips_multi_party_state() {
     let loaded = load_game(path.to_str().unwrap()).expect("load save");
     let _ = std::fs::remove_file(&path);
     assert_eq!(loaded.inventory, inv);
+}
+
+#[test]
+fn milestone30_classifies_and_processes_2d_controls_and_pics() {
+    use anox_ape::ApeEffect;
+
+    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
+    let mut doors = parse_doors(&bsp);
+    let mut trains: Vec<TrainState> = Vec::new();
+    let mut inventory = PartyInventory::default();
+    let mut runtime = ApeEffectRuntime::default();
+    let mut state = ApeState::new();
+    state.set_float("f1x", 111.0);
+    state.set_float("f1y", 222.0);
+    let audio = AudioOutput::start(false);
+    let catalog = HashMap::new();
+
+    let effects = vec![
+        ApeEffect::Extern("CreateAPE2DControl push fuse1 f1x f1y nodrawflag=TRUE width=30 height=26 sequence=83:1006 gamevar=fuseNum returnvalue=1 holdfocusflag=false".to_string()),
+        ApeEffect::Extern("CreateAPE2DControl push exitbutt 424 5 width=16 height=16 normal=/gameflow/levant/levant_quitbutton.tga bright=/gameflow/levant/levant_quitbutton_h.tga sequence=75:7506 gamevar=lev_button returnvalue=99".to_string()),
+        ApeEffect::Extern("ModifyAPE2DControl exitbutt dimflag=true".to_string()),
+        ApeEffect::Extern("RegisterPic @pic_go$ /gameflow/biggun/go.tga".to_string()),
+        ApeEffect::Extern("DrawPic @pic_go$ 272 450".to_string()),
+        ApeEffect::Extern("UI_FillRect 10 20 30 40 255 0 0 128".to_string()),
+        ApeEffect::Extern("Set2DCursor invisiblecursor.pcx".to_string()),
+        ApeEffect::Extern("APE_ARCADE_RegisterGame \"Pooper\" pooper 50000:1 \"Collect the jewels\" \"graphics/apegames/apegame_default.tga\"".to_string()),
+    ];
+    process_ape_effects(
+        &effects, &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
+        &catalog, &audio, ".", None, &mut state,
+    );
+
+    assert_eq!(runtime.ape2d_controls.len(), 2);
+    let fuse = &runtime.ape2d_controls[0];
+    assert_eq!(fuse.name, "fuse1");
+    assert_eq!(fuse.x_token, "f1x");
+    assert!(fuse.nodrawflag);
+    assert_eq!(fuse.width, Some(30.0));
+    assert_eq!(fuse.gamevar.as_deref(), Some("fuseNum"));
+    assert_eq!(fuse.returnvalue.as_deref(), Some("1"));
+    assert!(fuse.sequence.is_some());
+    let exitbutt = &runtime.ape2d_controls[1];
+    assert!(exitbutt.dimflag, "ModifyAPE2DControl dimflag applied");
+    assert_eq!(exitbutt.normal.as_deref(), Some("/gameflow/levant/levant_quitbutton.tga"));
+
+    assert_eq!(
+        runtime.drawn_pics,
+        vec![DrawnPic { path: "/gameflow/biggun/go.tga".to_string(), x: 272.0, y: 450.0 }]
+    );
+    assert_eq!(runtime.drawn_rects.len(), 1);
+    assert_eq!(runtime.drawn_rects[0].w, 30.0);
+    assert_eq!(runtime.ape2d_cursor, Some(vec!["invisiblecursor.pcx".to_string()]));
+    assert_eq!(runtime.arcade_games.len(), 1);
+    assert_eq!(runtime.arcade_games[0].file, "pooper");
+    assert_eq!(runtime.arcade_games[0].title, "Pooper");
+
+    // Removal and transient-draw clearing on the next batch.
+    process_ape_effects(
+        &[ApeEffect::Extern("RemoveAPE2DControl fuse1".to_string())],
+        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
+        &catalog, &audio, ".", None, &mut state,
+    );
+    assert_eq!(runtime.ape2d_controls.len(), 1);
+    assert!(runtime.drawn_pics.is_empty(), "immediate draws cleared per batch");
+    assert!(runtime.drawn_rects.is_empty());
+
+    process_ape_effects(
+        &[ApeEffect::Extern("RemoveAPE2DControl".to_string())],
+        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
+        &catalog, &audio, ".", None, &mut state,
+    );
+    assert!(runtime.ape2d_controls.is_empty(), "bare RemoveAPE2DControl clears all");
+}
+
+#[test]
+fn milestone30_equip_item_records_per_member_weapon_and_persists() {
+    use anox_ape::ApeEffect;
+
+    let bsp_bytes = std::fs::read(zordos_fixture()).expect("read zordos.bsp fixture");
+    let bsp = BspFile::parse(&bsp_bytes).expect("parse zordos.bsp fixture");
+    let mut doors = parse_doors(&bsp);
+    let mut trains: Vec<TrainState> = Vec::new();
+    let mut runtime = ApeEffectRuntime::default();
+    let mut state = ApeState::new();
+    let audio = AudioOutput::start(false);
+
+    // Synthetic catalog entry mirroring the real Old Vistin Pistol
+    // (damage hp=105, usable_by boots).
+    let mut catalog = HashMap::new();
+    catalog.insert(
+        "old vistin pistol".to_string(),
+        ShopCatalogItem {
+            name: "Old Vistin Pistol".to_string(),
+            object_type: "weapon".to_string(),
+            buy_value: 100,
+            sell_value: Some(50),
+            desc: "Barely working bad energy pistol.".to_string(),
+            is_mystech_attack: false,
+            damage: Some(105),
+            usable_by: Some("boots".to_string()),
+        },
+    );
+
+    let mut inventory = PartyInventory::default();
+    inventory.items.insert("Old Vistin Pistol".to_string(), 1);
+    process_ape_effects(
+        &[ApeEffect::Extern("equip_item \"Old Vistin Pistol\"".to_string())],
+        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
+        &catalog, &audio, ".", None, &mut state,
+    );
+    assert_eq!(
+        inventory.equipped_gear.get("BOOTS"),
+        Some(&"Old Vistin Pistol".to_string()),
+        "usable_by boots routes the equip to Boots"
+    );
+    let weapons = resolve_equipped_weapons(".", &catalog, &inventory);
+    assert_eq!(weapons.get("BOOTS"), Some(&("Old Vistin Pistol".to_string(), 105)));
+
+    // Not-owned equip is skipped and counted; owned mystech still equips
+    // the device slot.
+    process_ape_effects(
+        &[ApeEffect::Extern("equip_item \"Broken Vistin Pistol\"".to_string())],
+        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
+        &catalog, &audio, ".", None, &mut state,
+    );
+    assert_eq!(runtime.ignored_counts.get("equip_item"), Some(&1));
+    assert_eq!(inventory.equipped_gear.len(), 1);
+
+    // Save/load round-trips the gear table.
+    let save = SaveGame {
+        map_name: "zordos.bsp".to_string(),
+        eye: Vec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        vertical_vel: 0.0,
+        populate: true,
+        inventory: inventory.clone(),
+        quest_log: QuestLog::default(),
+        ape_state: ApeState::new(),
+    };
+    let path = std::env::temp_dir().join("anox-milestone30-save.txt");
+    save_game(path.to_str().unwrap(), &save).expect("save");
+    let loaded = load_game(path.to_str().unwrap()).expect("load");
+    assert_eq!(loaded.inventory.equipped_gear, inventory.equipped_gear);
 }

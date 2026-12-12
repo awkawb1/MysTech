@@ -7,6 +7,7 @@ description = "Playable Anachronox engine runtime: walking physics, doors, NPC d
 [dependencies]
 anox-adat = { path = "../anox-adat" }
 anox-apd = { path = "../anox-apd" }
+anox-atd = { path = "../anox-atd" }
 anox-ape = { path = "../anox-ape" }
 anox-battle = { path = "../anox-battle" }
 anox-bsp = { path = "../anox-bsp" }

@@ -106,9 +106,9 @@ use anox_mda::MdaFile;
 use anox_render::{
     build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes,
     build_particle_batches, build_text_quads, build_textured_mesh, decode_pcx_texture,
-    decode_texture, entity_transform, find_vantage, load_ctc_skins, load_map_entities,
-    load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp,
-    model_parts_bounds, render_headless_models_with_sky_and_doors,
+    decode_texture, entity_transform, evaluate_atd_texture, find_vantage, load_ctc_skins,
+    load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp,
+    load_textures_for_bsp, model_parts_bounds, render_headless_models_with_sky_and_doors,
     render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer, LoadedTexture,
     ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
 };
@@ -128,6 +128,59 @@ use winit::window::{CursorGrabMode, Window, WindowBuilder};
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
+
+/// Retail APE window virtual coordinate space (Milestone 30): compiled
+/// window/image geometry is authored against 640x480, and the walking
+/// runtime letterboxes it into the actual window uniformly.
+pub const APE_VIRTUAL_W: f32 = 640.0;
+pub const APE_VIRTUAL_H: f32 = 480.0;
+
+/// `(scale, origin_x, origin_y)` mapping APE virtual coordinates to
+/// screen pixels for a `width`x`height` surface (uniform scale, centered).
+pub fn ape_virtual_transform(width: u32, height: u32) -> (f32, f32, f32) {
+    let scale = (width as f32 / APE_VIRTUAL_W).min(height as f32 / APE_VIRTUAL_H);
+    let ox = (width as f32 - APE_VIRTUAL_W * scale) * 0.5;
+    let oy = (height as f32 - APE_VIRTUAL_H * scale) * 0.5;
+    (scale, ox, oy)
+}
+
+/// Inverse of [`ape_virtual_transform`] for one screen pixel.
+pub fn ape_screen_to_virtual(width: u32, height: u32, sx: f32, sy: f32) -> (f32, f32) {
+    let (scale, ox, oy) = ape_virtual_transform(width, height);
+    (
+        ((sx - ox) / scale).clamp(0.0, APE_VIRTUAL_W),
+        ((sy - oy) / scale).clamp(0.0, APE_VIRTUAL_H),
+    )
+}
+
+/// True for arcade/mini-game windows (Milestone 30): the compiled flag bit
+/// `0x20000000` (bugaboo/pooper/zong2 game windows carry `0x20000002`) or
+/// the `style_apearcade` style. Normal dialogue windows render through
+/// the Milestone 14 panel instead of image fragments.
+pub fn is_ape_game_window(active: &anox_ape::ActiveWindow) -> bool {
+    active.flags & 0x2000_0000 != 0
+        || active
+            .win_style
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("style_apearcade"))
+}
+
+/// Decodes one APE picture's bytes by extension (`.pcx` with the index-255
+/// color key, `.tga`/`.png`/`.bmp` straight). Returns `None` on failure.
+pub fn decode_ape_picture_bytes(path: &str, bytes: &[u8]) -> Option<LoadedTexture> {
+    let lc = path.to_ascii_lowercase();
+    if lc.ends_with(".pcx") {
+        decode_pcx_texture(bytes, Some(255)).ok()
+    } else if lc.ends_with(".tga") {
+        decode_texture(bytes, image::ImageFormat::Tga).ok()
+    } else if lc.ends_with(".png") {
+        decode_texture(bytes, image::ImageFormat::Png).ok()
+    } else if lc.ends_with(".bmp") {
+        decode_texture(bytes, image::ImageFormat::Bmp).ok()
+    } else {
+        None
+    }
+}
 
 // Player collision box, relative to the tracked "eye" point (head height,
 // `floor_origin + 40` per this project's existing eye-height convention -
@@ -817,6 +870,13 @@ pub struct HudAssets {
     pub party_pcx_icons: Vec<Option<LoadedTexture>>,
     pub float_icons: Vec<LoadedTexture>,
     pub font: Option<LoadedTexture>,
+    /// Milestone 30 mini-game picture cache: normalized requested path ->
+    /// decoded texture (`None` caches a miss so think-tick redraws don't
+    /// re-scan archives every frame).
+    pub picture_cache: std::cell::RefCell<std::collections::HashMap<String, Option<LoadedTexture>>>,
+    /// Milestone 30: per-archive entry-name lists (lowercase-name -> entry
+    /// name resolution without re-parsing the ADAT directory per picture).
+    pub archive_entries: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>>,
 }
 
 fn load_archive_tex(
@@ -914,6 +974,8 @@ impl HudAssets {
             party_pcx_icons,
             float_icons,
             font,
+            picture_cache: Default::default(),
+            archive_entries: Default::default(),
         }
     }
 
@@ -1296,6 +1358,329 @@ impl HudAssets {
             texture: font.clone(),
             quads,
         });
+        batches
+    }
+
+    /// Resolves one APE mini-game/panel picture path (Milestone 30) to a
+    /// decoded texture, caching both hits and misses. Search order:
+    /// loose file under `anoxdata/gameflow/...` (paths like
+    /// `/gameflow/biggun/go.tga`), then `GAMEFLOW.dat`, `GRAPHICS.dat`,
+    /// `SPRITES.dat`, `TEXTURES.dat` by full path (exact, then
+    /// `gameflow\`-prefix-stripped) and finally basename. Decodes `.pcx`
+    /// with the index-255 color key (the Quake II/Anachronox HUD
+    /// convention this codebase already uses for fonts/icons), `.tga`/
+    /// `.png`/`.bmp` directly, and `.atd` via
+    /// [`anox_render::evaluate_atd_texture`].
+    pub fn resolve_ape_picture(&self, data_dir: &str, path: &str) -> Option<LoadedTexture> {
+        let key = path.trim().trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+        if let Some(hit) = self.picture_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let tex = self.resolve_ape_picture_uncached(data_dir, path);
+        self.picture_cache.borrow_mut().insert(key, tex.clone());
+        tex
+    }
+
+    fn resolve_ape_picture_uncached(&self, data_dir: &str, path: &str) -> Option<LoadedTexture> {
+        let cleaned = path.trim().trim_start_matches('/').replace('\\', "/");
+        // Loose-file form: /gameflow/<...> and ../gameflow/<...> live
+        // under anoxdata/gameflow/ in a real install.
+        let loose_rel = cleaned
+            .trim_start_matches("../")
+            .strip_prefix("gameflow/")
+            .unwrap_or(&cleaned);
+        if let Ok(bytes) = std::fs::read(format!("{data_dir}/gameflow/{loose_rel}")) {
+            if let Some(tex) = decode_ape_picture_bytes(loose_rel, &bytes) {
+                return Some(tex);
+            }
+        }
+        let base = cleaned.rsplit('/').next().unwrap_or(&cleaned).to_ascii_lowercase();
+        let stripped = cleaned
+            .strip_prefix("gameflow/")
+            .or_else(|| cleaned.strip_prefix("GAMEFLOW/"))
+            .unwrap_or(&cleaned)
+            .replace('/', "\\");
+        for archive_name in ["GAMEFLOW.dat", "GRAPHICS.dat", "SPRITES.dat", "TEXTURES.dat"] {
+            let entries = {
+                let mut cache = self.archive_entries.borrow_mut();
+                if let Some(e) = cache.get(archive_name) {
+                    e.clone()
+                } else {
+                    let names: Vec<String> = AdatArchive::open(format!("{data_dir}/{archive_name}"))
+                        .map(|a| a.entries().iter().map(|e| e.name.clone()).collect())
+                        .unwrap_or_default();
+                    cache.insert(archive_name.to_string(), names.clone());
+                    names
+                }
+            };
+            let Some(entry) = entries.iter().find(|e| {
+                e.eq_ignore_ascii_case(&stripped)
+                    || e.eq_ignore_ascii_case(&cleaned.replace('/', "\\"))
+                    || e.rsplit(['\\', '/']).next().is_some_and(|b| b.eq_ignore_ascii_case(&base))
+            }) else {
+                continue;
+            };
+            let Ok(mut archive) = AdatArchive::open(format!("{data_dir}/{archive_name}")) else {
+                continue;
+            };
+            let Ok(bytes) = archive.extract(entry) else {
+                continue;
+            };
+            let lc = entry.to_ascii_lowercase();
+            if lc.ends_with(".atd") {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Ok(atd) = anox_atd::AtdFile::parse(&text) {
+                    let lookup: std::collections::HashMap<String, String> = entries
+                        .iter()
+                        .map(|e| (e.to_ascii_lowercase(), e.clone()))
+                        .collect();
+                    if let Some(tex) = evaluate_atd_texture(&atd, &lookup, &mut archive) {
+                        return Some(tex);
+                    }
+                }
+                continue;
+            }
+            if let Some(tex) = decode_ape_picture_bytes(&lc, &bytes) {
+                return Some(tex);
+            }
+        }
+        None
+    }
+
+    /// Builds the full UI for one active APE window (Milestone 30):
+    /// normal dialogue windows keep the Milestone 14 panel; game/arcade
+    /// windows (`flags & 0x20000000` or `style_apearcade`) render their
+    /// evaluated image fragments + XYPrint overlays in 640x480 virtual
+    /// space over a dark backdrop. Retained 2D controls, immediate-mode
+    /// drawn pics/rects, and the `Set2DCursor` picture layer on top in
+    /// both cases (panel windows like ballotine/basement spawn controls
+    /// from ordinary dialogue windows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ape_window_ui(
+        &self,
+        data_dir: &str,
+        width: u32,
+        height: u32,
+        active: &anox_ape::ActiveWindow,
+        selected_choice: usize,
+        state: &anox_ape::ApeState,
+        runtime: &ApeEffectRuntime,
+        mouse_virtual: Option<(f32, f32)>,
+    ) -> Vec<UiBatch> {
+        let game_window = is_ape_game_window(active);
+        let mut batches: Vec<UiBatch> = if game_window {
+            Vec::new()
+        } else {
+            self.build_ape_dialogue_ui(width, height, active, selected_choice)
+        };
+        let (scale, ox, oy) = ape_virtual_transform(width, height);
+        let to_screen = |vx: f32, vy: f32| (ox + vx * scale, oy + vy * scale);
+        let full_uv = [0.0, 0.0, 1.0, 1.0];
+
+        if game_window {
+            // Arcade-cabinet backdrop covering the letterboxed virtual rect.
+            batches.push(UiBatch {
+                texture: LoadedTexture::white_1x1(),
+                quads: vec![UiQuad {
+                    x: ox,
+                    y: oy,
+                    w: APE_VIRTUAL_W * scale,
+                    h: APE_VIRTUAL_H * scale,
+                    uv: full_uv,
+                    color: [0.02, 0.02, 0.06, 1.0],
+                }],
+            });
+            let (wx, wy) = (
+                active.geometry.as_ref().and_then(|g| g[0]).unwrap_or(0.0),
+                active.geometry.as_ref().and_then(|g| g[1]).unwrap_or(0.0),
+            );
+            for img in &active.images {
+                let Some(tex) = self.resolve_ape_picture(data_dir, &img.path) else {
+                    continue;
+                };
+                let iw = img.geometry[2].unwrap_or(tex.width as f32);
+                let ih = img.geometry[3].unwrap_or(tex.height as f32);
+                let (sx, sy) = to_screen(
+                    wx + img.geometry[0].unwrap_or(0.0),
+                    wy + img.geometry[1].unwrap_or(0.0),
+                );
+                batches.push(UiBatch {
+                    texture: tex,
+                    quads: vec![UiQuad {
+                        x: sx,
+                        y: sy,
+                        w: iw * scale,
+                        h: ih * scale,
+                        uv: full_uv,
+                        color: [1.0; 4],
+                    }],
+                });
+            }
+            if let Some(font) = self.font.clone() {
+                let mut quads = Vec::new();
+                let grid = FontGrid::default();
+                for xy in &active.xyprints {
+                    if xy.text.is_empty() {
+                        continue;
+                    }
+                    let (sx, sy) = to_screen(
+                        xy.coords[0].unwrap_or(0.0),
+                        xy.coords[1].unwrap_or(0.0),
+                    );
+                    let cw = 13.0 * scale;
+                    quads.extend(build_text_quads(
+                        &xy.text,
+                        sx,
+                        sy,
+                        cw * 1.15,
+                        cw * 1.15,
+                        cw * 0.7,
+                        cw * 1.35,
+                        (APE_VIRTUAL_W - xy.coords[0].unwrap_or(0.0)) * scale,
+                        [0.92, 0.96, 1.0, 1.0],
+                        grid,
+                    ));
+                }
+                if !quads.is_empty() {
+                    batches.push(UiBatch { texture: font, quads });
+                }
+            }
+        }
+
+        // Immediate-mode rects under pictures (UI_FillRect backdrops).
+        if !runtime.drawn_rects.is_empty() {
+            let quads: Vec<UiQuad> = runtime
+                .drawn_rects
+                .iter()
+                .map(|r| {
+                    let (sx, sy) = to_screen(r.x, r.y);
+                    UiQuad {
+                        x: sx,
+                        y: sy,
+                        w: r.w * scale,
+                        h: r.h * scale,
+                        uv: full_uv,
+                        color: r.color,
+                    }
+                })
+                .collect();
+            batches.push(UiBatch {
+                texture: LoadedTexture::white_1x1(),
+                quads,
+            });
+        }
+        for pic in &runtime.drawn_pics {
+            if let Some(tex) = self.resolve_ape_picture(data_dir, &pic.path) {
+                let (sx, sy) = to_screen(pic.x, pic.y);
+                batches.push(UiBatch {
+                    texture: tex.clone(),
+                    quads: vec![UiQuad {
+                        x: sx,
+                        y: sy,
+                        w: tex.width as f32 * scale,
+                        h: tex.height as f32 * scale,
+                        uv: full_uv,
+                        color: [1.0; 4],
+                    }],
+                });
+            }
+        }
+
+        // Retained 2D controls on top.
+        for control in &runtime.ape2d_controls {
+            if control.nodrawflag {
+                continue;
+            }
+            let cx = resolve_ape_token(state, &control.x_token);
+            let cy = resolve_ape_token(state, &control.y_token);
+            let hovered = mouse_virtual.is_some_and(|(mx, my)| {
+                let w = control.width.unwrap_or(32.0);
+                let h = control.height.unwrap_or(16.0);
+                mx >= cx && mx < cx + w && my >= cy && my < cy + h
+            });
+            let pic = if hovered {
+                control.bright.as_ref().or(control.normal.as_ref())
+            } else {
+                control.normal.as_ref()
+            };
+            let tint: [f32; 4] = if control.dimflag {
+                [0.45, 0.45, 0.45, 1.0]
+            } else {
+                [1.0; 4]
+            };
+            let (sx, sy) = to_screen(cx, cy);
+            let mut drawn_pic = false;
+            if let Some(path) = pic {
+                if let Some(tex) = self.resolve_ape_picture(data_dir, path) {
+                    let w = control.width.unwrap_or(tex.width as f32) * scale;
+                    let h = control.height.unwrap_or(tex.height as f32) * scale;
+                    batches.push(UiBatch {
+                        texture: tex,
+                        quads: vec![UiQuad {
+                            x: sx,
+                            y: sy,
+                            w,
+                            h,
+                            uv: full_uv,
+                            color: tint,
+                        }],
+                    });
+                    drawn_pic = true;
+                }
+            }
+            if !drawn_pic && !control.message.is_empty() {
+                let w = control.width.unwrap_or(120.0) * scale;
+                let h = control.height.unwrap_or(20.0) * scale;
+                batches.push(UiBatch {
+                    texture: LoadedTexture::white_1x1(),
+                    quads: vec![UiQuad {
+                        x: sx,
+                        y: sy,
+                        w,
+                        h,
+                        uv: full_uv,
+                        color: [0.10, 0.22, 0.32, 0.92],
+                    }],
+                });
+                if let Some(font) = self.font.clone() {
+                    let cw = 11.0 * scale;
+                    let quads = build_text_quads(
+                        &control.message.replace('\n', " "),
+                        sx + 4.0 * scale,
+                        sy + 3.0 * scale,
+                        cw * 1.1,
+                        cw * 1.1,
+                        cw * 0.7,
+                        cw * 1.3,
+                        w - 8.0 * scale,
+                        [0.88, 0.95, 1.0, 1.0],
+                        FontGrid::default(),
+                    );
+                    batches.push(UiBatch { texture: font, quads });
+                }
+            }
+        }
+
+        // Set2DCursor picture at the virtual mouse (trailing hotspot
+        // numbers are not honored - documented simplification).
+        if let (Some(args), Some((mx, my))) = (&runtime.ape2d_cursor, mouse_virtual) {
+            if let Some(path) = args.first().filter(|p| !p.eq_ignore_ascii_case("default")) {
+                if let Some(tex) = self.resolve_ape_picture(data_dir, path) {
+                    let (sx, sy) = to_screen(mx, my);
+                    batches.push(UiBatch {
+                        texture: tex.clone(),
+                        quads: vec![UiQuad {
+                            x: sx,
+                            y: sy,
+                            w: tex.width as f32 * scale,
+                            h: tex.height as f32 * scale,
+                            uv: full_uv,
+                            color: [1.0; 4],
+                        }],
+                    });
+                }
+            }
+        }
         batches
     }
 }
@@ -1693,6 +2078,11 @@ pub struct PartyInventory {
     pub credits: u32,
     pub items: std::collections::BTreeMap<String, u32>,
     pub equipped_mystech: Option<String>,
+    /// Per-member equipped weapon/shield gear (Milestone 30): member
+    /// display name (party-leader slot receives retail `equip_item`, which
+    /// carries no member argument) -> canonical item name. Battle melee
+    /// gains the weapon's damage bonus (see `resolve_equipped_weapons`).
+    pub equipped_gear: std::collections::BTreeMap<String, String>,
     pub active_party: [String; 3],
     /// Milestone 29 multi-party scripting (`create_party` /
     /// `set_party_members` / `activate_party` / `operate_on_party` APE
@@ -1730,6 +2120,7 @@ impl Default for PartyInventory {
             credits: 0,
             items: Default::default(),
             equipped_mystech: None,
+            equipped_gear: Default::default(),
             active_party: [
                 "BOOTS".to_string(),
                 "STILETTO".to_string(),
@@ -2507,6 +2898,100 @@ fn split_console_segments(command: &str) -> Vec<String> {
     segments
 }
 
+/// One retained APE 2D control (`CreateAPE2DControl`, Milestone 30).
+/// Corpus grammar (1,124 `push` / 55 `textbox` / 14 `edit` / 2 `progress`
+/// across all 175 retail `.ape` files):
+/// `CreateAPE2DControl <type> <name> <x> <y> key=value...` where x/y may be
+/// numbers or gamevar names (`f1x`, `@buttonPressed`-style) resolved
+/// against `ApeState` at render time, and keys include `width`, `height`,
+/// `normal`/`bright`/`depressed` pictures, `message`, `font`, `gamevar`,
+/// `returnvalue`, `sequence` (flow id run on click), `holdfocusflag`,
+/// `nodrawflag`, `border`, `addline`, `fontcolor`, `line_height`,
+/// `current`, `setfocus`. Unknown keys land in `extra` verbatim.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ape2DControl {
+    pub ctype: String,
+    pub name: String,
+    pub x_token: String,
+    pub y_token: String,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub normal: Option<String>,
+    pub bright: Option<String>,
+    pub depressed: Option<String>,
+    pub message: String,
+    pub font: Option<String>,
+    pub gamevar: Option<String>,
+    pub returnvalue: Option<String>,
+    pub sequence: Option<u32>,
+    pub holdfocusflag: bool,
+    pub nodrawflag: bool,
+    pub dimflag: bool,
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Ape2DControl {
+    /// Applies one `key=value` pair (shared by create parsing and
+    /// `ModifyAPE2DControl`).
+    pub fn apply_kv(&mut self, key: &str, value: &str) {
+        let k = key.to_ascii_lowercase();
+        match k.as_str() {
+            "width" => self.width = value.parse().ok(),
+            "height" => self.height = value.parse().ok(),
+            "normal" => self.normal = Some(value.to_string()),
+            "bright" => self.bright = Some(value.to_string()),
+            "depressed" => self.depressed = Some(value.to_string()),
+            "message" => self.message = value.to_string(),
+            "font" => self.font = Some(value.to_string()),
+            "gamevar" => self.gamevar = Some(value.to_string()),
+            "returnvalue" => self.returnvalue = Some(value.to_string()),
+            "sequence" => self.sequence = anox_ape::parse_flow_id(value),
+            "holdfocusflag" => self.holdfocusflag = value.eq_ignore_ascii_case("true"),
+            "nodrawflag" => self.nodrawflag = value.eq_ignore_ascii_case("true"),
+            "dimflag" => self.dimflag = value.eq_ignore_ascii_case("true"),
+            "addline" => {
+                if !self.message.is_empty() {
+                    self.message.push('\n');
+                }
+                self.message.push_str(value);
+            }
+            _ => {
+                self.extra.insert(k, value.to_string());
+            }
+        }
+    }
+}
+
+/// One mini-game drawn this effect batch (`DrawPic`, resolved at process
+/// time against the registered-pic table and live `ApeState`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnPic {
+    pub path: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One immediate-mode filled rect drawn this effect batch
+/// (`UI_FillRect` / `DrawNiceRect`), coordinates resolved at process time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawnRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: [f32; 4],
+}
+
+/// One `APE_ARCADE_RegisterGame` cabinet entry (Rowdy's arcade, Milestone 30).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArcadeGame {
+    pub title: String,
+    pub file: String,
+    pub flow: Option<u32>,
+    pub desc: String,
+    pub picture: String,
+}
+
 /// One executable engine action decoded from a single APE effect (or one
 /// `;`-separated console segment). Produced by [`classify_ape_effects`],
 /// executed by [`process_ape_effects`].
@@ -2670,6 +3155,65 @@ pub enum ApeEngineAction {
     Echo {
         text: String,
     },
+    /// `CreateAPE2DControl <type> <name> <x> <y> key=value...` (Milestone
+    /// 30): the retail panel/mini-game button registry (1,124 `push`
+    /// controls corpus-wide, plus `edit`/`textbox`/`progress`).
+    Create2DControl {
+        control: Box<Ape2DControl>,
+    },
+    /// `ModifyAPE2DControl <name> key=value...` (e.g. `dimflag=true`).
+    Modify2DControl {
+        name: String,
+        mods: Vec<(String, String)>,
+    },
+    /// `RemoveAPE2DControl [name]` - no name removes every control.
+    Remove2DControl {
+        name: Option<String>,
+    },
+    /// `Set2DCursor <pic...> [hot-x hot-y]` (first arg `default` restores
+    /// the normal cursor).
+    Set2DCursor {
+        args: Vec<String>,
+    },
+    /// `RegisterPic <@var> <path>`: binds a picture path to a string-var
+    /// handle for later `DrawPic`.
+    RegisterPic {
+        var: String,
+        path: String,
+    },
+    /// `DrawPic <@var> <x> <y>`: immediate-mode picture (redrawn by the
+    /// think switch each tick; transient per [`process_ape_effects`] batch).
+    DrawPic {
+        var: String,
+        x: String,
+        y: String,
+    },
+    /// `UI_FillRect <x> <y> <w> <h> <r> <g> <b> <a>` (immediate-mode rect).
+    UiFillRect {
+        args: Vec<String>,
+    },
+    /// `DrawNiceRect <x0> <y0> <x1> <y1> <@rgbvar> <alpha>`.
+    DrawNiceRect {
+        args: Vec<String>,
+    },
+    /// `SetMousePos <x> <y>` (tokens may be `%`-formatted numbers already
+    /// substituted by the interpreter).
+    SetMousePos {
+        x: String,
+        y: String,
+    },
+    /// `APE_ARCADE_RegisterGame <title> <file> <flow> <desc> <picture>`
+    /// (Rowdy's arcade cabinet registry).
+    ArcadeRegisterGame {
+        title: String,
+        file: String,
+        flow: Option<u32>,
+        desc: String,
+        picture: String,
+    },
+    /// `APE_ARCADE_ReturnFromGame`: leaving a mini-game; clears transient
+    /// 2D state (the interpreter's own close/finish flow ends the session).
+    ArcadeReturnFromGame,
     /// A verb with no runtime execution yet (counted in
     /// [`ApeEffectRuntime::ignored_counts`]).
     Ignored {
@@ -2860,6 +3404,58 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
         }],
         "stopmusicseg" => vec![ApeEngineAction::StopMusicSeg],
         "setmusicdir" => vec![ApeEngineAction::SetMusicDir { dir: arg(&args, 0) }],
+        "createape2dcontrol" => {
+            let mut control = Ape2DControl {
+                ctype: arg(&args, 0).to_ascii_lowercase(),
+                name: arg(&args, 1),
+                x_token: arg(&args, 2),
+                y_token: arg(&args, 3),
+                ..Default::default()
+            };
+            for tok in args.iter().skip(4) {
+                if let Some((k, v)) = tok.split_once('=') {
+                    control.apply_kv(k, v);
+                }
+            }
+            vec![ApeEngineAction::Create2DControl {
+                control: Box::new(control),
+            }]
+        }
+        "modifyape2dcontrol" => vec![ApeEngineAction::Modify2DControl {
+            name: arg(&args, 0),
+            mods: args
+                .iter()
+                .skip(1)
+                .filter_map(|t| t.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+                .collect(),
+        }],
+        "removeape2dcontrol" => vec![ApeEngineAction::Remove2DControl {
+            name: args.first().filter(|s| !s.is_empty()).cloned(),
+        }],
+        "set2dcursor" => vec![ApeEngineAction::Set2DCursor { args }],
+        "registerpic" => vec![ApeEngineAction::RegisterPic {
+            var: arg(&args, 0),
+            path: arg(&args, 1),
+        }],
+        "drawpic" => vec![ApeEngineAction::DrawPic {
+            var: arg(&args, 0),
+            x: arg(&args, 1),
+            y: arg(&args, 2),
+        }],
+        "ui_fillrect" => vec![ApeEngineAction::UiFillRect { args }],
+        "drawnicerect" => vec![ApeEngineAction::DrawNiceRect { args }],
+        "setmousepos" => vec![ApeEngineAction::SetMousePos {
+            x: arg(&args, 0),
+            y: arg(&args, 1),
+        }],
+        "ape_arcade_registergame" => vec![ApeEngineAction::ArcadeRegisterGame {
+            title: arg(&args, 0),
+            file: arg(&args, 1),
+            flow: anox_ape::parse_flow_id(&arg(&args, 2)),
+            desc: arg(&args, 3),
+            picture: arg(&args, 4),
+        }],
+        "ape_arcade_returnfromgame" => vec![ApeEngineAction::ArcadeReturnFromGame],
         _ => vec![ApeEngineAction::Ignored { verb }],
     }
 }
@@ -3042,6 +3638,13 @@ pub struct ShopCatalogItem {
     /// True when this is one of the 40 real `#mystech` attack devices
     /// (`anox_gdb::mystech_element` resolves), so `equip_item` can equip it.
     pub is_mystech_attack: bool,
+    /// Real weapon strike damage (Milestone 30): the `hp=` value of the
+    /// object's `damage` field (`"tohit=90;hp=105.0"`), falling back to
+    /// `range_damage`, else `None` (non-weapons).
+    pub damage: Option<i32>,
+    /// Real `usable_by` short member id (`"boots"`) when the object
+    /// restricts which party member may equip it (Milestone 30).
+    pub usable_by: Option<String>,
 }
 
 impl ShopCatalogItem {
@@ -3085,6 +3688,11 @@ pub fn load_shop_catalog(data_dir: &str) -> HashMap<String, ShopCatalogItem> {
                 sell_value: obj.sell_value().filter(|v| *v >= 0).map(|v| v as u32),
                 desc: obj.desc().unwrap_or("").to_string(),
                 is_mystech_attack: mystech_element(obj).is_some(),
+                damage: ["damage", "range_damage"].iter().find_map(|f| {
+                    let hp = parse_damage_hp(obj.get_str(f), 0);
+                    (hp > 0).then_some(hp)
+                }),
+                usable_by: obj.get_str("usable_by").map(|s| s.to_string()),
             },
         );
     }
@@ -3918,6 +4526,28 @@ pub struct ApeEffectRuntime {
     /// switch at map load (Milestone 29), drained by the walking loop
     /// through the same `pending_ape_effects` path as dialogue effects.
     pub entry_effects: Vec<anox_ape::ApeEffect>,
+    /// Retained APE 2D controls (Milestone 30), in creation order (later
+    /// controls draw - and hit-test - on top). `CreateAPE2DControl` for an
+    /// existing name replaces it in place.
+    pub ape2d_controls: Vec<Ape2DControl>,
+    /// Last `Set2DCursor` argument list (Milestone 30); `None` = engine
+    /// default cursor.
+    pub ape2d_cursor: Option<Vec<String>>,
+    /// `RegisterPic` handle table (Milestone 30): normalized var name
+    /// (lowercase, `@`/`$` stripped) -> picture path.
+    pub registered_pics: BTreeMap<String, String>,
+    /// Immediate-mode pictures from the current effect batch
+    /// (`DrawPic`); cleared at the start of every [`process_ape_effects`]
+    /// call (retail redraws them from the think switch each tick).
+    pub drawn_pics: Vec<DrawnPic>,
+    /// Immediate-mode rects from the current effect batch
+    /// (`UI_FillRect`/`DrawNiceRect`); same lifecycle as `drawn_pics`.
+    pub drawn_rects: Vec<DrawnRect>,
+    /// `APE_ARCADE_RegisterGame` cabinet registry (Milestone 30).
+    pub arcade_games: Vec<ArcadeGame>,
+    /// `SetMousePos` target awaiting consumption by the walking loop's
+    /// virtual mouse position (Milestone 30 - no OS cursor warp).
+    pub pending_mouse_pos: Option<(f32, f32)>,
 }
 
 impl ApeEffectRuntime {
@@ -3942,6 +4572,12 @@ impl ApeEffectRuntime {
         self.pending_path_target = None;
         self.dialogue_camera.clear();
         self.entry_effects.clear();
+        self.ape2d_controls.clear();
+        self.ape2d_cursor = None;
+        self.registered_pics.clear();
+        self.drawn_pics.clear();
+        self.drawn_rects.clear();
+        self.pending_mouse_pos = None;
     }
 }
 
@@ -4191,6 +4827,99 @@ pub fn apply_party_ape_action(inventory: &mut PartyInventory, action: &ApeEngine
 /// results. Unknown verbs are counted in `runtime.ignored_counts` and
 /// logged once per batch.
 #[allow(clippy::too_many_arguments)]
+/// Resolves one numeric APE token against live gamevars: literals parse
+/// directly, anything else is a gamevar name (`f1x`, `@buttonPressed`,
+/// `Temp_X`) - the same token shapes retail 2D-control/draw commands use.
+pub fn resolve_ape_token(state: &anox_ape::ApeState, token: &str) -> f32 {
+    let t = token.trim().trim_matches('"');
+    t.parse::<f32>().unwrap_or_else(|_| state.get_float(t))
+}
+
+/// Feeds one frame of host input/state into the APE engine environment
+/// before a dialogue think tick (Milestone 30).
+///
+/// `keyMeaning` codes confirmed from retail mini-game switches
+/// (`pooper.ape` switch `500000021` + movement gosubs `50000:850`-`853`):
+/// 1 = up (`tryY-1`), 2 = right (`tryX+1`), 3 = down (`tryY+1`),
+/// 4 = left (`tryX-1`), 5 = quit (`Set playerQuit`), 6 = confirm/start
+/// (gameState transition), 0 = no key. Level-triggered from held keys
+/// (priority quit > confirm > up > right > down > left) - a documented
+/// approximation of the retail event-driven meaning. Also mirrors
+/// `mousex`/`mousey` into plain float gamevars (retail `zong2.ape` reads
+/// `@mousex` directly) and the active party into `func_charinparty[...]`.
+#[allow(clippy::too_many_arguments)]
+pub fn feed_ape_engine_env(
+    state: &mut anox_ape::ApeState,
+    key_up: bool,
+    key_right: bool,
+    key_down: bool,
+    key_left: bool,
+    key_confirm: bool,
+    key_quit: bool,
+    mouse_virtual: (f32, f32),
+    mouse_delta_virtual: (f32, f32),
+    mouse_left: bool,
+    party_names: &[String],
+) {
+    let key_meaning = if key_quit {
+        5.0
+    } else if key_confirm {
+        6.0
+    } else if key_up {
+        1.0
+    } else if key_right {
+        2.0
+    } else if key_down {
+        3.0
+    } else if key_left {
+        4.0
+    } else {
+        0.0
+    };
+    state.set_float("keyMeaning", key_meaning);
+    state.engine.mousex = mouse_virtual.0;
+    state.engine.mousey = mouse_virtual.1;
+    state.engine.mousedx = mouse_delta_virtual.0;
+    state.engine.mousedy = mouse_delta_virtual.1;
+    state.engine.mouseb = if mouse_left { 1.0 } else { 0.0 };
+    state.set_float("mousex", mouse_virtual.0);
+    state.set_float("mousey", mouse_virtual.1);
+    state.engine.party = party_names
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+}
+
+/// Hit-tests retained 2D controls at a virtual mouse position, topmost
+/// (last-created) first (Milestone 30). Uses the same default-size
+/// fallback as the renderer (32x16 when a control omits width/height).
+pub fn ape2d_hit_control<'a>(
+    runtime: &'a ApeEffectRuntime,
+    state: &anox_ape::ApeState,
+    mouse_virtual: (f32, f32),
+) -> Option<&'a Ape2DControl> {
+    runtime.ape2d_controls.iter().rev().find(|c| {
+        if c.nodrawflag {
+            return false;
+        }
+        let cx = resolve_ape_token(state, &c.x_token);
+        let cy = resolve_ape_token(state, &c.y_token);
+        let w = c.width.unwrap_or(32.0);
+        let h = c.height.unwrap_or(16.0);
+        mouse_virtual.0 >= cx && mouse_virtual.0 < cx + w && mouse_virtual.1 >= cy && mouse_virtual.1 < cy + h
+    })
+}
+
+/// Normalizes a `RegisterPic`/`DrawPic` handle variable (`@pic_bottom$`,
+/// `@DD_PIC_BUTTON$`) to its registry key.
+pub fn normalize_pic_var(var: &str) -> String {
+    var.trim()
+        .trim_start_matches('@')
+        .trim_end_matches('$')
+        .to_ascii_lowercase()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn process_ape_effects(
     effects: &[anox_ape::ApeEffect],
     runtime: &mut ApeEffectRuntime,
@@ -4205,6 +4934,11 @@ pub fn process_ape_effects(
     ape_state: &mut anox_ape::ApeState,
 ) {
     let actions = classify_ape_effects(effects);
+    // Milestone 30: immediate-mode draws (`DrawPic`/`UI_FillRect`/
+    // `DrawNiceRect`) are redrawn by retail think switches every tick, so
+    // each effect batch starts from a blank immediate-mode list.
+    runtime.drawn_pics.clear();
+    runtime.drawn_rects.clear();
     let mut ignored_now: BTreeMap<String, u64> = BTreeMap::new();
     for action in &actions {
         match action {
@@ -4367,24 +5101,46 @@ pub fn process_ape_effects(
                 apply_party_ape_action(inventory, action);
             }
             ApeEngineAction::EquipItem { name } => {
+                // Milestone 30: retail `equip_item <name>` carries no member
+                // argument - the engine equipped into its current member
+                // context (the Fatima UI's selected member in global99, the
+                // party leader elsewhere). Documented reimplementation
+                // choice: equip into `active_party[0]` (the leader slot -
+                // `set_party_leader` rotates its member there). Owned
+                // MysTech attack devices keep the Milestone 24 behavior
+                // (`equipped_mystech`); owned weapons/shields/gear record
+                // into `equipped_gear` and grant their battle bonus.
                 let owned_key = inventory
                     .items
                     .keys()
                     .find(|k| k.eq_ignore_ascii_case(name))
                     .cloned();
-                let is_mystech = catalog
-                    .get(&name.to_ascii_lowercase())
-                    .is_some_and(|i| i.is_mystech_attack);
-                if is_mystech {
-                    if let Some(key) = owned_key {
+                let catalog_item = catalog.get(&name.to_ascii_lowercase());
+                let is_mystech = catalog_item.is_some_and(|i| i.is_mystech_attack);
+                // Real weapons name their member in `usable_by` ("boots"):
+                // equip to that member when the object says so, else the
+                // party leader slot (documented choice above).
+                let leader = match catalog_item.and_then(|i| i.usable_by.as_deref()) {
+                    Some(short) => canonical_party_name(short)
+                        .unwrap_or_else(|| inventory.active_party[0].clone()),
+                    None => inventory.active_party[0].clone(),
+                };
+                match owned_key {
+                    Some(key) if is_mystech => {
                         inventory.equipped_mystech = Some(key.clone());
                         println!("ape-effect: equip_item {key} (MysTech equipped)");
-                    } else {
+                    }
+                    Some(key) => {
+                        inventory.equipped_gear.insert(leader.clone(), key.clone());
+                        println!("ape-effect: equip_item {key} (equipped on {leader})");
+                    }
+                    None if is_mystech => {
                         println!("ape-effect: equip_item {name} (MysTech not owned, skipped)");
                     }
-                } else {
-                    println!("ape-effect: equip_item {name} (per-member weapon equip not modeled, skipped)");
-                    runtime.ignore("equip_item");
+                    None => {
+                        println!("ape-effect: equip_item {name} (not owned, skipped)");
+                        runtime.ignore("equip_item");
+                    }
                 }
             }
             ApeEngineAction::SpawnParticles { target, apd } => {
@@ -4564,6 +5320,163 @@ pub fn process_ape_effects(
                     "ape-effect: setmusicdir {dir} (Miles music directory not modeled, skipped)"
                 );
                 runtime.ignore("setmusicdir");
+            }
+            ApeEngineAction::Create2DControl { control } => {
+                let control: &Ape2DControl = control;
+                if let Some(existing) =
+                    runtime.ape2d_controls.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&control.name))
+                {
+                    *existing = control.clone();
+                } else {
+                    runtime.ape2d_controls.push(control.clone());
+                }
+                println!(
+                    "ape-effect: createape2dcontrol {} {} @ {},{} ({} controls)",
+                    control.ctype,
+                    control.name,
+                    control.x_token,
+                    control.y_token,
+                    runtime.ape2d_controls.len()
+                );
+            }
+            ApeEngineAction::Modify2DControl { name, mods } => {
+                if let Some(control) =
+                    runtime.ape2d_controls.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    for (k, v) in mods {
+                        control.apply_kv(k, v);
+                    }
+                    println!("ape-effect: modifyape2dcontrol {name} {mods:?}");
+                } else {
+                    println!("ape-effect: modifyape2dcontrol {name} (no such control, skipped)");
+                    runtime.ignore("modifyape2dcontrol");
+                }
+            }
+            ApeEngineAction::Remove2DControl { name } => {
+                match name {
+                    None => {
+                        let n = runtime.ape2d_controls.len();
+                        runtime.ape2d_controls.clear();
+                        println!("ape-effect: removeape2dcontrol (all {n} controls)");
+                    }
+                    Some(name) => {
+                        runtime
+                            .ape2d_controls
+                            .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                        println!("ape-effect: removeape2dcontrol {name}");
+                    }
+                }
+            }
+            ApeEngineAction::Set2DCursor { args } => {
+                runtime.ape2d_cursor = Some(args.clone());
+                println!("ape-effect: set2dcursor {args:?}");
+            }
+            ApeEngineAction::RegisterPic { var, path } => {
+                runtime
+                    .registered_pics
+                    .insert(normalize_pic_var(var), path.clone());
+                println!("ape-effect: registerpic {var} -> {path}");
+            }
+            ApeEngineAction::DrawPic { var, x, y } => {
+                match runtime.registered_pics.get(&normalize_pic_var(var)) {
+                    Some(path) => {
+                        runtime.drawn_pics.push(DrawnPic {
+                            path: path.clone(),
+                            x: resolve_ape_token(ape_state, x),
+                            y: resolve_ape_token(ape_state, y),
+                        });
+                    }
+                    None => {
+                        println!("ape-effect: drawpic {var} (no registered pic, skipped)");
+                        runtime.ignore("drawpic");
+                    }
+                }
+            }
+            ApeEngineAction::UiFillRect { args } => {
+                let v: Vec<f32> = args.iter().map(|a| resolve_ape_token(ape_state, a)).collect();
+                if v.len() >= 8 {
+                    runtime.drawn_rects.push(DrawnRect {
+                        x: v[0],
+                        y: v[1],
+                        w: v[2],
+                        h: v[3],
+                        color: [v[4] / 255.0, v[5] / 255.0, v[6] / 255.0, v[7] / 255.0],
+                    });
+                } else {
+                    runtime.ignore("ui_fillrect");
+                }
+            }
+            ApeEngineAction::DrawNiceRect { args } => {
+                // `<x0> <y0> <x1> <y1> <@rgbvar> <alpha255>`: the rgb token
+                // usually names a string gamevar; numeric triples in that
+                // string win, else a cyan default (documented choice).
+                let rgb = args
+                    .get(4)
+                    .map(|a| {
+                        let s = ape_state.get_string(a).to_string();
+                        let nums: Vec<f32> =
+                            s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                        if nums.len() >= 3 {
+                            [nums[0] / 255.0, nums[1] / 255.0, nums[2] / 255.0]
+                        } else {
+                            [0.2, 0.9, 1.0]
+                        }
+                    })
+                    .unwrap_or([0.2, 0.9, 1.0]);
+                let alpha = args
+                    .get(5)
+                    .map(|a| resolve_ape_token(ape_state, a) / 255.0)
+                    .unwrap_or(1.0);
+                let (x0, y0, x1, y1) = (
+                    resolve_ape_token(ape_state, &arg(args, 0)),
+                    resolve_ape_token(ape_state, &arg(args, 1)),
+                    resolve_ape_token(ape_state, &arg(args, 2)),
+                    resolve_ape_token(ape_state, &arg(args, 3)),
+                );
+                runtime.drawn_rects.push(DrawnRect {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                    color: [rgb[0], rgb[1], rgb[2], alpha],
+                });
+            }
+            ApeEngineAction::SetMousePos { x, y } => {
+                runtime.pending_mouse_pos = Some((
+                    resolve_ape_token(ape_state, x),
+                    resolve_ape_token(ape_state, y),
+                ));
+                println!("ape-effect: setmousepos {x} {y}");
+            }
+            ApeEngineAction::ArcadeRegisterGame {
+                title,
+                file,
+                flow,
+                desc,
+                picture,
+            } => {
+                let game = ArcadeGame {
+                    title: title.clone(),
+                    file: file.clone(),
+                    flow: *flow,
+                    desc: desc.clone(),
+                    picture: picture.clone(),
+                };
+                if let Some(existing) =
+                    runtime.arcade_games.iter_mut().find(|g| g.file.eq_ignore_ascii_case(file))
+                {
+                    *existing = game;
+                } else {
+                    runtime.arcade_games.push(game);
+                }
+                println!("ape-effect: ape_arcade_registergame {title:?} ({file})");
+            }
+            ApeEngineAction::ArcadeReturnFromGame => {
+                runtime.ape2d_controls.clear();
+                runtime.drawn_pics.clear();
+                runtime.drawn_rects.clear();
+                runtime.pending_mouse_pos = None;
+                println!("ape-effect: ape_arcade_returnfromgame (2D controls cleared)");
             }
             ApeEngineAction::Echo { text } => println!("ape-echo: {text}"),
             ApeEngineAction::Ignored { verb } => {
@@ -4839,6 +5752,9 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     if let Some(ref equipped) = save.inventory.equipped_mystech {
         contents.push_str(&format!("equipped={equipped}\n"));
     }
+    for (member, item) in &save.inventory.equipped_gear {
+        contents.push_str(&format!("gear={member}|{item}\n"));
+    }
     if let Some(ref current) = save.quest_log.current {
         contents.push_str(&format!("quest_current={current}\n"));
     }
@@ -4930,6 +5846,13 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
                 }
             }
             "equipped" => inventory.equipped_mystech = Some(value.to_string()),
+            "gear" => {
+                if let Some((member, item)) = value.split_once('|') {
+                    inventory
+                        .equipped_gear
+                        .insert(member.to_string(), item.to_string());
+                }
+            }
             "quest_current" => quest_log.current = Some(value.to_string()),
             "quest_active" => quest_log.active.push(value.to_string()),
             "quest_done" => quest_log.completed.push(value.to_string()),
@@ -5023,12 +5946,14 @@ pub fn run_from_args() {
     let mut cine_demo = false;
     let mut menu_demo = false;
     let mut audio_demo = false;
+    let mut minigame_demo = false;
+    let mut minigame_name = "pooper".to_string();
     let mut noclip = false;
     let mut load_path: Option<String> = None;
     let mut party_override: Option<String> = None;
     let mut out_dir = ".".to_string();
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = Some(args.next().expect("--data-dir needs a path")),
@@ -5060,6 +5985,15 @@ pub fn run_from_args() {
             }
             "--cine-demo" => cine_demo = true,
             "--menu-demo" => menu_demo = true,
+            "--minigame-demo" => {
+                minigame_demo = true;
+                // Optional game basename (`--minigame-demo bugaboo`).
+                if let Some(next) = args.peek() {
+                    if !next.starts_with("--") {
+                        minigame_name = args.next().unwrap().to_ascii_lowercase();
+                    }
+                }
+            }
             "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
             "--load" => load_path = Some(args.next().expect("--load needs a save file path")),
@@ -5104,6 +6038,7 @@ pub fn run_from_args() {
         || progress_demo
         || shop_demo
         || train_demo
+        || minigame_demo
     {
         populate = true;
     }
@@ -5206,6 +6141,10 @@ pub fn run_from_args() {
     } else if shop_demo {
         run_shop_demo(
             scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
+    } else if minigame_demo {
+        run_minigame_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir, &minigame_name,
         );
     } else if dialogue_demo {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
@@ -6061,15 +7000,13 @@ fn run_noclip(
                         ..
                     },
                 ..
-            } => {
-                if window
-                    .set_cursor_grab(CursorGrabMode::Confined)
-                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
-                    .is_ok()
-                {
-                    window.set_cursor_visible(false);
-                    cursor_grabbed = true;
-                }
+            } if window
+                .set_cursor_grab(CursorGrabMode::Confined)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
+                .is_ok() =>
+            {
+                window.set_cursor_visible(false);
+                cursor_grabbed = true;
             }
             Event::WindowEvent {
                 event:
@@ -6107,12 +7044,10 @@ fn run_noclip(
             Event::DeviceEvent {
                 event: DeviceEvent::MouseMotion { delta },
                 ..
-            } => {
-                if cursor_grabbed {
-                    yaw -= delta.0 as f32 * MOUSE_SENS;
-                    pitch = (pitch - delta.1 as f32 * MOUSE_SENS)
-                        .clamp(-89f32.to_radians(), 89f32.to_radians());
-                }
+            } if cursor_grabbed => {
+                yaw -= delta.0 as f32 * MOUSE_SENS;
+                pitch = (pitch - delta.1 as f32 * MOUSE_SENS)
+                    .clamp(-89f32.to_radians(), 89f32.to_radians());
             }
             Event::AboutToWait => {
                 let now = Instant::now();
@@ -6443,6 +7378,7 @@ fn walking_load_map(
     runtime: &mut ApeEffectRuntime,
 ) {
     println!("walking: loading map {map_name} (spawn target {spawn_target:?})");
+    ape_state.engine.maptime_ms = 0.0;
     let new_scene = load_scene(data_dir, map_name, populate);
     let (spawn_origin, _spawn_angle) =
         find_spawn_point(&new_scene.bsp, spawn_target).unwrap_or((Vec3::ZERO, 0.0));
@@ -6709,6 +7645,14 @@ fn run_walking(
     }
     let mut keys = Keys::default();
     let mut jump_pressed = false;
+    // Milestone 30 mini-game input state: virtual (640x480) mouse position
+    // + per-frame delta, left-button state, and held Escape/confirm for
+    // the `keyMeaning` feed (see `feed_ape_engine_env`).
+    let mut virtual_mouse: (f32, f32) = (APE_VIRTUAL_W * 0.5, APE_VIRTUAL_H * 0.5);
+    let mut virtual_mouse_delta: (f32, f32) = (0.0, 0.0);
+    let mut mouse_left_down = false;
+    let mut escape_held = false;
+    let mut confirm_held = false;
     let mut last_frame = Instant::now();
     let mut cursor_grabbed = false;
     let audio = AudioOutput::start(true);
@@ -6810,8 +7754,49 @@ fn run_walking(
         .run(move |event, elwt| match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
             Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.as_mut().unwrap().resize(size.width, size.height),
-            Event::WindowEvent { event: WindowEvent::MouseInput { state: ElementState::Pressed, .. }, .. } => {
-                if !menu_open
+            Event::WindowEvent { event: WindowEvent::MouseInput { state: mouse_state, .. }, .. } => {
+                let mouse_pressed = mouse_state == ElementState::Pressed;
+                mouse_left_down = mouse_pressed;
+                // Milestone 30: a click on a retained 2D control during
+                // dialogue activates it instead of grabbing the cursor
+                // for mouse-look (retail panels are mouse-driven).
+                let mut control_clicked = false;
+                if mouse_pressed && ape_dialogue.is_some() {
+                    let hit = ape2d_hit_control(&effect_runtime, &ape_state, virtual_mouse).cloned();
+                    if let Some(control) = hit {
+                        control_clicked = true;
+                        println!("walking: 2d-control click {} @ {virtual_mouse:?}", control.name);
+                        if let (Some(var), Some(ret)) = (&control.gamevar, &control.returnvalue) {
+                            match ret.trim().parse::<f32>() {
+                                Ok(v) => ape_state.set_float(var, v),
+                                Err(_) => ape_state.set_string(var, ret),
+                            }
+                        }
+                        if let Some(flow) = control.sequence {
+                            let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                            if !files.is_empty() {
+                                let npc_index = ape_dialogue.as_ref().map(|s| s.npc_index).unwrap_or(0);
+                                sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                                let mut click_effects = Vec::new();
+                                let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects);
+                                pending_ape_effects.extend(click_effects);
+                                ape_dialogue = next.map(|(src, active)| multi_session(&files, npc_index, src, active));
+                                sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                                sync_ape_inventory_state(&mut inventory, &ape_state);
+                            }
+                        }
+                        if let Some(session) = ape_dialogue.as_ref() {
+                            if let Some(cam) = session.cam.clone() {
+                                let npc_origin = scene.npcs.get(session.npc_index).map(|n| n.origin);
+                                apply_window_cam(&mut effect_runtime.dialogue_camera, &cam, &scene.bsp, npc_origin, &ape_state);
+                            }
+                        }
+                        last_ui_key = (None, None, None, None, (0, 0));
+                    }
+                }
+                if mouse_pressed
+                    && !control_clicked
+                    && !menu_open
                     && effect_runtime.shop_session.is_none()
                     && window
                         .set_cursor_grab(CursorGrabMode::Confined)
@@ -6822,11 +7807,22 @@ fn run_walking(
                     cursor_grabbed = true;
                 }
             }
+            Event::WindowEvent { event: WindowEvent::CursorMoved { position, .. }, .. } => {
+                let (w, h) = renderer.as_ref().map(|r| r.size()).unwrap_or((WIDTH, HEIGHT));
+                virtual_mouse = ape_screen_to_virtual(w, h, position.x as f32, position.y as f32);
+            }
             Event::WindowEvent {
                 event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                // Milestone 30: held-state mirrors for the keyMeaning feed.
+                if code == KeyCode::Escape {
+                    escape_held = pressed;
+                }
+                if matches!(code, KeyCode::KeyE | KeyCode::Enter) {
+                    confirm_held = pressed;
+                }
                 if pressed && !repeat && code == KeyCode::F9 {
                     let mut m = audio.mixer().lock().unwrap();
                     m.muted = !m.muted;
@@ -7011,7 +8007,12 @@ fn run_walking(
                     KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
                     KeyCode::Space => jump_pressed = pressed,
                     KeyCode::KeyE | KeyCode::Enter if pressed && !repeat => {
-                        if let Some(session) = ape_dialogue.take() {
+                        // Milestone 30: game/arcade windows take input via
+                        // the keyMeaning feed, not click-to-advance (which
+                        // would close the session on the first Enter).
+                        if ape_dialogue.as_ref().is_some_and(|s| is_ape_game_window(&s.active)) {
+                            // fed as keyMeaning 6 by the tick below
+                        } else if let Some(session) = ape_dialogue.take() {
                             let select_choice = !session.active.choices.is_empty();
                             let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
                             if !files.is_empty() {
@@ -7078,7 +8079,11 @@ fn run_walking(
                         }
                     }
                     KeyCode::Escape if pressed && !repeat => {
-                        if active_dialogue.is_some() || ape_dialogue.is_some() {
+                        // Milestone 30: Esc in a game window is keyMeaning 5
+                        // (playerQuit) fed to the think switch, not a close.
+                        if ape_dialogue.as_ref().is_some_and(|s| is_ape_game_window(&s.active)) {
+                            // fed as keyMeaning 5 by the tick below
+                        } else if active_dialogue.is_some() || ape_dialogue.is_some() {
                             active_dialogue = None;
                             ape_dialogue = None;
                             last_ui_key = (None, None, None, None, (0, 0));
@@ -7153,6 +8158,17 @@ fn run_walking(
                 if cursor_grabbed && !menu_open && !effect_runtime.dialogue_camera.is_active() {
                     yaw -= delta.0 as f32 * MOUSE_SENS;
                     pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
+                }
+                // Milestone 30: track the virtual mouse for func_mousex/y
+                // and 2D-control hover/clicks (scaled to 640x480 space).
+                let (sw, _sh) = renderer.as_ref().map(|r| r.size()).unwrap_or((WIDTH, HEIGHT));
+                let k = APE_VIRTUAL_W / sw.max(1) as f32;
+                let (dx, dy) = (delta.0 as f32 * k, delta.1 as f32 * k);
+                virtual_mouse_delta.0 += dx;
+                virtual_mouse_delta.1 += dy;
+                if cursor_grabbed {
+                    virtual_mouse.0 = (virtual_mouse.0 + dx).clamp(0.0, APE_VIRTUAL_W);
+                    virtual_mouse.1 = (virtual_mouse.1 + dy).clamp(0.0, APE_VIRTUAL_H);
                 }
             }
             Event::AboutToWait => {
@@ -7236,11 +8252,34 @@ fn run_walking(
                         cine_render(&mut scene, cstate, renderer.as_mut().unwrap(), &hud, &window, cutscene_t, false);
                     }
                 } else {
+                    // Milestone 30: host clocks behind func_gametime /
+                    // func_maptime (maptime resets in `walking_load_map`).
+                    ape_state.engine.gametime_ms += dt * 1000.0;
+                    ape_state.engine.maptime_ms += dt * 1000.0;
                     if let Some(session) = ape_dialogue.take() {
+                        if let Some((mx, my)) = effect_runtime.pending_mouse_pos.take() {
+                            virtual_mouse = (mx, my);
+                        }
                         let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
                         if !files.is_empty() {
                             let previous = session.active.clone();
                             sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                            // Milestone 30: feed keyMeaning/mouse/party env
+                            // before the think switch reads them.
+                            feed_ape_engine_env(
+                                &mut ape_state,
+                                keys.forward,
+                                keys.right,
+                                keys.back,
+                                keys.left,
+                                confirm_held || jump_pressed,
+                                escape_held,
+                                virtual_mouse,
+                                virtual_mouse_delta,
+                                mouse_left_down,
+                                &inventory.active_party,
+                            );
+                            virtual_mouse_delta = (0.0, 0.0);
                             let (next, effects) = tick_ape_dialogue_multi(&files, session, &mut ape_state);
                             pending_ape_effects.extend(effects);
                             let changed = next.as_ref().is_none_or(|session| session.active != previous);
@@ -7424,6 +8463,7 @@ fn run_walking(
                             pre_battle_model_count = scene.models.len();
                             let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
                             bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
+                            bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                             drop(renderer.take());
                             renderer = Some(
                                 pollster::block_on(LiveRenderer::new(
@@ -7506,6 +8546,7 @@ fn run_walking(
                                     pre_battle_model_count = scene.models.len();
                                     let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
                                     bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
+                                    bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                                     drop(renderer.take());
                                     renderer = Some(
                                         pollster::block_on(LiveRenderer::new(
@@ -7586,7 +8627,19 @@ fn run_walking(
                                 let session = effect_runtime.shop_session.as_ref().unwrap();
                                 build_shop_ui(&hud, session, &effect_runtime, &shop_catalog, &inventory, w, h)
                             } else if let Some(session) = ape_dialogue.as_ref() {
-                                hud.build_ape_dialogue_ui(w, h, &session.active, session.selected_choice)
+                                // Milestone 30: game windows render their
+                                // image-fragment screens (+ 2D controls);
+                                // ordinary dialogue keeps the panel UI.
+                                hud.build_ape_window_ui(
+                                    &data_dir,
+                                    w,
+                                    h,
+                                    &session.active,
+                                    session.selected_choice,
+                                    &ape_state,
+                                    &effect_runtime,
+                                    Some(virtual_mouse),
+                                )
                             } else if let Some((npc_i, line_i)) = active_dialogue {
                                 if let Some(npc) = scene.npcs.get(npc_i) {
                                     let (spk, txt) = &npc.lines[line_i.min(npc.lines.len().saturating_sub(1))];
@@ -7749,6 +8802,11 @@ pub struct BattleState {
     /// original hardcoded Blue MysTech behavior those already-verified
     /// milestones rely on.
     pub equipped_mystech: Option<EquippedMystech>,
+    /// Per-member equipped weapons (Milestone 30): uppercase member name
+    /// -> (item name, strike damage from its real `damage` hp= field).
+    /// Empty for standalone battle demos (no player inventory), preserving
+    /// their hardcoded per-hero melee damage.
+    pub equipped_weapons: BTreeMap<String, (String, i32)>,
 }
 
 /// A real `#mystech` attack device currently equipped by the party
@@ -7774,6 +8832,60 @@ impl EquippedMystech {
     pub fn damage(&self) -> i32 {
         (self.buy_value / 10) as i32
     }
+}
+
+/// Resolves every member's equipped gear (Milestone 30) into battle-ready
+/// `(item, strike_damage)` pairs keyed by uppercase member name. Damage
+/// comes from the object's real `damage`/`range_damage` hp= field,
+/// preferring the already-loaded shop catalog and falling back to a
+/// direct `OBJECTS.dat` scan (starting weapons like the Old Vistin
+/// Pistol carry no `buy_value`, so the shop catalog - which filters on
+/// price - never contains them). Gear without a damage field (shields)
+/// grants no strike damage and is omitted.
+pub fn resolve_equipped_weapons(
+    data_dir: &str,
+    catalog: &HashMap<String, ShopCatalogItem>,
+    inventory: &PartyInventory,
+) -> BTreeMap<String, (String, i32)> {
+    let mut out = BTreeMap::new();
+    let mut gdb_cache: Option<GdbDatabase> = None;
+    for (member, item) in &inventory.equipped_gear {
+        if let Some(entry) = catalog.get(&item.to_ascii_lowercase()) {
+            if let Some(dmg) = entry.damage {
+                out.insert(member.to_ascii_uppercase(), (entry.name.clone(), dmg));
+                continue;
+            }
+        }
+        if gdb_cache.is_none() {
+            let mut gdb = GdbDatabase::new();
+            if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
+                let gdb_names: Vec<String> = oa
+                    .entries()
+                    .iter()
+                    .filter(|e| e.name.to_ascii_lowercase().ends_with(".gdb"))
+                    .map(|e| e.name.clone())
+                    .collect();
+                for name in gdb_names {
+                    if let Ok(bytes) = oa.extract(&name) {
+                        let _ = gdb.parse_and_add(name, &bytes);
+                    }
+                }
+            }
+            gdb_cache = Some(gdb);
+        }
+        if let Some(gdb) = gdb_cache.as_ref() {
+            if let Some(obj) = gdb.get(item) {
+                let dmg = ["damage", "range_damage"].iter().find_map(|f| {
+                    let hp = parse_damage_hp(obj.get_str(f), 0);
+                    (hp > 0).then_some(hp)
+                });
+                if let Some(dmg) = dmg {
+                    out.insert(member.to_ascii_uppercase(), (obj.name.clone(), dmg));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resolves `inventory.equipped_mystech`'s `GdbObject` into an
@@ -7824,8 +8936,12 @@ fn parse_damage_hp(spec: Option<&str>, default_hp: i32) -> i32 {
     for part in s.split(';') {
         if let Some((k, v)) = part.trim().split_once('=') {
             if k.trim().eq_ignore_ascii_case("hp") {
-                if let Ok(n) = v.trim().parse::<i32>() {
+                let v = v.trim();
+                if let Ok(n) = v.parse::<i32>() {
                     return n.abs().max(5);
+                }
+                if let Ok(n) = v.parse::<f32>() {
+                    return (n.abs().round() as i32).max(5);
                 }
             }
         }
@@ -8463,6 +9579,7 @@ pub fn load_battle_state(
         cam_target,
         cam_orbit_speed,
         equipped_mystech: None,
+        equipped_weapons: BTreeMap::new(),
     }
 }
 
@@ -9011,9 +10128,18 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
 
     match action {
         1 => {
-            // Melee Attack
-            let dmg = state.combatants[hero_idx].melee_dmg;
+            // Melee Attack (Milestone 30: an equipped weapon's real
+            // `damage` hp= replaces the hardcoded per-hero strike damage,
+            // the same fallback-preserving pattern as equipped MysTech).
             let hero_name = state.combatants[hero_idx].name.clone();
+            let equipped = state
+                .equipped_weapons
+                .get(&hero_name.to_ascii_uppercase())
+                .cloned();
+            let dmg = equipped
+                .as_ref()
+                .map(|(_, d)| *d)
+                .unwrap_or(state.combatants[hero_idx].melee_dmg);
             let target_pos = state.combatants[target_idx].origin;
             let dir = (target_pos - state.combatants[hero_idx].origin).normalize_or_zero();
             state.combatants[hero_idx].lunge_timer = 0.35;
@@ -9022,7 +10148,12 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
             state.combatants[target_idx].hp = (state.combatants[target_idx].hp - dmg).max(0);
             state.combatants[target_idx].hit_flash = 0.45;
             let target_name = state.combatants[target_idx].name.clone();
-            state.combat_log = format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG!");
+            state.combat_log = match &equipped {
+                Some((weapon, _)) => {
+                    format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG WITH {}!", weapon.to_ascii_uppercase())
+                }
+                None => format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG!"),
+            };
         }
         2 => {
             // MysTech: a real owned+equipped device if one is set (Milestone 24),
@@ -10412,6 +11543,254 @@ fn run_shop_demo(
                 }
             }
             _ => {}
+        })
+        .expect("event loop");
+}
+
+/// Scripted verification (`--minigame-demo [pooper|bugaboo|zong2|ox]`,
+/// Milestone 30): loads a real retail arcade `.ape` through the same
+/// `LoadApe` + cross-file `goto 50000:1` routing the walking runtime uses,
+/// ticks its think switch with scripted `keyMeaning` input (confirm to
+/// start, then directional keys), processes every engine effect through
+/// the real [`process_ape_effects`], and screenshots the evaluated
+/// image-fragment screen. Also exercises the Milestone 30 weapon
+/// `equip_item` path against a real catalog weapon before the game starts.
+#[allow(clippy::too_many_arguments)]
+fn run_minigame_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+    game_name: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let catalog = load_shop_catalog(&data_dir);
+    let audio = AudioOutput::start(false);
+    let mut inventory = PartyInventory {
+        credits: 1000,
+        ..Default::default()
+    };
+    inventory.items.insert("Old Vistin Pistol".to_string(), 1);
+    let mut runtime = ApeEffectRuntime::default();
+    let mut ape_state = anox_ape::ApeState::new();
+
+    // Weapon equip verification (real catalog damage/usable_by).
+    process_ape_effects(
+        &[anox_ape::ApeEffect::Extern(
+            "equip_item \"Old Vistin Pistol\"".to_string(),
+        )],
+        &mut runtime,
+        &scene.bsp,
+        &mut scene.doors,
+        &mut scene.trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        &data_dir,
+        None,
+        &mut ape_state,
+    );
+    let weapons = resolve_equipped_weapons(&data_dir, &catalog, &inventory);
+    let boots_weapon = weapons.get("BOOTS").cloned();
+    assert_eq!(
+        boots_weapon.as_ref().map(|(n, _)| n.as_str()),
+        Some("Old Vistin Pistol"),
+        "equipped Old Vistin Pistol should resolve for Boots"
+    );
+    assert!(
+        boots_weapon.as_ref().is_some_and(|(_, d)| *d > 0),
+        "equipped weapon should resolve a positive damage value, got {boots_weapon:?}"
+    );
+    println!("minigame-demo: equipped weapons resolved: {weapons:?}");
+
+    // Load the arcade file exactly like an APE `loadape` effect does.
+    let (key, file) = load_ape_file(&data_dir, game_name)
+        .unwrap_or_else(|| panic!("no {game_name}.ape in GAMEFLOW.dat/BATTLE.dat"));
+    runtime.loaded_apes.push((key.clone(), file));
+    let flow = anox_ape::parse_flow_id("50000:1").expect("50000:1 flow id");
+    let files = ape_file_set(None, &runtime);
+    let (mut session, effects) =
+        start_ape_dialogue_multi(&files, 0, Some(flow), &[], &mut ape_state);
+    assert!(
+        session.is_some(),
+        "loadape {game_name} + goto 50000:1 should enter its game window"
+    );
+    process_ape_effects(
+        &effects,
+        &mut runtime,
+        &scene.bsp,
+        &mut scene.doors,
+        &mut scene.trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        &data_dir,
+        None,
+        &mut ape_state,
+    );
+    println!(
+        "minigame-demo: entered {} window {} ({} evaluated images, {} xyprints, game_window={})",
+        game_name,
+        session.as_ref().unwrap().active.window_id,
+        session.as_ref().unwrap().active.images.len(),
+        session.as_ref().unwrap().active.xyprints.len(),
+        is_ape_game_window(&session.as_ref().unwrap().active),
+    );
+
+    // Fixed backdrop camera inside the loaded map (the arcade screen
+    // covers the center; the 3D scene only frames it).
+    let waypoints = pick_waypoints(&scene.bsp, 1);
+    let eye = waypoints[0] + Vec3::new(0.0, 0.0, 40.0);
+    let yaw = 0.6f32;
+    let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    let target = eye + fwd * 200.0 + Vec3::new(0.0, 0.0, 10.0);
+    let aspect = renderer.aspect();
+    let proj = Mat4::perspective_rh(72f32.to_radians(), aspect, 1.0, 8000.0);
+
+    const VIRTUAL_DT: f32 = 1.0 / 30.0;
+    let mut frame = 0u32;
+    let mut saved = false;
+    let mut virtual_mouse = (320.0f32, 240.0f32);
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent { event: WindowEvent::Resized(size), .. } = &event {
+                renderer.resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                frame += 1;
+                // Scripted input timeline: confirm to start the game,
+                // then sweep right/down/left/up so sprites move.
+                let (up, right, down, left, confirm) = match frame {
+                    0..=8 => (false, false, false, false, true),
+                    9..=20 => (false, true, false, false, false),
+                    21..=32 => (false, false, true, false, false),
+                    33..=44 => (false, false, false, true, false),
+                    _ => (true, false, false, false, false),
+                };
+                virtual_mouse.0 = 320.0 + ((frame as f32 * 3.0).sin() * 120.0);
+                ape_state.engine.gametime_ms += VIRTUAL_DT * 1000.0;
+                ape_state.engine.maptime_ms += VIRTUAL_DT * 1000.0;
+                feed_ape_engine_env(
+                    &mut ape_state,
+                    up,
+                    right,
+                    down,
+                    left,
+                    confirm,
+                    false,
+                    virtual_mouse,
+                    (0.0, 0.0),
+                    false,
+                    &inventory.active_party,
+                );
+                if let Some(sess) = session.take() {
+                    let files = ape_file_set(None, &runtime);
+                    let (next, effects) = tick_ape_dialogue_multi(&files, sess, &mut ape_state);
+                    session = next;
+                    process_ape_effects(
+                        &effects,
+                        &mut runtime,
+                        &scene.bsp,
+                        &mut scene.doors,
+                        &mut scene.trains,
+                        &mut inventory,
+                        &catalog,
+                        &audio,
+                        &data_dir,
+                        None,
+                        &mut ape_state,
+                    );
+                }
+
+                let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
+
+                // Live preview at the window size.
+                let (w, h) = renderer.size();
+                if let Some(sess) = session.as_ref() {
+                    let ui = hud.build_ape_window_ui(
+                        &data_dir,
+                        w,
+                        h,
+                        &sess.active,
+                        sess.selected_choice,
+                        &ape_state,
+                        &runtime,
+                        Some(virtual_mouse),
+                    );
+                    renderer.set_ui(&ui);
+                }
+                let view_proj = proj * view;
+                if let Err(e) = renderer.render_with_doors(view_proj, eye, Some(&visible), &d_xforms) {
+                    match e {
+                        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                            let size = window.inner_size();
+                            renderer.resize(size.width, size.height);
+                        }
+                        other => eprintln!("render error: {other}"),
+                    }
+                }
+
+                if !saved && frame >= 55 {
+                    let Some(sess) = session.as_ref() else {
+                        eprintln!("minigame-demo: dialogue closed before screenshot (frame {frame})");
+                        elwt.exit();
+                        return;
+                    };
+                    let shot_ui = hud.build_ape_window_ui(
+                        &data_dir,
+                        WIDTH,
+                        HEIGHT,
+                        &sess.active,
+                        sess.selected_choice,
+                        &ape_state,
+                        &runtime,
+                        Some(virtual_mouse),
+                    );
+                    let shot_proj =
+                        Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                    let img = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|s| (s, eye)),
+                        &d_xforms,
+                        &[],
+                        &shot_ui,
+                        shot_proj * view,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/30-minigame-{key}.png");
+                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                    println!(
+                        "minigame-demo: wrote {path} (window {}, {} images, {} drawn pics, {} controls)",
+                        sess.active.window_id,
+                        sess.active.images.len(),
+                        runtime.drawn_pics.len(),
+                        runtime.ape2d_controls.len(),
+                    );
+                    saved = true;
+                }
+                if saved || frame > 90 {
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
         })
         .expect("event loop");
 }
@@ -12355,15 +13734,23 @@ pub fn build_fatima_menu_ui(
             // which real root quest is active/done (`QuestLog`) - onto their
             // own otherwise-static catalogs.
             let suffix = if state.tab == 0 {
+                // Milestone 30: also mark the member's equipped weapon.
+                let mut s = String::new();
                 if inventory
                     .active_party
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(&entry.title))
                 {
-                    " [ACTIVE]"
-                } else {
-                    ""
+                    s.push_str(" [ACTIVE]");
                 }
+                if let Some((_, item)) = inventory
+                    .equipped_gear
+                    .iter()
+                    .find(|(m, _)| m.eq_ignore_ascii_case(&entry.title))
+                {
+                    s.push_str(&format!(" [{item}]"));
+                }
+                s
             } else if state.tab == 1 {
                 if quest_log
                     .active
@@ -12374,22 +13761,22 @@ pub fn build_fatima_menu_ui(
                         .as_deref()
                         .is_some_and(|q| q.eq_ignore_ascii_case(&entry.title))
                 {
-                    " [ACTIVE]"
+                    " [ACTIVE]".to_string()
                 } else if quest_log.completed.iter().any(|q| q == &entry.title) {
-                    " [DONE]"
+                    " [DONE]".to_string()
                 } else {
-                    ""
+                    String::new()
                 }
             } else if state.tab == 2 {
                 if inventory.equipped_mystech.as_deref() == Some(entry.title.as_str()) {
-                    " [EQUIPPED]"
+                    " [EQUIPPED]".to_string()
                 } else if inventory.items.contains_key(&entry.title) {
-                    " [OWNED]"
+                    " [OWNED]".to_string()
                 } else {
-                    ""
+                    String::new()
                 }
             } else {
-                ""
+                String::new()
             };
             let mut label = format!("{prefix}{}{suffix}", entry.title.to_ascii_uppercase());
             if label.len() > 26 {

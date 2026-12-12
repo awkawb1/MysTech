@@ -153,6 +153,7 @@ dependencies = [
  "anox-adat",
  "anox-apd",
  "anox-ape",
+ "anox-atd",
  "anox-battle",
  "anox-bsp",
  "anox-ctc",
