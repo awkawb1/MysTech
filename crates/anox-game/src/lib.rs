@@ -121,7 +121,7 @@ use anox_sound::{
     AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio,
 };
 use glam::{Mat4, Vec3};
-use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent};
+use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::EventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowBuilder};
@@ -5947,6 +5947,7 @@ pub fn run_from_args() {
     let mut menu_demo = false;
     let mut audio_demo = false;
     let mut minigame_demo = false;
+    let mut minigame_interactive: Option<String> = None;
     let mut minigame_name = "pooper".to_string();
     let mut noclip = false;
     let mut load_path: Option<String> = None;
@@ -5994,6 +5995,15 @@ pub fn run_from_args() {
                     }
                 }
             }
+            "--minigame" => {
+                // Interactive mini-game launcher (Milestone 30): loads the
+                // named retail arcade `.ape` live in the event loop.
+                minigame_interactive = Some(
+                    args.next()
+                        .unwrap_or_else(|| "pooper".to_string())
+                        .to_ascii_lowercase(),
+                );
+            }
             "--audio-demo" => audio_demo = true,
             "--noclip" => noclip = true,
             "--load" => load_path = Some(args.next().expect("--load needs a save file path")),
@@ -6039,6 +6049,7 @@ pub fn run_from_args() {
         || shop_demo
         || train_demo
         || minigame_demo
+        || minigame_interactive.is_some()
     {
         populate = true;
     }
@@ -6145,6 +6156,19 @@ pub fn run_from_args() {
     } else if minigame_demo {
         run_minigame_demo(
             scene, hud, renderer, window, event_loop, &data_dir, &out_dir, &minigame_name,
+        );
+    } else if let Some(game_name) = minigame_interactive {
+        let active_party: [String; 3] = PartyInventory::default().active_party;
+        run_walking_minigame(
+            scene,
+            hud,
+            renderer,
+            window,
+            event_loop,
+            data_dir,
+            populate,
+            active_party,
+            game_name,
         );
     } else if dialogue_demo {
         run_dialogue_demo(scene, hud, renderer, window, event_loop, &out_dir);
@@ -7757,6 +7781,9 @@ fn run_walking(
             Event::WindowEvent { event: WindowEvent::MouseInput { state: mouse_state, .. }, .. } => {
                 let mouse_pressed = mouse_state == ElementState::Pressed;
                 mouse_left_down = mouse_pressed;
+                let game_window_active = ape_dialogue
+                    .as_ref()
+                    .is_some_and(|s| is_ape_game_window(&s.active));
                 // Milestone 30: a click on a retained 2D control during
                 // dialogue activates it instead of grabbing the cursor
                 // for mouse-look (retail panels are mouse-driven).
@@ -7798,6 +7825,7 @@ fn run_walking(
                     && !control_clicked
                     && !menu_open
                     && effect_runtime.shop_session.is_none()
+                    && !game_window_active
                     && window
                         .set_cursor_grab(CursorGrabMode::Confined)
                         .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
@@ -7805,11 +7833,24 @@ fn run_walking(
                 {
                     window.set_cursor_visible(false);
                     cursor_grabbed = true;
+                } else if game_window_active && cursor_grabbed {
+                    let _ = window.set_cursor_grab(CursorGrabMode::None);
+                    window.set_cursor_visible(true);
+                    cursor_grabbed = false;
                 }
             }
             Event::WindowEvent { event: WindowEvent::CursorMoved { position, .. }, .. } => {
-                let (w, h) = renderer.as_ref().map(|r| r.size()).unwrap_or((WIDTH, HEIGHT));
-                virtual_mouse = ape_screen_to_virtual(w, h, position.x as f32, position.y as f32);
+                let game_window_active = ape_dialogue
+                    .as_ref()
+                    .is_some_and(|s| is_ape_game_window(&s.active));
+                // In grabbed FPS mode the virtual mouse is integrated from
+                // MouseMotion deltas; absolute CursorMoved positions can be
+                // erratic/unreliable under cursor grab. Use absolute position
+                // only for ungrabbed UI/game-window interaction.
+                if !cursor_grabbed || game_window_active {
+                    let (w, h) = renderer.as_ref().map(|r| r.size()).unwrap_or((WIDTH, HEIGHT));
+                    virtual_mouse = ape_screen_to_virtual(w, h, position.x as f32, position.y as f32);
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, repeat, .. }, .. },
@@ -7986,14 +8027,17 @@ fn run_walking(
                     }
                     return;
                 }
+                let game_window_active = ape_dialogue
+                    .as_ref()
+                    .is_some_and(|s| is_ape_game_window(&s.active));
                 match code {
-                    KeyCode::ArrowUp if pressed && !repeat && ape_dialogue.is_some() => {
+                    KeyCode::ArrowUp if pressed && !repeat && ape_dialogue.is_some() && !game_window_active => {
                         if let Some(session) = ape_dialogue.as_mut() {
                             session.selected_choice = session.selected_choice.saturating_sub(1);
                             last_ui_key = (None, None, None, None, (0, 0));
                         }
                     }
-                    KeyCode::ArrowDown if pressed && !repeat && ape_dialogue.is_some() => {
+                    KeyCode::ArrowDown if pressed && !repeat && ape_dialogue.is_some() && !game_window_active => {
                         if let Some(session) = ape_dialogue.as_mut() {
                             if !session.active.choices.is_empty() {
                                 session.selected_choice = (session.selected_choice + 1).min(session.active.choices.len() - 1);
@@ -8155,7 +8199,10 @@ fn run_walking(
                 }
             }
             Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
-                if cursor_grabbed && !menu_open && !effect_runtime.dialogue_camera.is_active() {
+                let game_window_active = ape_dialogue
+                    .as_ref()
+                    .is_some_and(|s| is_ape_game_window(&s.active));
+                if cursor_grabbed && !menu_open && !effect_runtime.dialogue_camera.is_active() && !game_window_active {
                     yaw -= delta.0 as f32 * MOUSE_SENS;
                     pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
                 }
@@ -8166,7 +8213,10 @@ fn run_walking(
                 let (dx, dy) = (delta.0 as f32 * k, delta.1 as f32 * k);
                 virtual_mouse_delta.0 += dx;
                 virtual_mouse_delta.1 += dy;
-                if cursor_grabbed {
+                // Grabbed FPS mode: no reliable CursorMoved, so integrate
+                // delta. Ungrabbed game window: CursorMoved provides the
+                // absolute position (avoid double-applying delta).
+                if cursor_grabbed && !game_window_active {
                     virtual_mouse.0 = (virtual_mouse.0 + dx).clamp(0.0, APE_VIRTUAL_W);
                     virtual_mouse.1 = (virtual_mouse.1 + dy).clamp(0.0, APE_VIRTUAL_H);
                 }
@@ -8334,6 +8384,14 @@ fn run_walking(
                             }
                         }
                         last_ui_key = (None, None, None, None, (0, 0));
+                    }
+                    let game_window_active = ape_dialogue
+                        .as_ref()
+                        .is_some_and(|s| is_ape_game_window(&s.active));
+                    if game_window_active && cursor_grabbed {
+                        let _ = window.set_cursor_grab(CursorGrabMode::None);
+                        window.set_cursor_visible(true);
+                        cursor_grabbed = false;
                     }
                     let dialogue_active =
                         active_dialogue.is_some() || ape_dialogue.is_some() || effect_runtime.shop_session.is_some();
@@ -11705,6 +11763,9 @@ fn run_minigame_demo(
                         None,
                         &mut ape_state,
                     );
+                    if session.is_none() {
+                        eprintln!("minigame-demo: session closed at frame {frame} ({} effects)", effects.len());
+                    }
                 }
 
                 let view = Mat4::look_at_rh(eye, target, Vec3::Z);
@@ -11744,53 +11805,289 @@ fn run_minigame_demo(
                 }
 
                 if !saved && frame >= 55 {
-                    let Some(sess) = session.as_ref() else {
+                    if let Some(sess) = session.as_ref() {
+                        let shot_ui = hud.build_ape_window_ui(
+                            &data_dir,
+                            WIDTH,
+                            HEIGHT,
+                            &sess.active,
+                            sess.selected_choice,
+                            &ape_state,
+                            &runtime,
+                            Some(virtual_mouse),
+                        );
+                        let shot_proj =
+                            Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
+                        let img = render_headless_models_with_sky_doors_particles_and_ui(
+                            &scene.map_mesh,
+                            &scene.map_textures,
+                            &scene.models,
+                            scene.skybox.as_ref().map(|s| (s, eye)),
+                            &d_xforms,
+                            &[],
+                            &shot_ui,
+                            shot_proj * view,
+                            WIDTH,
+                            HEIGHT,
+                        );
+                        let path = format!("{out_dir}/30-minigame-{key}.png");
+                        image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
+                            .unwrap_or_else(|e| panic!("writing {path}: {e}"));
+                        println!(
+                            "minigame-demo: wrote {path} (window {}, {} images, {} drawn pics, {} controls)",
+                            sess.active.window_id,
+                            sess.active.images.len(),
+                            runtime.drawn_pics.len(),
+                            runtime.ape2d_controls.len(),
+                        );
+                        saved = true;
+                    } else {
                         eprintln!("minigame-demo: dialogue closed before screenshot (frame {frame})");
                         elwt.exit();
                         return;
-                    };
-                    let shot_ui = hud.build_ape_window_ui(
+                    }
+                }
+                if saved || frame > 90 {
+                    if !saved {
+                        eprintln!("minigame-demo: exited without screenshot (frame {frame}, session_open={})", session.is_some());
+                    }
+                    elwt.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        })
+        .expect("event loop");
+}
+
+/// Interactive mini-game launcher (`--minigame <name>`, Milestone 30):
+/// loads a real retail arcade `.ape` through the same `LoadApe` + cross-file
+/// `goto 50000:1` routing the walking runtime uses, then runs it live in the
+/// event loop with real mouse/keyboard input fed through `feed_ape_engine_env`.
+#[allow(clippy::too_many_arguments)]
+fn run_walking_minigame(
+    mut scene: Scene,
+    hud: HudAssets,
+    mut renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: String,
+    _populate: bool,
+    active_party: [String; 3],
+    game_name: String,
+) {
+    let catalog = load_shop_catalog(&data_dir);
+    let audio = AudioOutput::start(false);
+    let mut inventory = PartyInventory {
+        credits: 1000,
+        active_party: active_party.clone(),
+        ..Default::default()
+    };
+    inventory.items.insert("Old Vistin Pistol".to_string(), 1);
+    let mut runtime = ApeEffectRuntime::default();
+    let mut ape_state = anox_ape::ApeState::new();
+
+    let (key, file) = load_ape_file(&data_dir, &game_name)
+        .unwrap_or_else(|| panic!("no {game_name}.ape in GAMEFLOW.dat/BATTLE.dat"));
+    runtime.loaded_apes.push((key.clone(), file));
+    let flow = anox_ape::parse_flow_id("50000:1").expect("50000:1 flow id");
+    let files = ape_file_set(None, &runtime);
+    let (mut session, effects) =
+        start_ape_dialogue_multi(&files, 0, Some(flow), &[], &mut ape_state);
+    assert!(
+        session.is_some(),
+        "loadape {game_name} + goto 50000:1 should enter its game window"
+    );
+    process_ape_effects(
+        &effects,
+        &mut runtime,
+        &scene.bsp,
+        &mut scene.doors,
+        &mut scene.trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        &data_dir,
+        None,
+        &mut ape_state,
+    );
+    println!(
+        "minigame: entered {} window {} ({} images, {} xyprints, game_window={})",
+        game_name,
+        session.as_ref().unwrap().active.window_id,
+        session.as_ref().unwrap().active.images.len(),
+        session.as_ref().unwrap().active.xyprints.len(),
+        is_ape_game_window(&session.as_ref().unwrap().active),
+    );
+    println!("minigame: controls: arrows/WASD=game input, Enter/click=confirm, Esc=quit keyMeaning, close window to exit");
+
+    let waypoints = pick_waypoints(&scene.bsp, 1);
+    let eye = waypoints[0] + Vec3::new(0.0, 0.0, 40.0);
+    let yaw = 0.6f32;
+    let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    let target = eye + fwd * 200.0 + Vec3::new(0.0, 0.0, 10.0);
+
+    let mut virtual_mouse: (f32, f32) = (APE_VIRTUAL_W * 0.5, APE_VIRTUAL_H * 0.5);
+    let mut virtual_mouse_delta: (f32, f32) = (0.0, 0.0);
+    let mut mouse_left_down = false;
+    let mut escape_held = false;
+    let mut confirm_held = false;
+    let mut keys = Keys::default();
+    let mut last_frame = Instant::now();
+    window.set_cursor_visible(true);
+
+    event_loop
+        .run(move |event, elwt| match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
+            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+                renderer.resize(size.width, size.height);
+            }
+            Event::WindowEvent { event: WindowEvent::CursorMoved { position, .. }, .. } => {
+                let (w, h) = renderer.size();
+                virtual_mouse = ape_screen_to_virtual(w, h, position.x as f32, position.y as f32);
+            }
+            Event::WindowEvent { event: WindowEvent::MouseInput { state, button: MouseButton::Left, .. }, .. } => {
+                mouse_left_down = state == ElementState::Pressed;
+                if mouse_left_down {
+                    let hit = ape2d_hit_control(&runtime, &ape_state, virtual_mouse).cloned();
+                    if let Some(control) = hit {
+                        if let (Some(var), Some(ret)) = (&control.gamevar, &control.returnvalue) {
+                            match ret.trim().parse::<f32>() {
+                                Ok(v) => ape_state.set_float(var, v),
+                                Err(_) => ape_state.set_string(var, ret),
+                            }
+                        }
+                        if let Some(flow) = control.sequence {
+                            let click_result = {
+                                let files = ape_file_set(None, &runtime);
+                                if files.is_empty() {
+                                    None
+                                } else {
+                                    sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                                    let mut click_effects = Vec::new();
+                                    let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects);
+                                    Some((next, click_effects))
+                                }
+                            };
+                            if let Some((next, click_effects)) = click_result {
+                                process_ape_effects(
+                                    &click_effects,
+                                    &mut runtime,
+                                    &scene.bsp,
+                                    &mut scene.doors,
+                                    &mut scene.trains,
+                                    &mut inventory,
+                                    &catalog,
+                                    &audio,
+                                    &data_dir,
+                                    None,
+                                    &mut ape_state,
+                                );
+                                let files = ape_file_set(None, &runtime);
+                                session = next.map(|(src, active)| multi_session(&files, 0, src, active));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
+                let (sw, _sh) = renderer.size();
+                let k = APE_VIRTUAL_W / sw.max(1) as f32;
+                virtual_mouse_delta.0 += delta.0 as f32 * k;
+                virtual_mouse_delta.1 += delta.1 as f32 * k;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, .. }, .. },
+                ..
+            } => {
+                let pressed = state == ElementState::Pressed;
+                if code == KeyCode::Escape { escape_held = pressed; }
+                if matches!(code, KeyCode::KeyE | KeyCode::Enter) { confirm_held = pressed; }
+                match code {
+                    KeyCode::KeyW | KeyCode::ArrowUp => keys.forward = pressed,
+                    KeyCode::KeyS | KeyCode::ArrowDown => keys.back = pressed,
+                    KeyCode::KeyA | KeyCode::ArrowLeft => keys.left = pressed,
+                    KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
+                    KeyCode::Space => {}
+                    KeyCode::F9 if pressed => {
+                        let mut m = audio.mixer().lock().unwrap();
+                        m.muted = !m.muted;
+                        println!("audio: muted={}", m.muted);
+                    }
+                    _ => {}
+                }
+            }
+            Event::AboutToWait => {
+                let now = Instant::now();
+                let dt = (now - last_frame).as_secs_f32().min(0.1);
+                last_frame = now;
+                ape_state.engine.gametime_ms += dt * 1000.0;
+                ape_state.engine.maptime_ms += dt * 1000.0;
+                sync_ape_state_from_inventory(&inventory, &mut ape_state);
+                feed_ape_engine_env(
+                    &mut ape_state,
+                    keys.forward,
+                    keys.right,
+                    keys.back,
+                    keys.left,
+                    confirm_held,
+                    escape_held,
+                    virtual_mouse,
+                    virtual_mouse_delta,
+                    mouse_left_down,
+                    &inventory.active_party,
+                );
+                virtual_mouse_delta = (0.0, 0.0);
+
+                if let Some(sess) = session.take() {
+                    let files = ape_file_set(None, &runtime);
+                    let (next, effects) = tick_ape_dialogue_multi(&files, sess, &mut ape_state);
+                    session = next;
+                    process_ape_effects(
+                        &effects,
+                        &mut runtime,
+                        &scene.bsp,
+                        &mut scene.doors,
+                        &mut scene.trains,
+                        &mut inventory,
+                        &catalog,
+                        &audio,
                         &data_dir,
-                        WIDTH,
-                        HEIGHT,
+                        None,
+                        &mut ape_state,
+                    );
+                }
+
+                let (w, h) = renderer.size();
+                let proj = Mat4::perspective_rh(72f32.to_radians(), w as f32 / h.max(1) as f32, 1.0, 8000.0);
+                let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+                let d_xforms = door_transforms(&scene.doors);
+                let visible = visible_faces_for(
+                    &scene.bsp,
+                    scene.pvs.as_ref(),
+                    &scene.face_clusters,
+                    &scene.all_face_indices,
+                    eye,
+                );
+                if let Some(sess) = session.as_ref() {
+                    let ui = hud.build_ape_window_ui(
+                        &data_dir,
+                        w,
+                        h,
                         &sess.active,
                         sess.selected_choice,
                         &ape_state,
                         &runtime,
                         Some(virtual_mouse),
                     );
-                    let shot_proj =
-                        Mat4::perspective_rh(72f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0);
-                    let img = render_headless_models_with_sky_doors_particles_and_ui(
-                        &scene.map_mesh,
-                        &scene.map_textures,
-                        &scene.models,
-                        scene.skybox.as_ref().map(|s| (s, eye)),
-                        &d_xforms,
-                        &[],
-                        &shot_ui,
-                        shot_proj * view,
-                        WIDTH,
-                        HEIGHT,
-                    );
-                    let path = format!("{out_dir}/30-minigame-{key}.png");
-                    image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
-                        .unwrap_or_else(|e| panic!("writing {path}: {e}"));
-                    println!(
-                        "minigame-demo: wrote {path} (window {}, {} images, {} drawn pics, {} controls)",
-                        sess.active.window_id,
-                        sess.active.images.len(),
-                        runtime.drawn_pics.len(),
-                        runtime.ape2d_controls.len(),
-                    );
-                    saved = true;
-                }
-                if saved || frame > 90 {
-                    elwt.exit();
+                    renderer.set_ui(&ui);
                 } else {
-                    window.request_redraw();
+                    renderer.set_ui(&[]);
                 }
+                let _ = renderer.render_with_doors(proj * view, eye, Some(&visible), &d_xforms);
+                window.request_redraw();
             }
+            _ => {}
         })
         .expect("event loop");
 }
