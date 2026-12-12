@@ -1132,21 +1132,44 @@ entries once they're no longer relevant.
   `remove_money` do - survey confirmed 0 of 207 executed
   `addnew_to_inventory` commands use `@var` indirection, so this is
    theoretical only). Legacy Miles/DirectMusic `playmusicseg`/
-   `loadmusicseg`/`stopmusicseg`/`setmusicdir` calls now play through the
-   best matching loose GOG `MUSIC/MP3` track. Full retail inspection found
-   four distinct segment names across the 175 APE files, but no `.sgt`,
-   `.sty`, `.dls`, `.mid`, `.xmi`, or `.mss` payloads in any `.dat` archive
-   or loose `anoxdata/` file. The bridge maps segment stems/directories to
-   GOG pre-rendered tracks (`Bricks Jazzy 1.0` -> `BricksJazzyFinal`,
-   `Bricks Combat 2.0` -> `bricks_combat_2_0`, `SS Normal 2.0` ->
-   `SSNormal3NOVoices`, `SS NormalUG 2.0` -> `SSUnderGroundNormal`); these
-   filename matches are compatibility choices, not verified audio-equivalent
-   replacements. Native DirectMusic pattern/tempo variation and DLS
-   instrument synthesis remain unsupported. The APE corpus uses `999` as
-   the second `playmusicseg` argument at every observed call site; the
-   compatibility path interprets it as a finite total-play count, a
-   reimplementation choice because the parameter's retail semantics are
-   undocumented here. Remaining deferred effects are console cvar/bind
+   `loadmusicseg`/`stopmusicseg`/`setmusicdir` calls now resolve natively
+   first: `anox_sound::dmusic` parses real `.sgt`/`.sty`/`.dls` files
+   (Microsoft `dmusicf.h` layouts, cross-checked against Wine's
+   `dmime`/`dmusic` loaders) and `dmusic_render` expands sequence tracks
+   and style patterns (groove/embellishment selection, chord/scale music-
+   value transposition, tempo map at 768 PPQ with Wine's 120 BPM default)
+   into an `AudioClip` with the segment's loop region, synthesized from
+   DLS regions (pitch, wsmp loops, constant-connection ADSR) with a GM
+   oscillator fallback. `anox-game`'s `resolve_music_segment` tries that
+   native render first (pooling sibling `.sty`/`.dls` from the segment
+   dir and `setmusicdir` tree) and falls back to the MP3 bridge below.
+   Full retail inspection found exactly **10 `.sgt` mentions** across the
+   175 APE files (byte-surveyed): 4 `playmusicseg` sites (always repeat
+   arg `999`), 2 `loadmusicseg`, 2 `stopmusicseg` (which take a segment
+   argument retail-side), 2 `setmusicdir` (`music/SenderStation` in
+   `scommons.ape`, `"Music/Bricks"` in `routubes10.ape`). Six distinct
+   segment names occur (the 4 played/loaded plus `SEG Bricks Scary 3.0`
+   and `SEG SS NormalUG 1.0`, which are only ever stopped), but no `.sgt`,
+   `.sty`, `.dls`, `.mid`, `.xmi`, or `.mss` payloads exist in any `.dat`
+   archive or loose `anoxdata/` file, so the native path is validated
+   against synthetic spec-built fixtures (`anox-sound` `dmusic_test.rs`,
+   `anox-game` `dmusic_game_test.rs`), not retail files — there is no
+   milestone screenshot for the same reason. The MP3 bridge maps segment
+   stems/directories to GOG pre-rendered tracks (`Bricks Jazzy 1.0` ->
+   `BricksJazzyFinal`, `Bricks Combat 2.0` -> `bricks_combat_2_0`,
+   `SS Normal 2.0` -> `SSNormal3NOVoices`, `SS NormalUG 2.0` ->
+   `SSUnderGroundNormal`); these filename matches are compatibility
+   choices, not verified audio-equivalent replacements. Not rendered by
+   the native path (parsed and retained in the model): segment-trigger
+   motif expansion, style markers/resolutions/anticipations, SysEx,
+   lyrics/scripts/wave tracks, chordmap-file transposition (chord tracks
+   inside the segment are used), velocity/key-scaled and LFO/filter DLS
+   articulations, and reference file-name matching for DLS pools (bank/
+   patch pool search is used). The APE corpus uses `999` as
+   the second `playmusicseg` argument at every observed call site; both
+   playback paths interpret it as a finite total-play count (loop-region
+   passes natively), a reimplementation choice because the parameter's
+   retail semantics are undocumented here. Remaining deferred effects are console cvar/bind
    chatter (`bind`, `gl_fog`, `fov`, ...). Mini-game 2D control rendering and
    per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
   below); train player-carrying was resolved in a later follow-up (see
