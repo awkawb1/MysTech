@@ -598,67 +598,106 @@ entries once they're no longer relevant.
   still be capturing the wrong moment - the frame budget itself needs
   checking, not just whether the renderer errored.
 - **`zong2`'s stuck "[ESC] To Exit" screen was never an `assign`-verb gap -
-  it was a real `anox-ape` `Gosub` interpreter bug, SOLVED**: the "leading
-  hypothesis" written here right after Milestone 30 (that `zong2`'s visuals
-  were gated behind the still-unimplemented `assign` verb) was checked
-  directly and was wrong - `assign`/`deassign` never appear anywhere in
-  `zong2.ape` at all (confirmed by walking every `Extern` node's command
-  text across all its compiled switches); `assign` only showed up in
-  `pooper`'s/`ox`'s `ignored_counts` logs, which are unrelated files.
-  Dumping window `500000001`'s real `think_switch` (`500000003`) by hand
-  found the actual cause: its very first check (`If ZZ_READ_HELP == 0`)
-  runs `Gosub "50000:28"` (a help/instructions screen) then unconditionally
-  sets `ZZ_Pause = 1`, and the switch's draw path is gated behind
-  `ZZ_Pause <= 0` - so the drawing stops as designed, *pending the help
-  screen's own dismissal setting `ZZ_Pause` back to 0* (`switch 500000029`,
-  the window's `finish_switch`, does exactly that). The real bug: `50000:28`
-  (`500000028`) is a `#window` id, not a `#switch` id, but `anox-ape`'s
-  `SwitchCmdType::Gosub` handler unconditionally called
-  `self.exec_switch_inner(id, ...)` - which silently does nothing when `id`
-  has no matching switch (`self.switch(current_switch)` returns `None`, the
-  function just returns) - so the "show the help screen" call was a no-op,
-  `ZZ_Pause` latched at 1 forever, and the think switch's own existing
-  `"[ESC] To Exit"`/`"[ESC] To Quit"` xyprints (gated on `ZZ_Pause`) are what
-  rendered - a real, legitimate retail fragment, just the wrong one, which
-  is why the screen "looked static" rather than obviously broken. Surveyed
-  the **full retail corpus** before fixing (not just zong2): `Gosub` targets
+  it was a real `anox-ape` `Gosub` interpreter bug, and reaching actual live
+  Zong gameplay needed a second, deeper fix plus a window call/return stack
+  in `anox-game` - all now SOLVED**. The "leading hypothesis" written here
+  right after Milestone 30 (that `zong2`'s visuals were gated behind the
+  still-unimplemented `assign` verb) was checked directly and was wrong -
+  `assign`/`deassign` never appear anywhere in `zong2.ape` at all (confirmed
+  by walking every `Extern` node's command text across all its compiled
+  switches); `assign` only showed up in `pooper`'s/`ox`'s `ignored_counts`
+  logs, which are unrelated files. Dumping window `500000001`'s real
+  `think_switch` (`500000003`) by hand found the actual cause: its very
+  first check (`If ZZ_READ_HELP == 0`) runs `Gosub "50000:28"` (a
+  help/instructions screen) then sets `ZZ_READ_HELP = 1` and
+  `ZZ_Pause = 1` as its own sibling statements, and the switch's draw path
+  is gated behind `ZZ_Pause <= 0` - so drawing stops as designed, *pending
+  the help screen's own dismissal setting `ZZ_Pause` back to 0* (`switch
+  500000029`, the window's `finish_switch`, does exactly that). `50000:28`
+  (`500000028`) is a `#window` id, not a `#switch` id. Surveyed the **full
+  retail corpus** before fixing anything (not just zong2): `Gosub` targets
   that resolve to a window id with **no** same-id switch occur **170 times
-  across 41 real `.ape` files** (zong2 is 2 of them) - e.g. `whacks.ape`
-  alone has 33 - confirming this is a broadly-applicable interpreter gap,
-  not a zong2-specific one. Fixed in `anox-ape::exec_node`'s `Gosub` arm:
-  when no switch exists at the target id, `return ControlFlow::Goto(id)`
-  immediately instead of calling `exec_switch_inner` - this reuses
-  `exec_switch_inner`'s own existing top-level `Goto` dispatch (window id ->
-  `out.next_window`, neither -> `out.goto_target`, already correct and
-  tested), so the fix is one `if`/early-return, not new window/switch
-  resolution logic. Re-running the full `anox-ape` validator against all
-  175 retail files showed byte-identical counts before/after (parsing is
-  untouched; only execution-time `Gosub` dispatch changed), all 18
-  `anox-ape` + 17 `anox-game` tests still pass, and live-rendering
-  `--minigame-demo zong2` now genuinely reaches window `500000028` -
-  Zong's real "WELCOME TO ZONG / Zong Ver1.1 / [objective text] / Click to
-  Start" instructions screen, previously 100% unreachable
-  (`screenshots/30-minigame-zong2.png`).
-- **Still open after the `Gosub` fix: no window call/return stack, so
-  dismissing a `Gosub`-displayed window currently ends the whole dialogue
-  session instead of resuming the window that called `Gosub`** -
-  `ApeDialogueSession` (`anox-game`) holds exactly one `active` window with
-  no "window that pushed this one" field, so when window `500000028`'s
-  "Click to Start" is dismissed (running its `finish_switch` `500000029`,
-  which is what actually sets `ZZ_Pause` back to `0`), `advance_window`
-  returns `closed=true` (its own `goto` is `None`) and the session simply
-  ends rather than returning to window `500000001` to resume the
-  now-unpaused draw loop. Separately, neither `run_minigame_demo` nor the
-  interactive `run_walking_minigame` launcher currently has a generic
-  "confirm/click anywhere advances a plain click-to-continue window"
-  input path at all (`run_walking_minigame`'s only click handling is
-  hit-testing a registered `CreateAPE2DControl`, which window `500000028`
-  has none of) - this is a separate, smaller gap from the stack question
-  and likely affects other `#window`s with 0 choices across the corpus too,
-  not just arcade files. Neither is fixed yet; both are legitimate next
-  steps for actually playing Zong end-to-end, not guessed at - traced by
-  direct inspection of `ApeDialogueSession`/`advance_window`/
-  `run_walking_minigame`'s click handler, same as the `Gosub` bug above.
+  across 41 real `.ape` files** (zong2 is 2 of them, `whacks.ape` alone has
+  33) - confirming this is a broadly-applicable interpreter gap, not a
+  zong2-specific one.
+
+  **First fix attempt (incomplete)**: made `SwitchCmdType::Gosub` return
+  `ControlFlow::Goto(id)` immediately for a window-only target instead of
+  calling `exec_switch_inner` (which silently no-ops on a non-switch id).
+  This made the full corpus validator and all existing tests pass, and did
+  get the live demo to reach window `500000028` for the first time ever -
+  but live-rendering it still showed the *same* static `"[ESC] To
+  Exit"`/`"[ESC] To Quit"` text forever, and `ZZ_READ_HELP` never actually
+  became `1` no matter how many ticks ran. Root cause, found by hand-tracing
+  per-frame gamevar state rather than assumed: `Gosub` must be a genuine
+  **non-blocking subroutine call** - the calling switch's remaining sibling
+  statements (`Set ZZ_READ_HELP = 1`, `Set ZZ_Pause = 1`) are meant to keep
+  running in the *same tick*, not be skipped. `return ControlFlow::Goto(id)`
+  aborts the rest of the switch exactly like a real `Goto` would, which is
+  wrong for `Gosub` - every tick re-entered the same unconditional branch
+  forever, with the two `Set`s never reached.
+
+  **Second fix**: changed the window-only `Gosub` arm to record the pending
+  transition directly on `out` (`out.next_window`/`out.goto_target` +
+  `out.via_gosub = true`) and evaluate to `ControlFlow::Continue` so the
+  node-tree walk advances to the sibling `Set`s, finalizing the transition
+  only once the switch naturally finishes (last-write-wins against any
+  later real `Goto`, which explicitly resets `via_gosub = false` so a
+  genuine abort-style transition can never inherit a stale pending-gosub
+  flag). This introduced one more real bug worth recording: the first
+  attempt at this literally wrote `return ControlFlow::Continue;` inside
+  the match arm - a plain Rust `return` exits the **whole `exec_node`
+  function**, not just "evaluate this arm to `Continue`", so it still
+  silently skipped the sibling statements exactly like the original bug,
+  just via a different mechanism. Fixed by making it a tail expression
+  (`ControlFlow::Continue`, no `return`) so the surrounding `exec_node`
+  loop's own dispatcher actually advances to `n.next`. A reminder that
+  `return` inside a `match` arm that's being used as an expression is a
+  real foot-gun in Rust - it does not mean "this is the arm's value."
+
+  **Window call/return stack (`anox-game`)**: even with `Gosub` behaving
+  correctly, dismissing the help window still ended the whole session
+  instead of resuming the arcade window that called it - `ApeDialogueSession`
+  held exactly one `active` window with no memory of "what called this."
+  Added `ApeDialogueSession::return_stack: Vec<(source, window_id)>` plus
+  `anox_ape::ApeExecResult::via_gosub` / `ActiveWindow::next_window_via_gosub`
+  (mirroring the interpreter's own flag) so `anox-game`'s `enter_window_multi`/
+  `tick_ape_dialogue_multi`/`advance_ape_dialogue_multi` push a frame
+  whenever a transition is gosub-originated, and a new `resume_return_window`
+  helper pops it and calls `refresh_window` (not `enter_window` - deliberately
+  skips re-running `start_switch`/`set_vars`, so resuming doesn't re-trigger
+  one-time setup) whenever a window closes with nowhere else to go.
+
+  **Generic click/confirm-to-continue**: separately, neither
+  `run_minigame_demo` nor the interactive `run_walking_minigame` launcher had
+  any way to dismiss a plain window with 0 choices and no registered
+  `CreateAPE2DControl` (`run_walking_minigame`'s only click handling was
+  hit-testing a 2D control, which the help window has none of) - added an
+  edge-triggered confirm-key handler (interactive) and an equivalent
+  per-tick check (scripted demo) that calls `advance_ape_dialogue_multi`
+  whenever the active window is non-empty-choices-free and NOT an arcade
+  `is_ape_game_window` (so it never fires on a live 2D-control game screen
+  by accident).
+
+  **Verification**: the full `anox-ape` corpus validator (175 files) and the
+  deeper `validate_ape_dialogue` Tours-to-Bricksd retail quest flow (a
+  completely different, non-arcade dialogue path) both still pass
+  byte-identical, confirming none of this broke ordinary NPC dialogue. All
+  18 `anox-ape` + 17 `anox-game` tests pass. Live-rendering
+  `--minigame-demo zong2` now plays a genuine real round: it passes the
+  help screen, returns to window `500000001`, scores points
+  (`"ZZBX = 233 for 0"`, `"ZZ Wintimer is set!"` echoes), and ends the round
+  on a real win condition at frame 41 - caught via a new `last_live`
+  fallback in the scripted demo (screenshotting the most recent live frame
+  when the session closes earlier than the usual fixed frame count, since
+  some real rounds finish well before that). Final screenshot shows real
+  live score tracking, `"Boots: [2]"` vs `"Wibble: [0]"`
+  (`screenshots/30-minigame-zong2.png`) - a real win, not a placeholder.
+  The ball/paddle sprites themselves still don't render (zong2's gameplay
+  draws via `DrawPic`, gated behind some further condition - likely needing
+  genuine analog mouse-Y motion the scripted/synthetic input doesn't
+  provide - not yet traced further; a real, separate, narrower gap, not
+  silently claimed solved).
 
 ## Environment quirks
 
