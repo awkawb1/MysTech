@@ -67,6 +67,7 @@ See `AGENTS.md` for architecture/conventions and `MEMORY.md` for detailed workin
 
 ---
 
+- [x] **Milestone 31 (`screenshots/31-hexcore-ready.png`, `screenshots/31-hexcore-crafted.png`)** — Implemented the first playable Hex Core MysTech crafting flow in `anox-game`: retail APE `getbug <name> <count>` grants update persistent inventory and APE inventory queries; `ELEMENTOR_ACTIVE` gates crafting; the Fatima MysTech tab lists all 13 real Elementor Hosts and 40 device recipes, showing exact `Function1a` function beetles and `HexNode*` requirements from `OBJECTS.dat`. Selecting an owned host and pressing `[C]` consumes the exact recipe ingredients, preserves the reusable host, adds the real `#mystech` device to inventory, and lets the existing `[ENTER]` equip / battle cast path use it. The selected host persists through save/load. Validated against retail `OBJECTS.dat`/`GAMEFLOW.dat` via `examples/validate_mystech_crafting.rs` (13 hosts, 40 recipes, 128 node requirements, all beetles resolve, 7 real APE `getbug` call sites) and `--hexcore-demo`, which crafts/equips real `FreezeCubist` from CyanBeetle ×1, GreenBeetle ×7, and WhiteBeetle ×1, then confirms its existing Freeze/tier-3 battle profile. Arbitrary custom combinations, multi-function host loadouts, and CobaltCrawler effects remain outside this first recipe-based slice.
 
 ## Near-Term Goals (Next Up)
 
@@ -98,3 +99,4 @@ Inventory from full `anoxdata/` corpus (18,645 entries across 10 archives — al
   - [x] Auto-triggered Cinemachronox intro cutscenes on real map entry, not just an explicit `--cine` script name (Milestone 25)
   - [x] Active-party swapping across all 7 real party members (Milestone 26)
   - [x] Apply dialogue quest state from actual APE flow/condition execution rather than a map-order or battle-win approximation
+  - [x] Hex Core MysTech crafting from real Elementor Host and beetle recipes (Milestone 31)

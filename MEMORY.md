@@ -573,8 +573,9 @@ entries once they're no longer relevant.
   global tuning config objects referencing map-progression names like
   `"routubes1_second"`/`"onegate"`) are a *different*, deeper crafting
   system (assembling a device by filling hex-shaped slots with colored
-  "beetle" items). That system's **data** is now decoded in `anox-gdb`
-  (crafting gameplay/UI still not simulated in `anox-game`): hosts via
+  "beetle" items). Its **data** is decoded in `anox-gdb`, and a canonical
+  recipe-based crafting slice is now playable in `anox-game` (Milestone 31):
+  hosts via
   `GdbObject::mystech_host` (desc `(a-b-c)` tuple = `Function{g}{a,b,c}`
   group sizes for all 13, every slot `"open"`, all buy 500/sell 240);
   device requirements via `hex_nodes()` (128 `HexNode<Color> =
@@ -592,6 +593,28 @@ entries once they're no longer relevant.
   `buy_value=500` collides with tier-1 attack devices) - always check
   `mystech_element` is also `Some` before trusting a `buy_value` match,
   documented directly on `mystech_tier`.
+- **Milestone 31 Hex Core crafting**: the Fatima MysTech tab now loads all
+  13 retail `get_host` definitions and 40 one-function attack-device recipes
+  directly from `OBJECTS.dat`. A recipe uses one `Function1a` leading beetle
+  plus every explicit `HexNode<Color>` beetle/count requirement; crafting is
+  gated on the live `ELEMENTOR_ACTIVE` APE gamevar and one owned host with an
+  open function slot, consumes ingredients atomically, leaves the reusable
+  host in inventory, and adds the named retail `#mystech` device so the
+  existing equip/battle path can use it. Press `[ENTER]` on an owned host to
+  select it, `[C]` on a recipe to craft, and `[ENTER]` on an owned device to
+  equip. The selected host and all beetle/device counts persist through the
+  existing save format. APE `getbug <name> <count>` now awards inventory
+  beetles and immediately syncs `ApeState`; the retail Hephaestus tutorial
+  sets the unlock flag and grants the starter host/Cyan/White beetles.
+  `examples/validate_mystech_crafting.rs` checks the full retail data
+  (13 hosts, 40 recipes, 128 node requirements, all required beetles resolve
+  to `#object type=bug`, and 7 real APE `getbug` call sites). `--hexcore-demo`
+  crafts `FreezeCubist` from its real CyanBeetle ×1, GreenBeetle ×7,
+  WhiteBeetle ×1 recipe, equips it, and verifies its existing Freeze/tier-3
+  battle stats with screenshots 31. This is intentionally a *named-recipe*
+  first slice: freeform combinations, simultaneous multi-function host
+  loadouts, CobaltCrawler area targeting/Hecatomb, and Lifeflower petal
+  leveling are not simulated yet.
 - **No retail field gives a mystech device's energy cost or in-battle
   damage number directly** - `EquippedMystech::energy_cost`/`damage` are
   reimplementation formulas (`10 * tier`, `buy_value / 10`) chosen only to

@@ -8,18 +8,19 @@ use anox_ape::{
 use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
-    changelevel_volumes, classify_ape_effects, drop_to_floor, fire_train, load_game, load_map_npcs,
-    parse_doors, party_member_spec, pick_waypoints, process_ape_effects, resolve_battlestart_bed,
-    resolve_music_segment_clip, save_game, shop_buy_selected, shop_rows, shop_sell_selected,
-    solid_submodels,
-    split_ape_command, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
-    standing_on_train, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    changelevel_volumes, classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game,
+    load_map_npcs, parse_doors, party_member_spec, pick_waypoints, process_ape_effects,
+    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
+    shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
+    standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
+    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
-    ApeEffectRuntime, ApeEngineAction, BattleCombatant, DrawnPic, LootRng, PartyInventory, QuestLog, resolve_equipped_weapons,
-    SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
-    WALK_SPEED,
+    ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
+    ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
+    MystechIngredient, MystechRecipe, PartyInventory, QuestLog, SaveGame, ShopCatalogItem,
+    ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
 };
-use anox_gdb::DropEntry;
+use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
 use glam::Vec3;
 
@@ -75,6 +76,8 @@ fn battle_rewards_and_save_load_round_trip() {
     let mut inv = PartyInventory::default();
     swap_in_party_member(&mut inv, "RHO");
     inv.equipped_mystech = Some("FreezeCubist".to_string());
+    inv.items.insert("Elementor Host".to_string(), 1);
+    inv.active_elementor_host = Some("Elementor Host".to_string());
 
     let enemies = vec![BattleCombatant {
         name: "Gorian Drug Runner".to_string(),
@@ -158,6 +161,10 @@ fn battle_rewards_and_save_load_round_trip() {
     assert!((loaded.pitch - save.pitch).abs() < 1e-4);
     assert!(loaded.populate);
     assert_eq!(loaded.inventory, inv);
+    assert_eq!(
+        loaded.inventory.active_elementor_host.as_deref(),
+        Some("Elementor Host")
+    );
     assert_eq!(loaded.quest_log, quest_log);
     assert_eq!(loaded.ape_state.get_float("inv_sock"), 1.0);
     assert_eq!(loaded.ape_state.get_string("sock_desc"), "Stinky Sock");
@@ -601,7 +608,12 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
     let waypoints = pick_waypoints(&bsp, 1);
     let solids = solid_submodels(&bsp);
     let doors = parse_doors(&bsp);
-    let grounded_eye = drop_to_floor(&bsp, &solids, &doors, waypoints[0] + Vec3::new(0.0, 0.0, 40.0));
+    let grounded_eye = drop_to_floor(
+        &bsp,
+        &solids,
+        &doors,
+        waypoints[0] + Vec3::new(0.0, 0.0, 40.0),
+    );
     // Above the map's own world bounds (not just "500 units up", which can
     // still land inside a room on a floor above in a multi-story map like
     // zordos.bsp) - guaranteed clear of all real geometry.
@@ -622,8 +634,14 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
         rest_mins: Vec3::ZERO,
         speed: 100.0,
         stops: vec![
-            TrainStop { name: None, delta: Vec3::ZERO },
-            TrainStop { name: Some("up".to_string()), delta: Vec3::new(0.0, 0.0, 50.0) },
+            TrainStop {
+                name: None,
+                delta: Vec3::ZERO,
+            },
+            TrainStop {
+                name: Some("up".to_string()),
+                delta: Vec3::new(0.0, 0.0, 50.0),
+            },
         ],
         current_stop: 0,
         dest_stop: 0,
@@ -736,7 +754,11 @@ fn milestone29_classifies_camera_party_and_musicseg_verbs() {
         var: "@partysize".to_string()
     }));
     assert!(actions.contains(&ApeEngineAction::GetPartyOrder {
-        vars: vec!["@one$".to_string(), "@two$".to_string(), "@three$".to_string()]
+        vars: vec![
+            "@one$".to_string(),
+            "@two$".to_string(),
+            "@three$".to_string()
+        ]
     }));
     assert!(actions.contains(&ApeEngineAction::PlayMusicSeg {
         segment: "SEG Bricks Jazzy 1.0.sgt".to_string(),
@@ -817,12 +839,25 @@ fn milestone29_process_executes_party_camera_and_queries() {
     // Query writebacks landed in ApeState.
     assert_eq!(state.get_float("partysize"), 3.0);
     assert_eq!(state.get_string("one"), "boots");
-    assert_eq!(inventory.party_positions.get(&1), Some(&Vec3::new(100.0, 200.0, 300.0)));
-    // Dialogue camera state.
-    assert_eq!(runtime.dialogue_camera.from_point, Some(Vec3::new(1.0, 2.0, 3.0)));
-    assert_eq!(runtime.dialogue_camera.to_point, Some(Vec3::new(4.0, 5.0, 6.0)));
     assert_eq!(
-        runtime.dialogue_camera.vars.get("cam_movespeed").map(|s| s.as_str()),
+        inventory.party_positions.get(&1),
+        Some(&Vec3::new(100.0, 200.0, 300.0))
+    );
+    // Dialogue camera state.
+    assert_eq!(
+        runtime.dialogue_camera.from_point,
+        Some(Vec3::new(1.0, 2.0, 3.0))
+    );
+    assert_eq!(
+        runtime.dialogue_camera.to_point,
+        Some(Vec3::new(4.0, 5.0, 6.0))
+    );
+    assert_eq!(
+        runtime
+            .dialogue_camera
+            .vars
+            .get("cam_movespeed")
+            .map(|s| s.as_str()),
         Some("200")
     );
     let (eye, look) = runtime
@@ -919,7 +954,10 @@ fn legacy_musicseg_commands_load_play_and_stop_gog_music_replacements() {
 
     assert_eq!(runtime.music_dir.as_deref(), Some("Music/Bricks"));
     assert_eq!(
-        runtime.loaded_music_segment.as_ref().map(|(name, _)| name.as_str()),
+        runtime
+            .loaded_music_segment
+            .as_ref()
+            .map(|(name, _)| name.as_str()),
         Some("SEG Bricks Combat 2.0.sgt")
     );
     assert_eq!(
@@ -1083,7 +1121,11 @@ fn milestone29_multi_file_routing_enters_loaded_window() {
     let session = session.expect("cross-file goto should enter the loaded window");
     assert_eq!(session.source, "pooper");
     assert_eq!(session.active.window_id, 500_000_001);
-    assert!(session.active.text.contains("Pooper!"), "text={:?}", session.active.text);
+    assert!(
+        session.active.text.contains("Pooper!"),
+        "text={:?}",
+        session.active.text
+    );
 
     // Direct entry into the loaded window also resolves.
     let (session, _) = start_ape_dialogue_multi(&files, 0, Some(500_000_001), &[], &mut state);
@@ -1095,13 +1137,15 @@ fn milestone29_multi_file_routing_enters_loaded_window() {
 fn milestone29_save_round_trips_multi_party_state() {
     let mut inv = PartyInventory::default();
     inv.parties.insert(1, vec!["PAL".to_string()]);
-    inv.parties.insert(
-        0,
-        vec!["BOOTS".to_string(), "PAL".to_string()],
-    );
+    inv.parties
+        .insert(0, vec!["BOOTS".to_string(), "PAL".to_string()]);
     inv.active_party_id = 1;
     inv.operating_party_id = 1;
-    inv.active_party = ["PAL".to_string(), "BOOTS".to_string(), "STILETTO".to_string()];
+    inv.active_party = [
+        "PAL".to_string(),
+        "BOOTS".to_string(),
+        "STILETTO".to_string(),
+    ];
     inv.party_positions
         .insert(1, Vec3::new(100.0, 200.0, 300.0));
 
@@ -1150,8 +1194,17 @@ fn milestone30_classifies_and_processes_2d_controls_and_pics() {
         ApeEffect::Extern("APE_ARCADE_RegisterGame \"Pooper\" pooper 50000:1 \"Collect the jewels\" \"graphics/apegames/apegame_default.tga\"".to_string()),
     ];
     process_ape_effects(
-        &effects, &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
-        &catalog, &audio, ".", None, &mut state,
+        &effects,
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
     );
 
     assert_eq!(runtime.ape2d_controls.len(), 2);
@@ -1165,15 +1218,25 @@ fn milestone30_classifies_and_processes_2d_controls_and_pics() {
     assert!(fuse.sequence.is_some());
     let exitbutt = &runtime.ape2d_controls[1];
     assert!(exitbutt.dimflag, "ModifyAPE2DControl dimflag applied");
-    assert_eq!(exitbutt.normal.as_deref(), Some("/gameflow/levant/levant_quitbutton.tga"));
+    assert_eq!(
+        exitbutt.normal.as_deref(),
+        Some("/gameflow/levant/levant_quitbutton.tga")
+    );
 
     assert_eq!(
         runtime.drawn_pics,
-        vec![DrawnPic { path: "/gameflow/biggun/go.tga".to_string(), x: 272.0, y: 450.0 }]
+        vec![DrawnPic {
+            path: "/gameflow/biggun/go.tga".to_string(),
+            x: 272.0,
+            y: 450.0
+        }]
     );
     assert_eq!(runtime.drawn_rects.len(), 1);
     assert_eq!(runtime.drawn_rects[0].w, 30.0);
-    assert_eq!(runtime.ape2d_cursor, Some(vec!["invisiblecursor.pcx".to_string()]));
+    assert_eq!(
+        runtime.ape2d_cursor,
+        Some(vec!["invisiblecursor.pcx".to_string()])
+    );
     assert_eq!(runtime.arcade_games.len(), 1);
     assert_eq!(runtime.arcade_games[0].file, "pooper");
     assert_eq!(runtime.arcade_games[0].title, "Pooper");
@@ -1181,19 +1244,41 @@ fn milestone30_classifies_and_processes_2d_controls_and_pics() {
     // Removal and transient-draw clearing on the next batch.
     process_ape_effects(
         &[ApeEffect::Extern("RemoveAPE2DControl fuse1".to_string())],
-        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
-        &catalog, &audio, ".", None, &mut state,
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
     );
     assert_eq!(runtime.ape2d_controls.len(), 1);
-    assert!(runtime.drawn_pics.is_empty(), "immediate draws cleared per batch");
+    assert!(
+        runtime.drawn_pics.is_empty(),
+        "immediate draws cleared per batch"
+    );
     assert!(runtime.drawn_rects.is_empty());
 
     process_ape_effects(
         &[ApeEffect::Extern("RemoveAPE2DControl".to_string())],
-        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
-        &catalog, &audio, ".", None, &mut state,
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
     );
-    assert!(runtime.ape2d_controls.is_empty(), "bare RemoveAPE2DControl clears all");
+    assert!(
+        runtime.ape2d_controls.is_empty(),
+        "bare RemoveAPE2DControl clears all"
+    );
 }
 
 #[test]
@@ -1228,9 +1313,19 @@ fn milestone30_equip_item_records_per_member_weapon_and_persists() {
     let mut inventory = PartyInventory::default();
     inventory.items.insert("Old Vistin Pistol".to_string(), 1);
     process_ape_effects(
-        &[ApeEffect::Extern("equip_item \"Old Vistin Pistol\"".to_string())],
-        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
-        &catalog, &audio, ".", None, &mut state,
+        &[ApeEffect::Extern(
+            "equip_item \"Old Vistin Pistol\"".to_string(),
+        )],
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
     );
     assert_eq!(
         inventory.equipped_gear.get("BOOTS"),
@@ -1238,14 +1333,27 @@ fn milestone30_equip_item_records_per_member_weapon_and_persists() {
         "usable_by boots routes the equip to Boots"
     );
     let weapons = resolve_equipped_weapons(".", &catalog, &inventory);
-    assert_eq!(weapons.get("BOOTS"), Some(&("Old Vistin Pistol".to_string(), 105)));
+    assert_eq!(
+        weapons.get("BOOTS"),
+        Some(&("Old Vistin Pistol".to_string(), 105))
+    );
 
     // Not-owned equip is skipped and counted; owned mystech still equips
     // the device slot.
     process_ape_effects(
-        &[ApeEffect::Extern("equip_item \"Broken Vistin Pistol\"".to_string())],
-        &mut runtime, &bsp, &mut doors, &mut trains, &mut inventory,
-        &catalog, &audio, ".", None, &mut state,
+        &[ApeEffect::Extern(
+            "equip_item \"Broken Vistin Pistol\"".to_string(),
+        )],
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &catalog,
+        &audio,
+        ".",
+        None,
+        &mut state,
     );
     assert_eq!(runtime.ignored_counts.get("equip_item"), Some(&1));
     assert_eq!(inventory.equipped_gear.len(), 1);
@@ -1280,11 +1388,18 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
         return;
     };
     let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
-    let conv = |v: Vec3| anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z };
+    let conv = |v: Vec3| anox_bsp::Vec3 {
+        x: v.x,
+        y: v.y,
+        z: v.z,
+    };
 
     // ChangeLevel centers: exact-inside through the new model_idx.
     let changelevels = changelevel_volumes(&bsp);
-    assert!(!changelevels.is_empty(), "zordos.bsp should have trigger_changelevel volumes");
+    assert!(
+        !changelevels.is_empty(),
+        "zordos.bsp should have trigger_changelevel volumes"
+    );
     for cl in &changelevels {
         let center = (cl.mins + cl.maxs) / 2.0;
         assert!(
@@ -1297,10 +1412,15 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
     // Rotating door: combined trace must match the direct oriented
     // trace at closed / mid-swing / open angles. Try the remaining
     // fixtures too (zordos ships only sliding doors).
-    let fixture_dir = zordos_fixture().parent().expect("fixture dir").to_path_buf();
+    let fixture_dir = zordos_fixture()
+        .parent()
+        .expect("fixture dir")
+        .to_path_buf();
     let mut bsp = bsp;
     let mut doors = parse_doors(&bsp);
-    let mut door_idx = doors.iter().position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. }));
+    let mut door_idx = doors
+        .iter()
+        .position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. }));
     if door_idx.is_none() {
         for extra in ["tubbys.bsp", "mburger.bsp"] {
             let Ok(raw) = std::fs::read(fixture_dir.join(extra)) else {
@@ -1310,7 +1430,10 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
                 continue;
             };
             let candidate_doors = parse_doors(&candidate);
-            if let Some(idx) = candidate_doors.iter().position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. })) {
+            if let Some(idx) = candidate_doors
+                .iter()
+                .position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. }))
+            {
                 bsp = candidate;
                 doors = candidate_doors;
                 door_idx = Some(idx);
@@ -1337,9 +1460,12 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
     for frac in [0.0f32, 0.5, 1.0] {
         doors[door_idx].open_fraction = frac;
         let door = doors[door_idx].clone();
-        let local = door.local_trace(start, end, PLAYER_MINS, PLAYER_MAXS).expect("rotating door local trace");
+        let local = door
+            .local_trace(start, end, PLAYER_MINS, PLAYER_MAXS)
+            .expect("rotating door local trace");
         let corners = local.corners.map(conv);
-        let direct = bsp.trace_box_oriented(door.head_node, conv(local.start), conv(local.end), corners);
+        let direct =
+            bsp.trace_box_oriented(door.head_node, conv(local.start), conv(local.end), corners);
         let combined = anox_game::trace_combined(&bsp, &solids, &doors, start, end);
         assert!(
             combined.fraction <= direct.fraction + 1e-6,
@@ -1348,11 +1474,166 @@ fn rotating_door_and_changelevel_swaps_are_wired() {
             direct.fraction
         );
         if direct.fraction < 1.0 && (combined.fraction - direct.fraction).abs() < 1e-6 {
-            let expected_normal = direct.normal.map(|n| local.to_world_dir(Vec3::new(n.x, n.y, n.z)));
+            let expected_normal = direct
+                .normal
+                .map(|n| local.to_world_dir(Vec3::new(n.x, n.y, n.z)));
             assert_eq!(
                 combined.normal, expected_normal,
                 "frac={frac}: combined normal must be the door normal rotated back to world"
             );
         }
     }
+}
+
+fn test_mystech_crafting_data() -> FatimaMenuData {
+    let host = ElementorHostDefinition {
+        item_name: "Elementor Host".to_string(),
+        host_name: "Elementor Host".to_string(),
+        shape: [1, 0, 0],
+        functions: vec![vec!["open".to_string()]],
+    };
+    let recipe = MystechRecipe {
+        name: "Fireslag".to_string(),
+        element: MystechElement::Fire,
+        tier: 1,
+        function_beetle: "RedBeetle".to_string(),
+        node_requirements: vec![
+            HexNodeReq {
+                color: HexColor::Red,
+                beetle: MystechElement::Poison,
+                count: 2,
+            },
+            HexNodeReq {
+                color: HexColor::Blue,
+                beetle: MystechElement::Fire,
+                count: 1,
+            },
+        ],
+    };
+    FatimaMenuData {
+        tabs: [
+            Vec::new(),
+            Vec::new(),
+            vec![FatimaEntry {
+                title: "Fireslag".to_string(),
+                subtitle: "FIRE TIER 1".to_string(),
+                body: "Test recipe".to_string(),
+            }],
+            Vec::new(),
+            Vec::new(),
+        ],
+        elementor_hosts: vec![host],
+        mystech_recipes: vec![recipe],
+        root_quest_names: Vec::new(),
+    }
+}
+
+#[test]
+fn hex_core_crafting_uses_exact_recipe_and_consumes_atomically() {
+    let data = test_mystech_crafting_data();
+    let mut inventory = PartyInventory::default();
+    inventory.items.insert("RedBeetle".to_string(), 1);
+    inventory.items.insert("GreenBeetle".to_string(), 1);
+
+    assert_eq!(
+        craft_mystech(&data, &mut inventory, "Fireslag", false),
+        Err(MystechCraftError::ElementorLocked),
+        "the live APE tutorial flag gates crafting"
+    );
+    assert_eq!(
+        craft_mystech(&data, &mut inventory, "Fireslag", true),
+        Err(MystechCraftError::NoOwnedHost),
+        "an owned host is required"
+    );
+
+    inventory.items.insert("Elementor Host".to_string(), 1);
+    let missing = craft_mystech(&data, &mut inventory, "Fireslag", true)
+        .expect_err("the recipe needs two of each beetle");
+    assert_eq!(
+        missing,
+        MystechCraftError::MissingIngredients(vec![
+            MystechIngredient {
+                name: "RedBeetle".to_string(),
+                count: 1,
+            },
+            MystechIngredient {
+                name: "GreenBeetle".to_string(),
+                count: 1,
+            },
+        ])
+    );
+    assert_eq!(inventory.items.get("RedBeetle"), Some(&1));
+    assert_eq!(inventory.items.get("GreenBeetle"), Some(&1));
+
+    inventory.items.insert("RedBeetle".to_string(), 3);
+    inventory.items.insert("GreenBeetle".to_string(), 4);
+    let crafted = craft_mystech(&data, &mut inventory, "fireslag", true)
+        .expect("case-insensitive recipe lookup should craft");
+    assert_eq!(
+        crafted,
+        CraftedMystech {
+            device_name: "Fireslag".to_string(),
+            host_item: "Elementor Host".to_string(),
+            consumed: vec![
+                MystechIngredient {
+                    name: "RedBeetle".to_string(),
+                    count: 2,
+                },
+                MystechIngredient {
+                    name: "GreenBeetle".to_string(),
+                    count: 2,
+                },
+            ],
+        }
+    );
+    assert_eq!(inventory.items.get("Fireslag"), Some(&1));
+    assert_eq!(inventory.items.get("Elementor Host"), Some(&1));
+    assert_eq!(inventory.items.get("RedBeetle"), Some(&1));
+    assert_eq!(inventory.items.get("GreenBeetle"), Some(&2));
+    assert_eq!(
+        inventory.active_elementor_host.as_deref(),
+        Some("Elementor Host")
+    );
+}
+
+#[test]
+fn getbug_awards_persistent_inventory_and_updates_ape_queries() {
+    use anox_ape::ApeEffect;
+
+    assert_eq!(
+        classify_ape_effects(&[ApeEffect::Extern("getbug PurpleBeetle 3".to_string())]),
+        vec![ApeEngineAction::GetBug {
+            name: "PurpleBeetle".to_string(),
+            quantity: 3,
+        }]
+    );
+
+    let Ok(bytes) = std::fs::read(zordos_fixture()) else {
+        eprintln!("skipping getbug runtime check: zordos.bsp fixture not present");
+        return;
+    };
+    let bsp = BspFile::parse(&bytes).expect("parse zordos.bsp fixture");
+    let mut doors = parse_doors(&bsp);
+    let mut trains = Vec::new();
+    let mut runtime = ApeEffectRuntime::default();
+    let mut inventory = PartyInventory::default();
+    let mut state = ApeState::new();
+    let audio = AudioOutput::start(false);
+
+    process_ape_effects(
+        &[ApeEffect::Extern("getbug PurpleBeetle 3".to_string())],
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &HashMap::new(),
+        &audio,
+        ".",
+        None,
+        &mut state,
+    );
+    assert_eq!(inventory.items.get("PurpleBeetle"), Some(&3));
+    assert_eq!(state.item_count("purplebeetle"), 3);
+    assert!(runtime.ignored_counts.get("getbug").is_none());
 }

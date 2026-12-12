@@ -78,8 +78,12 @@
 //! `Tab` / `M` to open the 5-tab **Fatima Life Cursor** menu (Party, Quests,
 //! MysTech, Items from `OBJECTS.dat`, and Lore Glossary from `GAMEFLOW.dat ::
 //! fatima\glossary*.txt`; `[1]`–`[5]`/`Left`/`Right` switch tabs, `Up`/`Down`
-//! scroll, `Esc`/`Tab` resumes exploration). `--menu-demo` opens the Fatima
-//! menu over populated `zordos.bsp` and saves `menu-0-fatima.png` in `--out-dir`.
+//! scroll, `Esc`/`Tab` resumes exploration; the MysTech tab selects an owned
+//! Elementor Host or equips a device with `Enter`, and crafts a selected
+//! data-backed recipe with `C`). `--menu-demo` opens the Fatima menu over
+//! populated `zordos.bsp` and saves `menu-0-fatima.png` in `--out-dir`.
+//! `--hexcore-demo` verifies a real `FreezeCubist` recipe and writes ready /
+//! crafted menu screenshots.
 //!
 //! Press `F9` during live exploration to mute/unmute the real-time 44.1 kHz
 //! `anox-sound` audio mixer (streaming `anoxdata/MUSIC/` `.mp3` tracks and
@@ -99,7 +103,7 @@ use anox_battle::{AiItem, AiScript, BattleEncounter};
 use anox_bsp::{parse_entities, BspFile};
 use anox_ctc::CtcModel;
 use anox_entity::EntityTable;
-use anox_gdb::{mystech_element, GdbDatabase, GdbFile, GdbKind};
+use anox_gdb::{mystech_element, mystech_tier, GdbDatabase, GdbFile, GdbKind};
 use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_mda::MdaFile;
@@ -107,8 +111,8 @@ use anox_render::{
     build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_model_meshes,
     build_particle_batches, build_text_quads, build_textured_mesh, decode_pcx_texture,
     decode_texture, entity_transform, evaluate_atd_texture, find_vantage, load_ctc_skins,
-    load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp,
-    load_textures_for_bsp, model_parts_bounds, render_headless_models_with_sky_and_doors,
+    load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp,
+    model_parts_bounds, render_headless_models_with_sky_and_doors,
     render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer, LoadedTexture,
     ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
 };
@@ -1426,7 +1430,11 @@ impl HudAssets {
     /// `.png`/`.bmp` directly, and `.atd` via
     /// [`anox_render::evaluate_atd_texture`].
     pub fn resolve_ape_picture(&self, data_dir: &str, path: &str) -> Option<LoadedTexture> {
-        let key = path.trim().trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+        let key = path
+            .trim()
+            .trim_start_matches('/')
+            .replace('\\', "/")
+            .to_ascii_lowercase();
         if let Some(hit) = self.picture_cache.borrow().get(&key) {
             return hit.clone();
         }
@@ -1448,21 +1456,31 @@ impl HudAssets {
                 return Some(tex);
             }
         }
-        let base = cleaned.rsplit('/').next().unwrap_or(&cleaned).to_ascii_lowercase();
+        let base = cleaned
+            .rsplit('/')
+            .next()
+            .unwrap_or(&cleaned)
+            .to_ascii_lowercase();
         let stripped = cleaned
             .strip_prefix("gameflow/")
             .or_else(|| cleaned.strip_prefix("GAMEFLOW/"))
             .unwrap_or(&cleaned)
             .replace('/', "\\");
-        for archive_name in ["GAMEFLOW.dat", "GRAPHICS.dat", "SPRITES.dat", "TEXTURES.dat"] {
+        for archive_name in [
+            "GAMEFLOW.dat",
+            "GRAPHICS.dat",
+            "SPRITES.dat",
+            "TEXTURES.dat",
+        ] {
             let entries = {
                 let mut cache = self.archive_entries.borrow_mut();
                 if let Some(e) = cache.get(archive_name) {
                     e.clone()
                 } else {
-                    let names: Vec<String> = AdatArchive::open(format!("{data_dir}/{archive_name}"))
-                        .map(|a| a.entries().iter().map(|e| e.name.clone()).collect())
-                        .unwrap_or_default();
+                    let names: Vec<String> =
+                        AdatArchive::open(format!("{data_dir}/{archive_name}"))
+                            .map(|a| a.entries().iter().map(|e| e.name.clone()).collect())
+                            .unwrap_or_default();
                     cache.insert(archive_name.to_string(), names.clone());
                     names
                 }
@@ -1470,7 +1488,9 @@ impl HudAssets {
             let Some(entry) = entries.iter().find(|e| {
                 e.eq_ignore_ascii_case(&stripped)
                     || e.eq_ignore_ascii_case(&cleaned.replace('/', "\\"))
-                    || e.rsplit(['\\', '/']).next().is_some_and(|b| b.eq_ignore_ascii_case(&base))
+                    || e.rsplit(['\\', '/'])
+                        .next()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&base))
             }) else {
                 continue;
             };
@@ -1577,10 +1597,8 @@ impl HudAssets {
                     if xy.text.is_empty() {
                         continue;
                     }
-                    let (sx, sy) = to_screen(
-                        xy.coords[0].unwrap_or(0.0),
-                        xy.coords[1].unwrap_or(0.0),
-                    );
+                    let (sx, sy) =
+                        to_screen(xy.coords[0].unwrap_or(0.0), xy.coords[1].unwrap_or(0.0));
                     let cw = 13.0 * scale;
                     quads.extend(build_text_quads(
                         &xy.text,
@@ -1596,7 +1614,10 @@ impl HudAssets {
                     ));
                 }
                 if !quads.is_empty() {
-                    batches.push(UiBatch { texture: font, quads });
+                    batches.push(UiBatch {
+                        texture: font,
+                        quads,
+                    });
                 }
             }
         }
@@ -1710,7 +1731,10 @@ impl HudAssets {
                         [0.88, 0.95, 1.0, 1.0],
                         FontGrid::default(),
                     );
-                    batches.push(UiBatch { texture: font, quads });
+                    batches.push(UiBatch {
+                        texture: font,
+                        quads,
+                    });
                 }
             }
         }
@@ -2118,11 +2142,11 @@ pub fn load_scene(data_dir: &str, map_name: &str, populate: bool) -> Scene {
 /// Persistent party credits + owned items (Milestone 23): populated from
 /// real `#monster` `battle_drop` reward tables (`anox_gdb::DropEntry`) on
 /// battle victory, displayed live in the Fatima **Items** tab, and carried
-/// across `save_game`/`load_game`. `equipped_mystech` (Milestone 24) names
-/// the owned `#mystech` attack device (if any) the party currently has
+/// across `save_game`/`load_game`. Beetles also enter this inventory through
+/// real APE `getbug` grants (Milestone 31). `equipped_mystech` (Milestone 24)
+/// names the owned `#mystech` attack device (if any) the party currently has
 /// equipped - some real monster `battle_drop` tables grant these directly
-/// (e.g. `Small Wimpa` drops `FreezeCubist`), so no separate acquisition
-/// mechanism was needed beyond what Milestone 23 already built.
+/// (e.g. `Small Wimpa` drops `FreezeCubist`).
 /// `active_party` (Milestone 26) names the 3 of 7 real `OBJECTS.dat ::
 /// playerparty.gdb` members (`PARTY_ROSTER`) currently fielded in battle,
 /// swappable live via the Fatima **Party** tab's `[ENTER]` instead of being
@@ -2132,6 +2156,10 @@ pub struct PartyInventory {
     pub credits: u32,
     pub items: std::collections::BTreeMap<String, u32>,
     pub equipped_mystech: Option<String>,
+    /// Currently selected Hex Core host. Hosts are reusable inventory items;
+    /// the selected host itself is not consumed when crafting a MysTech
+    /// function.
+    pub active_elementor_host: Option<String>,
     /// Per-member equipped weapon/shield gear (Milestone 30): member
     /// display name (party-leader slot receives retail `equip_item`, which
     /// carries no member argument) -> canonical item name. Battle melee
@@ -2174,6 +2202,7 @@ impl Default for PartyInventory {
             credits: 0,
             items: Default::default(),
             equipped_mystech: None,
+            active_elementor_host: None,
             equipped_gear: Default::default(),
             active_party: [
                 "BOOTS".to_string(),
@@ -2638,8 +2667,14 @@ pub fn start_ape_dialogue_multi(
     if entered.is_none() {
         return_stack.clear();
         if let Some(&id) = fallback_windows.first() {
-            entered =
-                enter_window_multi(files, id, String::new(), state, &mut effects, &mut return_stack);
+            entered = enter_window_multi(
+                files,
+                id,
+                String::new(),
+                state,
+                &mut effects,
+                &mut return_stack,
+            );
         }
     }
     let session = entered.map(|(source, active)| {
@@ -2681,7 +2716,14 @@ pub fn advance_ape_dialogue_multi(
             if result.via_gosub {
                 return_stack.push((source.clone(), session.active.window_id));
             }
-            enter_window_multi(files, id, source.clone(), state, &mut effects, &mut return_stack)
+            enter_window_multi(
+                files,
+                id,
+                source.clone(),
+                state,
+                &mut effects,
+                &mut return_stack,
+            )
         }
         None => resume_return_window(files, &mut return_stack, state),
     };
@@ -2726,7 +2768,14 @@ pub fn tick_ape_dialogue_multi(
         if result.via_gosub {
             return_stack.push((source.clone(), session.active.window_id));
         }
-        let next = enter_window_multi(files, target, source.clone(), state, &mut effects, &mut return_stack);
+        let next = enter_window_multi(
+            files,
+            target,
+            source.clone(),
+            state,
+            &mut effects,
+            &mut return_stack,
+        );
         return (
             next.map(|(src, active)| {
                 let mut s = multi_session(files, npc_index, src, active);
@@ -2828,6 +2877,47 @@ pub fn sync_ape_inventory_state(inventory: &mut PartyInventory, state: &anox_ape
     inventory.items = state.items().iter().map(|(k, v)| (k.clone(), *v)).collect();
 }
 
+fn inventory_item_count(inventory: &PartyInventory, name: &str) -> u32 {
+    inventory
+        .items
+        .iter()
+        .find(|(owned, _)| owned.eq_ignore_ascii_case(name))
+        .map(|(_, count)| *count)
+        .unwrap_or(0)
+}
+
+fn add_inventory_items(inventory: &mut PartyInventory, name: &str, quantity: u32) {
+    if quantity == 0 {
+        return;
+    }
+    let key = inventory
+        .items
+        .keys()
+        .find(|owned| owned.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let count = inventory.items.entry(key).or_insert(0);
+    *count = count.saturating_add(quantity);
+}
+
+fn remove_inventory_items(inventory: &mut PartyInventory, name: &str, quantity: u32) {
+    let Some(key) = inventory
+        .items
+        .keys()
+        .find(|owned| owned.eq_ignore_ascii_case(name))
+        .cloned()
+    else {
+        return;
+    };
+    let Some(count) = inventory.items.get_mut(&key) else {
+        return;
+    };
+    *count = count.saturating_sub(quantity);
+    if *count == 0 {
+        inventory.items.remove(&key);
+    }
+}
+
 pub fn apply_map_transition_ape(
     ape: Option<&ApeFile>,
     quest_log: &mut QuestLog,
@@ -2923,7 +3013,11 @@ pub fn collect_map_entry_effects(
     state: &mut anox_ape::ApeState,
 ) -> Vec<anox_ape::ApeEffect> {
     let result = ape.execute_switch(switch_id, state);
-    result.effects.into_iter().filter(is_map_entry_effect).collect()
+    result
+        .effects
+        .into_iter()
+        .filter(is_map_entry_effect)
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -2949,7 +3043,8 @@ pub fn collect_map_entry_effects(
 // `check_party_size`/`get_party_order` query verbs. Legacy Miles
 // `playmusicseg` calls prefer a real on-disk DirectMusic `.sgt` (native
 // decode + offline render, `anox_sound::dmusic`) and otherwise bridge to
-// the GOG install's replacement MP3s.
+// the GOG install's replacement MP3s. Milestone 31 routes real
+// APE `getbug` grants into persistent inventory for Hex Core crafting.
 // ---------------------------------------------------------------------
 
 /// Splits an engine command string into its verb and arguments, honoring
@@ -3200,6 +3295,12 @@ pub enum ApeEngineAction {
     },
     EquipItem {
         name: String,
+    },
+    /// `getbug <name> <count>` awards a MysTech beetle to the party. These
+    /// calls appear in the live Hephaestus tutorial and real pickup scripts.
+    GetBug {
+        name: String,
+        quantity: u32,
     },
     SpawnParticles {
         target: String,
@@ -3452,6 +3553,10 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
         "equip_item" => vec![ApeEngineAction::EquipItem {
             name: arg(&args, 0),
         }],
+        "getbug" => vec![ApeEngineAction::GetBug {
+            name: arg(&args, 0),
+            quantity: arg(&args, 1).parse::<u32>().unwrap_or(1),
+        }],
         "np" => vec![ApeEngineAction::SpawnParticles {
             target: arg(&args, 0),
             apd: args.last().cloned().unwrap_or_default(),
@@ -3561,7 +3666,10 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
             mods: args
                 .iter()
                 .skip(1)
-                .filter_map(|t| t.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+                .filter_map(|t| {
+                    t.split_once('=')
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                })
                 .collect(),
         }],
         "removeape2dcontrol" => vec![ApeEngineAction::Remove2DControl {
@@ -4895,9 +5003,7 @@ pub fn resolve_music_segment_clip(
             .and_then(|folder| {
                 files
                     .iter()
-                    .find(|path| {
-                        matches_candidate(path, candidate) && matches_folder(path, folder)
-                    })
+                    .find(|path| matches_candidate(path, candidate) && matches_folder(path, folder))
             })
             .or_else(|| files.iter().find(|path| matches_candidate(path, candidate)))
     })?;
@@ -5321,10 +5427,7 @@ pub fn feed_ape_engine_env(
     state.engine.mouseb = if mouse_left { 1.0 } else { 0.0 };
     state.set_float("mousex", mouse_virtual.0);
     state.set_float("mousey", mouse_virtual.1);
-    state.engine.party = party_names
-        .iter()
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
+    state.engine.party = party_names.iter().map(|n| n.to_ascii_lowercase()).collect();
 }
 
 /// Hit-tests retained 2D controls at a virtual mouse position, topmost
@@ -5343,7 +5446,10 @@ pub fn ape2d_hit_control<'a>(
         let cy = resolve_ape_token(state, &c.y_token);
         let w = c.width.unwrap_or(32.0);
         let h = c.height.unwrap_or(16.0);
-        mouse_virtual.0 >= cx && mouse_virtual.0 < cx + w && mouse_virtual.1 >= cy && mouse_virtual.1 < cy + h
+        mouse_virtual.0 >= cx
+            && mouse_virtual.0 < cx + w
+            && mouse_virtual.1 >= cy
+            && mouse_virtual.1 < cy + h
     })
 }
 
@@ -5579,6 +5685,19 @@ pub fn process_ape_effects(
                         runtime.ignore("equip_item");
                     }
                 }
+            }
+            ApeEngineAction::GetBug { name, quantity } => {
+                if name.is_empty() || *quantity == 0 {
+                    println!("ape-effect: getbug {name:?} {quantity} (invalid, skipped)");
+                    runtime.ignore("getbug");
+                    continue;
+                }
+                add_inventory_items(inventory, name, *quantity);
+                // `getbug` is handled by the game engine rather than the APE
+                // interpreter's `InventoryCommand`, so keep subsequent APE
+                // inventory queries in the same live flow in sync as well.
+                sync_ape_state_from_inventory(inventory, ape_state);
+                println!("ape-effect: getbug {name} {quantity}");
             }
             ApeEngineAction::SpawnParticles { target, apd } => {
                 let origin = entity_origin_by_name(bsp, target).or(dialogue_npc_origin);
@@ -5822,8 +5941,10 @@ pub fn process_ape_effects(
             }
             ApeEngineAction::Create2DControl { control } => {
                 let control: &Ape2DControl = control;
-                if let Some(existing) =
-                    runtime.ape2d_controls.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&control.name))
+                if let Some(existing) = runtime
+                    .ape2d_controls
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&control.name))
                 {
                     *existing = control.clone();
                 } else {
@@ -5839,8 +5960,10 @@ pub fn process_ape_effects(
                 );
             }
             ApeEngineAction::Modify2DControl { name, mods } => {
-                if let Some(control) =
-                    runtime.ape2d_controls.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name))
+                if let Some(control) = runtime
+                    .ape2d_controls
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
                 {
                     for (k, v) in mods {
                         control.apply_kv(k, v);
@@ -5851,21 +5974,19 @@ pub fn process_ape_effects(
                     runtime.ignore("modifyape2dcontrol");
                 }
             }
-            ApeEngineAction::Remove2DControl { name } => {
-                match name {
-                    None => {
-                        let n = runtime.ape2d_controls.len();
-                        runtime.ape2d_controls.clear();
-                        println!("ape-effect: removeape2dcontrol (all {n} controls)");
-                    }
-                    Some(name) => {
-                        runtime
-                            .ape2d_controls
-                            .retain(|c| !c.name.eq_ignore_ascii_case(name));
-                        println!("ape-effect: removeape2dcontrol {name}");
-                    }
+            ApeEngineAction::Remove2DControl { name } => match name {
+                None => {
+                    let n = runtime.ape2d_controls.len();
+                    runtime.ape2d_controls.clear();
+                    println!("ape-effect: removeape2dcontrol (all {n} controls)");
                 }
-            }
+                Some(name) => {
+                    runtime
+                        .ape2d_controls
+                        .retain(|c| !c.name.eq_ignore_ascii_case(name));
+                    println!("ape-effect: removeape2dcontrol {name}");
+                }
+            },
             ApeEngineAction::Set2DCursor { args } => {
                 runtime.ape2d_cursor = Some(args.clone());
                 println!("ape-effect: set2dcursor {args:?}");
@@ -5892,7 +6013,10 @@ pub fn process_ape_effects(
                 }
             }
             ApeEngineAction::UiFillRect { args } => {
-                let v: Vec<f32> = args.iter().map(|a| resolve_ape_token(ape_state, a)).collect();
+                let v: Vec<f32> = args
+                    .iter()
+                    .map(|a| resolve_ape_token(ape_state, a))
+                    .collect();
                 if v.len() >= 8 {
                     runtime.drawn_rects.push(DrawnRect {
                         x: v[0],
@@ -5913,8 +6037,10 @@ pub fn process_ape_effects(
                     .get(4)
                     .map(|a| {
                         let s = ape_state.get_string(a).to_string();
-                        let nums: Vec<f32> =
-                            s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+                        let nums: Vec<f32> = s
+                            .split_whitespace()
+                            .filter_map(|t| t.parse().ok())
+                            .collect();
                         if nums.len() >= 3 {
                             [nums[0] / 255.0, nums[1] / 255.0, nums[2] / 255.0]
                         } else {
@@ -5961,8 +6087,10 @@ pub fn process_ape_effects(
                     desc: desc.clone(),
                     picture: picture.clone(),
                 };
-                if let Some(existing) =
-                    runtime.arcade_games.iter_mut().find(|g| g.file.eq_ignore_ascii_case(file))
+                if let Some(existing) = runtime
+                    .arcade_games
+                    .iter_mut()
+                    .find(|g| g.file.eq_ignore_ascii_case(file))
                 {
                     *existing = game;
                 } else {
@@ -6251,6 +6379,9 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     if let Some(ref equipped) = save.inventory.equipped_mystech {
         contents.push_str(&format!("equipped={equipped}\n"));
     }
+    if let Some(ref host) = save.inventory.active_elementor_host {
+        contents.push_str(&format!("elementor_host={host}\n"));
+    }
     for (member, item) in &save.inventory.equipped_gear {
         contents.push_str(&format!("gear={member}|{item}\n"));
     }
@@ -6345,6 +6476,7 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
                 }
             }
             "equipped" => inventory.equipped_mystech = Some(value.to_string()),
+            "elementor_host" => inventory.active_elementor_host = Some(value.to_string()),
             "gear" => {
                 if let Some((member, item)) = value.split_once('|') {
                     inventory
@@ -6435,6 +6567,7 @@ pub fn run_from_args() {
     let mut encounter_demo = false;
     let mut loot_demo = false;
     let mut mystech_demo = false;
+    let mut hexcore_demo = false;
     let mut intro_demo = false;
     let mut progress_demo = false;
     let mut dialogue_demo = false;
@@ -6466,6 +6599,7 @@ pub fn run_from_args() {
             "--encounter-demo" => encounter_demo = true,
             "--loot-demo" => loot_demo = true,
             "--mystech-demo" => mystech_demo = true,
+            "--hexcore-demo" => hexcore_demo = true,
             "--intro-demo" => intro_demo = true,
             "--progress-demo" => progress_demo = true,
             "--dialogue-demo" => dialogue_demo = true,
@@ -6527,6 +6661,7 @@ pub fn run_from_args() {
             || encounter_demo
             || loot_demo
             || mystech_demo
+            || hexcore_demo
             || intro_demo
             || progress_demo
         {
@@ -6543,6 +6678,7 @@ pub fn run_from_args() {
         || encounter_demo
         || loot_demo
         || mystech_demo
+        || hexcore_demo
         || intro_demo
         || progress_demo
         || shop_demo
@@ -6654,7 +6790,14 @@ pub fn run_from_args() {
         );
     } else if minigame_demo {
         run_minigame_demo(
-            scene, hud, renderer, window, event_loop, &data_dir, &out_dir, &minigame_name,
+            scene,
+            hud,
+            renderer,
+            window,
+            event_loop,
+            &data_dir,
+            &out_dir,
+            &minigame_name,
         );
     } else if let Some(game_name) = minigame_interactive {
         let active_party: [String; 3] = PartyInventory::default().active_party;
@@ -6689,6 +6832,10 @@ pub fn run_from_args() {
         );
     } else if mystech_demo {
         run_mystech_demo(
+            scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
+        );
+    } else if hexcore_demo {
+        run_hexcore_demo(
             scene, hud, renderer, window, event_loop, &data_dir, &out_dir,
         );
     } else if intro_demo {
@@ -6987,7 +7134,8 @@ fn run_train_demo(
     // Frame the *raised* platform at the top of the shaft (corner4 sits
     // +1792 above rest in bricksb), from far enough back to show the
     // platform within its shaft rather than filling the frame.
-    let elevator_center = (train.closed_mins + train.closed_maxs) * 0.5 + Vec3::new(0.0, 0.0, 1850.0);
+    let elevator_center =
+        (train.closed_mins + train.closed_maxs) * 0.5 + Vec3::new(0.0, 0.0, 1850.0);
     let eye = find_vantage(&scene.bsp, elevator_center, 1500.0)
         .expect("find_vantage should locate an open camera spot near the dock elevator");
     let look_dir = (elevator_center - eye).normalize();
@@ -7019,8 +7167,14 @@ fn run_train_demo(
             HEIGHT,
         );
         let path0 = format!("{out_dir}/29-train-elevator-rest.png");
-        image::save_buffer(&path0, &img0.rgba, img0.width, img0.height, image::ColorType::Rgba8)
-            .unwrap_or_else(|e| panic!("writing {path0}: {e}"));
+        image::save_buffer(
+            &path0,
+            &img0.rgba,
+            img0.width,
+            img0.height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap_or_else(|e| panic!("writing {path0}: {e}"));
         println!("train-demo: wrote {path0} (dockelevator at rest)");
     }
 
@@ -7055,7 +7209,11 @@ fn run_train_demo(
     let dest_name = scene.trains[train_idx].stops[scene.trains[train_idx].dest_stop]
         .name
         .clone();
-    assert_eq!(dest_name.as_deref(), Some("corner4"), "train dest should be corner4");
+    assert_eq!(
+        dest_name.as_deref(),
+        Some("corner4"),
+        "train dest should be corner4"
+    );
 
     let aspect = renderer.aspect();
     let proj = Mat4::perspective_rh(75f32.to_radians(), aspect, 1.0, 8000.0);
@@ -8553,16 +8711,84 @@ fn run_walking(
                             }
                             KeyCode::Enter if !repeat && menu_state.tab == 2 => {
                                 if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
-                                    if inventory.items.contains_key(&entry.title) {
+                                    if let Some(host) = menu_data
+                                        .elementor_hosts
+                                        .iter()
+                                        .find(|host| host.item_name.eq_ignore_ascii_case(&entry.title))
+                                    {
+                                        if inventory_item_count(&inventory, &host.item_name) > 0 {
+                                            inventory.active_elementor_host =
+                                                Some(host.item_name.clone());
+                                            menu_state.notice = format!(
+                                                "Selected {} ({}) as the active Elementor Host.",
+                                                host.item_name, host.host_name
+                                            );
+                                            println!("mystech: selected host {}", host.item_name);
+                                        } else {
+                                            menu_state.notice = format!(
+                                                "You don't own {}.",
+                                                host.item_name
+                                            );
+                                        }
+                                    } else if menu_data
+                                        .mystech_recipes
+                                        .iter()
+                                        .any(|recipe| recipe.name.eq_ignore_ascii_case(&entry.title))
+                                        && inventory_item_count(&inventory, &entry.title) > 0
+                                    {
                                         inventory.equipped_mystech = Some(entry.title.clone());
+                                        menu_state.notice =
+                                            format!("Equipped {}.", entry.title);
                                         println!("mystech: equipped {}", entry.title);
+                                    } else if menu_data
+                                        .mystech_recipes
+                                        .iter()
+                                        .any(|recipe| recipe.name.eq_ignore_ascii_case(&entry.title))
+                                    {
+                                        menu_state.notice =
+                                            format!("{} isn't owned. Press C to craft it.", entry.title);
                                     } else {
-                                        println!("mystech: can't equip {} - not owned", entry.title);
+                                        menu_state.notice =
+                                            "Select an owned host or a MysTech function.".to_string();
+                                    }
+                                }
+                            }
+                            KeyCode::KeyC if !repeat && menu_state.tab == 2 => {
+                                if let Some(entry) = menu_data.tabs[2].get(menu_state.selected) {
+                                    match craft_mystech(
+                                        &menu_data,
+                                        &mut inventory,
+                                        &entry.title,
+                                        ape_state.get_float("ELEMENTOR_ACTIVE") > 0.0,
+                                    ) {
+                                        Ok(crafted) => {
+                                            menu_state.notice = format!(
+                                                "Crafted {} with {}.",
+                                                crafted.device_name, crafted.host_item
+                                            );
+                                            println!(
+                                                "mystech: crafted {} with {} (consumed {:?})",
+                                                crafted.device_name,
+                                                crafted.host_item,
+                                                crafted.consumed
+                                            );
+                                            sync_ape_state_from_inventory(
+                                                &inventory,
+                                                &mut ape_state,
+                                            );
+                                        }
+                                        Err(error) => {
+                                            menu_state.notice =
+                                                mystech_craft_error_message(&error);
+                                        }
                                     }
                                 }
                             }
                             _ => {}
                         }
+                    }
+                    if pressed {
+                        last_ui_key = (None, None, None, None, (0, 0));
                     }
                     return;
                 }
@@ -9232,7 +9458,16 @@ fn run_walking(
                         if ui_key != last_ui_key {
                             let (w, h) = renderer.as_ref().unwrap().size();
                             let ui = if menu_open {
-                                build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, w, h)
+                                build_fatima_menu_ui(
+                                    &hud,
+                                    &menu_data,
+                                    &inventory,
+                                    &quest_log,
+                                    &menu_state,
+                                    ape_state.get_float("ELEMENTOR_ACTIVE") > 0.0,
+                                    w,
+                                    h,
+                                )
                             } else if effect_runtime.shop_session.is_some() {
                                 let session = effect_runtime.shop_session.as_ref().unwrap();
                                 build_shop_ui(&hud, session, &effect_runtime, &shop_catalog, &inventory, w, h)
@@ -10760,7 +10995,10 @@ pub fn execute_hero_action(state: &mut BattleState, hero_idx: usize, action: u8)
             let target_name = state.combatants[target_idx].name.clone();
             state.combat_log = match &equipped {
                 Some((weapon, _)) => {
-                    format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG WITH {}!", weapon.to_ascii_uppercase())
+                    format!(
+                        "{hero_name} STRIKES {target_name} FOR {dmg} DMG WITH {}!",
+                        weapon.to_ascii_uppercase()
+                    )
                 }
                 None => format!("{hero_name} STRIKES {target_name} FOR {dmg} DMG!"),
             };
@@ -11855,6 +12093,7 @@ fn run_loot_demo(
                     &inventory,
                     &QuestLog::default(),
                     &menu_state,
+                    false,
                     WIDTH,
                     HEIGHT,
                 );
@@ -12559,15 +12798,32 @@ fn run_walking_minigame(
 
     event_loop
         .run(move |event, elwt| match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
-            Event::WindowEvent { event: WindowEvent::Resized(size), .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
                 renderer.resize(size.width, size.height);
             }
-            Event::WindowEvent { event: WindowEvent::CursorMoved { position, .. }, .. } => {
+            Event::WindowEvent {
+                event: WindowEvent::CursorMoved { position, .. },
+                ..
+            } => {
                 let (w, h) = renderer.size();
                 virtual_mouse = ape_screen_to_virtual(w, h, position.x as f32, position.y as f32);
             }
-            Event::WindowEvent { event: WindowEvent::MouseInput { state, button: MouseButton::Left, .. }, .. } => {
+            Event::WindowEvent {
+                event:
+                    WindowEvent::MouseInput {
+                        state,
+                        button: MouseButton::Left,
+                        ..
+                    },
+                ..
+            } => {
                 mouse_left_down = state == ElementState::Pressed;
                 if mouse_left_down {
                     let hit = ape2d_hit_control(&runtime, &ape_state, virtual_mouse).cloned();
@@ -12590,7 +12846,14 @@ fn run_walking_minigame(
                                 } else {
                                     sync_ape_state_from_inventory(&inventory, &mut ape_state);
                                     let mut click_effects = Vec::new();
-                                    let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects, &mut return_stack);
+                                    let next = follow_flow_multi(
+                                        &files,
+                                        flow,
+                                        "",
+                                        &mut ape_state,
+                                        &mut click_effects,
+                                        &mut return_stack,
+                                    );
                                     Some((next, click_effects))
                                 }
                             };
@@ -12619,18 +12882,32 @@ fn run_walking_minigame(
                     }
                 }
             }
-            Event::DeviceEvent { event: DeviceEvent::MouseMotion { delta }, .. } => {
+            Event::DeviceEvent {
+                event: DeviceEvent::MouseMotion { delta },
+                ..
+            } => {
                 let (sw, _sh) = renderer.size();
                 let k = APE_VIRTUAL_W / sw.max(1) as f32;
                 virtual_mouse_delta.0 += delta.0 as f32 * k;
                 virtual_mouse_delta.1 += delta.1 as f32 * k;
             }
             Event::WindowEvent {
-                event: WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(code), state, .. }, .. },
+                event:
+                    WindowEvent::KeyboardInput {
+                        event:
+                            KeyEvent {
+                                physical_key: PhysicalKey::Code(code),
+                                state,
+                                ..
+                            },
+                        ..
+                    },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
-                if code == KeyCode::Escape { escape_held = pressed; }
+                if code == KeyCode::Escape {
+                    escape_held = pressed;
+                }
                 if matches!(code, KeyCode::KeyE | KeyCode::Enter) {
                     if pressed && !confirm_held {
                         confirm_pressed_edge = true;
@@ -12702,13 +12979,14 @@ fn run_walking_minigame(
                 // already own click/key input through the handlers above.
                 if confirm_pressed_edge {
                     confirm_pressed_edge = false;
-                    let eligible = session
-                        .as_ref()
-                        .is_some_and(|s| s.active.choices.is_empty() && !is_ape_game_window(&s.active));
+                    let eligible = session.as_ref().is_some_and(|s| {
+                        s.active.choices.is_empty() && !is_ape_game_window(&s.active)
+                    });
                     if eligible {
                         if let Some(sess) = session.take() {
                             let files = ape_file_set(None, &runtime);
-                            let (next, effects) = advance_ape_dialogue_multi(&files, sess, false, &mut ape_state);
+                            let (next, effects) =
+                                advance_ape_dialogue_multi(&files, sess, false, &mut ape_state);
                             session = next;
                             process_ape_effects(
                                 &effects,
@@ -12728,7 +13006,12 @@ fn run_walking_minigame(
                 }
 
                 let (w, h) = renderer.size();
-                let proj = Mat4::perspective_rh(72f32.to_radians(), w as f32 / h.max(1) as f32, 1.0, 8000.0);
+                let proj = Mat4::perspective_rh(
+                    72f32.to_radians(),
+                    w as f32 / h.max(1) as f32,
+                    1.0,
+                    8000.0,
+                );
                 let view = Mat4::look_at_rh(eye, target, Vec3::Z);
                 let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(
@@ -12861,6 +13144,7 @@ fn run_mystech_demo(
                             &inventory,
                             &QuestLog::default(),
                             &menu_state,
+                            true,
                             WIDTH,
                             HEIGHT,
                         );
@@ -13002,6 +13286,230 @@ fn run_mystech_demo(
 }
 
 // ---------------------------------------------------------------------
+// Milestone 31: Hex Core MysTech crafting (`--hexcore-demo`)
+// ---------------------------------------------------------------------
+
+/// Exercises a real retail Hex Core recipe end-to-end: owns the starter
+/// Elementor Host and the exact FreezeCubist function/node beetles, verifies
+/// the ready-to-craft menu state, crafts from `OBJECTS.dat` requirements,
+/// equips the result through the existing battle item path, and saves ready
+/// and crafted screenshots.
+fn run_hexcore_demo(
+    mut scene: Scene,
+    hud: HudAssets,
+    renderer: LiveRenderer,
+    window: Arc<Window>,
+    event_loop: EventLoop<()>,
+    data_dir: &str,
+    out_dir: &str,
+) {
+    let data_dir = data_dir.to_string();
+    let out_dir = out_dir.to_string();
+    let menu_data = load_fatima_menu(&data_dir);
+    assert_eq!(menu_data.elementor_hosts.len(), 13);
+    assert_eq!(menu_data.mystech_recipes.len(), 40);
+
+    let recipe = menu_data
+        .mystech_recipes
+        .iter()
+        .find(|recipe| recipe.name.eq_ignore_ascii_case("FreezeCubist"))
+        .expect("FreezeCubist retail recipe");
+    assert_eq!(recipe.function_beetle, "CyanBeetle");
+    assert_eq!(
+        recipe.ingredients(),
+        vec![
+            MystechIngredient {
+                name: "CyanBeetle".to_string(),
+                count: 1,
+            },
+            MystechIngredient {
+                name: "GreenBeetle".to_string(),
+                count: 7,
+            },
+            MystechIngredient {
+                name: "WhiteBeetle".to_string(),
+                count: 1,
+            },
+        ],
+        "FreezeCubist recipe must match its actual Function1a and HexNode fields"
+    );
+
+    let mut inventory = PartyInventory::default();
+    inventory.items.insert("Elementor Host".to_string(), 1);
+    inventory.items.insert("CyanBeetle".to_string(), 1);
+    inventory.items.insert("GreenBeetle".to_string(), 7);
+    inventory.items.insert("WhiteBeetle".to_string(), 1);
+    inventory.active_elementor_host = Some("Elementor Host".to_string());
+    let mut menu_state = FatimaMenuState::default();
+    menu_state.set_tab(2);
+    let recipe_row = menu_data.tabs[2]
+        .iter()
+        .position(|entry| entry.title.eq_ignore_ascii_case("FreezeCubist"))
+        .expect("FreezeCubist Fatima row");
+    menu_state.move_sel(recipe_row as isize, menu_data.tabs[2].len());
+    assert!(
+        mystech_recipe_missing_ingredients(recipe, &inventory).is_empty(),
+        "the scripted inventory should satisfy the real recipe"
+    );
+
+    let bstate = load_battle_state(
+        &data_dir,
+        "bricksd\\bricksd1\\bricksd1.bed",
+        &mut scene,
+        &inventory.active_party,
+    );
+    let eye = bstate.cam_base_eye;
+    let target = bstate.cam_target;
+    let view_proj = Mat4::perspective_rh(
+        75f32.to_radians(),
+        WIDTH as f32 / HEIGHT as f32,
+        1.0,
+        8000.0,
+    ) * Mat4::look_at_rh(eye, target, Vec3::Z);
+    let mut renderer = Some(renderer);
+    let mut phase = 0u32;
+
+    event_loop
+        .run(move |event, elwt| {
+            if let Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } = &event
+            {
+                elwt.exit();
+            }
+            if let Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } = &event
+            {
+                renderer.as_mut().unwrap().resize(size.width, size.height);
+            }
+            if let Event::AboutToWait = event {
+                if phase == 0 {
+                    let ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &inventory,
+                        &QuestLog::default(),
+                        &menu_state,
+                        true,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    renderer.as_mut().unwrap().set_ui(&ui);
+                    let d_xforms = door_transforms(&scene.doors);
+                    if let Err(error) = renderer
+                        .as_mut()
+                        .unwrap()
+                        .render_with_doors(view_proj, eye, None, &d_xforms)
+                    {
+                        eprintln!("hexcore-demo: live render error: {error}");
+                    }
+                    let image = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|sky| (sky, eye)),
+                        &d_xforms,
+                        &[],
+                        &ui,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/31-hexcore-ready.png");
+                    image::save_buffer(
+                        &path,
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|error| panic!("writing {path}: {error}"));
+                    println!("hexcore-demo: wrote {path}");
+                    phase = 1;
+                    window.request_redraw();
+                } else if phase == 1 {
+                    let crafted = craft_mystech(&menu_data, &mut inventory, "FreezeCubist", true)
+                        .expect("real FreezeCubist ingredients should craft");
+                    assert_eq!(crafted.host_item, "Elementor Host");
+                    inventory.equipped_mystech = Some(crafted.device_name.clone());
+                    let equipped = resolve_equipped_mystech(&data_dir, &inventory)
+                        .expect("crafted device resolves into the battle equipment slot");
+                    assert_eq!(equipped.element, anox_gdb::MystechElement::Freeze);
+                    assert_eq!(equipped.tier, 3);
+                    assert_eq!(equipped.energy_cost(), 30);
+                    assert_eq!(equipped.damage(), 200);
+                    menu_state.notice = format!(
+                        "Crafted {} from {} beetles; now equipped.",
+                        crafted.device_name,
+                        crafted.consumed.iter().map(|i| i.count).sum::<u32>()
+                    );
+                    assert_eq!(inventory.items.get("FreezeCubist"), Some(&1));
+                    assert_eq!(inventory.items.get("Elementor Host"), Some(&1));
+                    assert!(!inventory.items.contains_key("CyanBeetle"));
+                    assert!(!inventory.items.contains_key("GreenBeetle"));
+                    assert!(!inventory.items.contains_key("WhiteBeetle"));
+                    println!(
+                        "hexcore-demo: crafted {} with {} (Freeze, tier {}, cost {}, damage {})",
+                        crafted.device_name,
+                        crafted.host_item,
+                        equipped.tier,
+                        equipped.energy_cost(),
+                        equipped.damage()
+                    );
+
+                    let ui = build_fatima_menu_ui(
+                        &hud,
+                        &menu_data,
+                        &inventory,
+                        &QuestLog::default(),
+                        &menu_state,
+                        true,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    renderer.as_mut().unwrap().set_ui(&ui);
+                    let d_xforms = door_transforms(&scene.doors);
+                    if let Err(error) = renderer
+                        .as_mut()
+                        .unwrap()
+                        .render_with_doors(view_proj, eye, None, &d_xforms)
+                    {
+                        eprintln!("hexcore-demo: live render error: {error}");
+                    }
+                    let image = render_headless_models_with_sky_doors_particles_and_ui(
+                        &scene.map_mesh,
+                        &scene.map_textures,
+                        &scene.models,
+                        scene.skybox.as_ref().map(|sky| (sky, eye)),
+                        &d_xforms,
+                        &[],
+                        &ui,
+                        view_proj,
+                        WIDTH,
+                        HEIGHT,
+                    );
+                    let path = format!("{out_dir}/31-hexcore-crafted.png");
+                    image::save_buffer(
+                        &path,
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap_or_else(|error| panic!("writing {path}: {error}"));
+                    println!("hexcore-demo: wrote {path}");
+                    println!("hexcore-demo: PASS");
+                    elwt.exit();
+                }
+            }
+        })
+        .expect("event loop");
+}
+
+// ---------------------------------------------------------------------
 // Milestone 26: Active-Party Swapping & Quest-Trigger Safeguard (`--progress-demo`)
 // ---------------------------------------------------------------------
 
@@ -13123,7 +13631,16 @@ fn run_progress_demo(
             if let Event::AboutToWait = event {
                 match phase {
                     0 => {
-                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, WIDTH, HEIGHT);
+                        let ui = build_fatima_menu_ui(
+                            &hud,
+                            &menu_data,
+                            &inventory,
+                            &quest_log,
+                            &menu_state,
+                            false,
+                            WIDTH,
+                            HEIGHT,
+                        );
                         renderer.as_mut().unwrap().set_ui(&ui);
                         let eye = bstate.cam_base_eye;
                         let view_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0)
@@ -13199,7 +13716,16 @@ fn run_progress_demo(
                     }
                     2 => {
                         menu_state.set_tab(1);
-                        let ui = build_fatima_menu_ui(&hud, &menu_data, &inventory, &quest_log, &menu_state, WIDTH, HEIGHT);
+                        let ui = build_fatima_menu_ui(
+                            &hud,
+                            &menu_data,
+                            &inventory,
+                            &quest_log,
+                            &menu_state,
+                            false,
+                            WIDTH,
+                            HEIGHT,
+                        );
                         let eye = bstate.cam_base_eye;
                         let view_proj = Mat4::perspective_rh(75f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 8000.0)
                             * Mat4::look_at_rh(eye, bstate.cam_target, Vec3::Z);
@@ -14158,6 +14684,10 @@ pub struct FatimaEntry {
 
 pub struct FatimaMenuData {
     pub tabs: [Vec<FatimaEntry>; 5],
+    /// Full-corpus `OBJECTS.dat` Elementor Host definitions.
+    pub elementor_hosts: Vec<ElementorHostDefinition>,
+    /// The 40 real one-function MysTech devices and their data-defined recipes.
+    pub mystech_recipes: Vec<MystechRecipe>,
     /// The 73 real root `#quest` entries (`type == "quest"`, excluding the
     /// 137 `sub_quest` children), in real `quest.gdb` file order.
     pub root_quest_names: Vec<String>,
@@ -14177,6 +14707,8 @@ pub struct FatimaMenuState {
     pub tab: usize,
     pub selected: usize,
     pub scroll: usize,
+    /// Result text from the last Fatima action (craft/equip/select host).
+    pub notice: String,
 }
 
 impl FatimaMenuState {
@@ -14184,9 +14716,11 @@ impl FatimaMenuState {
         self.tab = tab.min(4);
         self.selected = 0;
         self.scroll = 0;
+        self.notice.clear();
     }
 
     pub fn move_sel(&mut self, delta: isize, len: usize) {
+        self.notice.clear();
         if len == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -14203,6 +14737,240 @@ impl FatimaMenuState {
     }
 }
 
+/// One inventory item required to build a data-defined MysTech recipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MystechIngredient {
+    pub name: String,
+    pub count: u32,
+}
+
+/// One craftable retail `#mystech` device. The function beetle is the leading
+/// token in `Function1a`; each `HexNode<Color>` field contributes its exact
+/// beetle and required count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MystechRecipe {
+    pub name: String,
+    pub element: anox_gdb::MystechElement,
+    pub tier: u8,
+    pub function_beetle: String,
+    pub node_requirements: Vec<anox_gdb::HexNodeReq>,
+}
+
+impl MystechRecipe {
+    /// Function-slot beetle plus all explicit Hex Core nodes. Repeated beetle
+    /// types are combined so ingredient checks and consumption are atomic.
+    pub fn ingredients(&self) -> Vec<MystechIngredient> {
+        let mut ingredients = Vec::<MystechIngredient>::new();
+        let mut add = |name: &str, count: u32| {
+            if let Some(existing) = ingredients
+                .iter_mut()
+                .find(|ingredient| ingredient.name.eq_ignore_ascii_case(name))
+            {
+                existing.count = existing.count.saturating_add(count);
+            } else if count > 0 {
+                ingredients.push(MystechIngredient {
+                    name: name.to_string(),
+                    count,
+                });
+            }
+        };
+        add(&self.function_beetle, 1);
+        for node in &self.node_requirements {
+            add(mystech_beetle_name(node.beetle), node.count);
+        }
+        ingredients
+    }
+}
+
+/// Inventory item and physical slot layout for one real `get_host` object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementorHostDefinition {
+    pub item_name: String,
+    pub host_name: String,
+    pub shape: [u32; 3],
+    pub functions: Vec<Vec<String>>,
+}
+
+impl ElementorHostDefinition {
+    /// Number of currently open function slots in this host.
+    pub fn open_function_slots(&self) -> usize {
+        self.functions
+            .iter()
+            .flatten()
+            .filter(|slot| slot.eq_ignore_ascii_case("open"))
+            .count()
+    }
+}
+
+/// Inventory name associated with each elemental function beetle. The
+/// mapping matches every leading `Function1a` token in the 40 retail devices.
+pub fn mystech_beetle_name(element: anox_gdb::MystechElement) -> &'static str {
+    match element {
+        anox_gdb::MystechElement::Fire => "RedBeetle",
+        anox_gdb::MystechElement::Poison => "GreenBeetle",
+        anox_gdb::MystechElement::Insanity => "YellowBeetle",
+        anox_gdb::MystechElement::Erratic => "PurpleBeetle",
+        anox_gdb::MystechElement::Slow => "BlueBeetle",
+        anox_gdb::MystechElement::Freeze => "CyanBeetle",
+        anox_gdb::MystechElement::Bane => "WhiteBeetle",
+        anox_gdb::MystechElement::PsySlave => "ObsidianBeetle",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MystechCraftError {
+    ElementorLocked,
+    NoOwnedHost,
+    NoOpenFunctionSlot,
+    NotCraftable(String),
+    MissingIngredients(Vec<MystechIngredient>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraftedMystech {
+    pub device_name: String,
+    pub host_item: String,
+    pub consumed: Vec<MystechIngredient>,
+}
+
+fn mystech_recipe_from_object(obj: &anox_gdb::GdbObject) -> Option<MystechRecipe> {
+    let element = mystech_element(obj)?;
+    let tier = mystech_tier(obj)?;
+    let function_beetle = obj
+        .get_str("Function1a")?
+        .split(',')
+        .next()?
+        .trim()
+        .to_string();
+    if function_beetle.is_empty() {
+        return None;
+    }
+    Some(MystechRecipe {
+        name: obj.name.clone(),
+        element,
+        tier,
+        function_beetle,
+        node_requirements: obj.hex_nodes(),
+    })
+}
+
+fn elementor_host_from_object(obj: &anox_gdb::GdbObject) -> Option<ElementorHostDefinition> {
+    let host = obj.mystech_host()?;
+    Some(ElementorHostDefinition {
+        item_name: obj.name.clone(),
+        host_name: host.host_name,
+        shape: host.shape,
+        functions: host.functions,
+    })
+}
+
+fn active_owned_elementor_host<'a>(
+    data: &'a FatimaMenuData,
+    inventory: &PartyInventory,
+) -> Option<&'a ElementorHostDefinition> {
+    inventory
+        .active_elementor_host
+        .as_deref()
+        .and_then(|selected| {
+            data.elementor_hosts.iter().find(|host| {
+                host.item_name.eq_ignore_ascii_case(selected)
+                    && inventory_item_count(inventory, &host.item_name) > 0
+            })
+        })
+        .or_else(|| {
+            data.elementor_hosts
+                .iter()
+                .find(|host| inventory_item_count(inventory, &host.item_name) > 0)
+        })
+}
+
+pub fn mystech_recipe_missing_ingredients(
+    recipe: &MystechRecipe,
+    inventory: &PartyInventory,
+) -> Vec<MystechIngredient> {
+    recipe
+        .ingredients()
+        .into_iter()
+        .filter_map(|ingredient| {
+            let owned = inventory_item_count(inventory, &ingredient.name);
+            if owned < ingredient.count {
+                Some(MystechIngredient {
+                    name: ingredient.name,
+                    count: ingredient.count - owned,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Crafts one of the 40 retail one-function MysTech devices from its exact
+/// `Function1a` + `HexNode*` ingredients. An owned Elementor Host is required
+/// and remains in inventory; the result is an owned MysTech item handled by
+/// the existing equip/cast path.
+pub fn craft_mystech(
+    data: &FatimaMenuData,
+    inventory: &mut PartyInventory,
+    device_name: &str,
+    elementor_active: bool,
+) -> Result<CraftedMystech, MystechCraftError> {
+    if !elementor_active {
+        return Err(MystechCraftError::ElementorLocked);
+    }
+    let recipe = data
+        .mystech_recipes
+        .iter()
+        .find(|recipe| recipe.name.eq_ignore_ascii_case(device_name))
+        .cloned()
+        .ok_or_else(|| MystechCraftError::NotCraftable(device_name.to_string()))?;
+    let host = active_owned_elementor_host(data, inventory)
+        .cloned()
+        .ok_or(MystechCraftError::NoOwnedHost)?;
+    if host.open_function_slots() == 0 {
+        return Err(MystechCraftError::NoOpenFunctionSlot);
+    }
+    let missing = mystech_recipe_missing_ingredients(&recipe, inventory);
+    if !missing.is_empty() {
+        return Err(MystechCraftError::MissingIngredients(missing));
+    }
+
+    let ingredients = recipe.ingredients();
+    for ingredient in &ingredients {
+        remove_inventory_items(inventory, &ingredient.name, ingredient.count);
+    }
+    add_inventory_items(inventory, &recipe.name, 1);
+    inventory.active_elementor_host = Some(host.item_name.clone());
+    Ok(CraftedMystech {
+        device_name: recipe.name,
+        host_item: host.item_name,
+        consumed: ingredients,
+    })
+}
+
+fn mystech_craft_error_message(error: &MystechCraftError) -> String {
+    match error {
+        MystechCraftError::ElementorLocked => {
+            "Elementor is locked; complete the Hephaestus tutorial.".to_string()
+        }
+        MystechCraftError::NoOwnedHost => "You need an Elementor Host to craft.".to_string(),
+        MystechCraftError::NoOpenFunctionSlot => {
+            "The selected host has no open function slot.".to_string()
+        }
+        MystechCraftError::NotCraftable(name) => {
+            format!("{name} is not a craftable attack MysTech.")
+        }
+        MystechCraftError::MissingIngredients(missing) => format!(
+            "Missing {}.",
+            missing
+                .iter()
+                .map(|ingredient| format!("{} x{}", ingredient.name, ingredient.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     let mut party = Vec::new();
     let mut quests = Vec::new();
@@ -14210,6 +14978,8 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     let mut items = Vec::new();
     let mut glossary = Vec::new();
     let mut root_quest_names = Vec::new();
+    let mut elementor_hosts = Vec::new();
+    let mut mystech_recipes = Vec::new();
 
     if let Ok(mut oa) = AdatArchive::open(format!("{data_dir}/OBJECTS.dat")) {
         let mut gdb = GdbDatabase::new();
@@ -14258,14 +15028,49 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
                 .or_else(|| o.get_str("color"))
                 .unwrap_or("ARCANE");
             let desc = o.desc().unwrap_or("Ancient MysTech artifact.");
+            let host = elementor_host_from_object(o);
+            let recipe = mystech_recipe_from_object(o);
+            if let Some(host) = &host {
+                elementor_hosts.push(host.clone());
+            }
+            if let Some(recipe) = &recipe {
+                mystech_recipes.push(recipe.clone());
+            }
+            let (subtitle, body) = if let Some(host) = &host {
+                (
+                    format!(
+                        "ELEMENTOR HOST  |  SLOTS: {}-{}-{}",
+                        host.shape[0], host.shape[1], host.shape[2]
+                    ),
+                    format!(
+                        "{desc}\nElementor model: {}. {} open function slot(s).",
+                        host.host_name,
+                        host.open_function_slots()
+                    ),
+                )
+            } else if let Some(recipe) = &recipe {
+                (
+                    format!(
+                        "TYPE: MYSTECH  |  {} TIER {}",
+                        recipe.element.label(),
+                        recipe.tier
+                    ),
+                    desc.to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "TYPE: {}  |  AFFINITY: {}",
+                        ty.to_ascii_uppercase(),
+                        elem.to_ascii_uppercase()
+                    ),
+                    desc.to_string(),
+                )
+            };
             mystech.push(FatimaEntry {
                 title: o.name.clone(),
-                subtitle: format!(
-                    "TYPE: {}  |  AFFINITY: {}",
-                    ty.to_ascii_uppercase(),
-                    elem.to_ascii_uppercase()
-                ),
-                body: desc.to_string(),
+                subtitle,
+                body,
             });
         }
 
@@ -14319,16 +15124,20 @@ pub fn load_fatima_menu(data_dir: &str) -> FatimaMenuData {
     }
 
     println!(
-        "fatima-menu: loaded {} party, {} quests, {} mystech, {} items, {} glossary entries",
+        "fatima-menu: loaded {} party, {} quests, {} mystech ({} hosts, {} recipes), {} items, {} glossary entries",
         party.len(),
         quests.len(),
         mystech.len(),
+        elementor_hosts.len(),
+        mystech_recipes.len(),
         items.len(),
         glossary.len()
     );
 
     FatimaMenuData {
         tabs: [party, quests, mystech, items, glossary],
+        elementor_hosts,
+        mystech_recipes,
         root_quest_names,
     }
 }
@@ -14343,7 +15152,7 @@ pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
         return vec![FatimaEntry {
             title: "No items yet".to_string(),
             subtitle: format!("CREDITS: {}", inventory.credits),
-            body: "Defeat enemies in battle to find loot - money and items are rolled from each monster's real OBJECTS.dat battle_drop reward table.".to_string(),
+            body: "Items arrive through battle drops, shops, and APE inventory / beetle grants.".to_string(),
         }];
     }
     inventory
@@ -14356,9 +15165,7 @@ pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
                 name.clone()
             },
             subtitle: format!("CREDITS: {}", inventory.credits),
-            body: format!(
-                "Owned quantity: {qty}. Found as real battle loot (see OBJECTS.dat battle_drop)."
-            ),
+            body: format!("Owned quantity: {qty}. Persistent party inventory item."),
         })
         .collect()
 }
@@ -14375,6 +15182,103 @@ pub fn fatima_tab_len(data: &FatimaMenuData, inventory: &PartyInventory, tab: us
     }
 }
 
+fn mystech_detail_body(
+    data: &FatimaMenuData,
+    inventory: &PartyInventory,
+    entry: &FatimaEntry,
+    elementor_active: bool,
+    notice: &str,
+) -> String {
+    let mut body = entry.body.clone();
+    if let Some(host) = data
+        .elementor_hosts
+        .iter()
+        .find(|host| host.item_name.eq_ignore_ascii_case(&entry.title))
+    {
+        let owned = inventory_item_count(inventory, &host.item_name);
+        let selected = active_owned_elementor_host(data, inventory)
+            .is_some_and(|active| active.item_name.eq_ignore_ascii_case(&host.item_name));
+        body.push_str(&format!(
+            "\n\nOWNED: {owned}  |  OPEN FUNCTION SLOTS: {}\n{}",
+            host.open_function_slots(),
+            if selected {
+                "ACTIVE HEX CORE HOST"
+            } else if owned > 0 {
+                "Press ENTER to select this host."
+            } else {
+                "Find or acquire this host before crafting."
+            }
+        ));
+    } else if let Some(recipe) = data
+        .mystech_recipes
+        .iter()
+        .find(|recipe| recipe.name.eq_ignore_ascii_case(&entry.title))
+    {
+        let function_owned = inventory_item_count(inventory, &recipe.function_beetle);
+        body.push_str(&format!(
+            "\n\nFUNCTION SLOT: {} x1 (owned {})",
+            recipe.function_beetle, function_owned
+        ));
+        for node in &recipe.node_requirements {
+            let beetle = mystech_beetle_name(node.beetle);
+            body.push_str(&format!(
+                "\nHEX NODE {}: {} x{} (owned {})",
+                node.color.label(),
+                beetle,
+                node.count,
+                inventory_item_count(inventory, beetle)
+            ));
+        }
+        let host = active_owned_elementor_host(data, inventory);
+        let owned_devices = inventory_item_count(inventory, &recipe.name);
+        body.push_str(&format!(
+            "\nHOST: {}",
+            host.map(|h| format!("{} ({})", h.item_name, h.host_name))
+                .unwrap_or_else(|| "NONE OWNED".to_string())
+        ));
+        let missing = mystech_recipe_missing_ingredients(recipe, inventory);
+        let status = if !elementor_active {
+            "LOCKED: complete the Elementor tutorial."
+        } else if host.is_none() {
+            "NEED AN ELEMENTOR HOST."
+        } else if missing.is_empty() {
+            if owned_devices > 0 {
+                "RECIPE READY; craft another with C."
+            } else {
+                "READY TO CRAFT — press C."
+            }
+        } else {
+            let parts = missing
+                .iter()
+                .map(|ingredient| format!("{} x{}", ingredient.name, ingredient.count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if owned_devices > 0 {
+                return append_mystech_notice(
+                    format!(
+                        "{body}\nOWNED DEVICE COUNT: {owned_devices}\nMISSING FOR ANOTHER: {parts}"
+                    ),
+                    notice,
+                );
+            }
+            return append_mystech_notice(format!("{body}\nMISSING: {parts}"), notice);
+        };
+        body.push_str(&format!("\n{status}"));
+        if owned_devices > 0 {
+            body.push_str(&format!("\nOWNED DEVICE COUNT: {owned_devices}"));
+        }
+    }
+    append_mystech_notice(body, notice)
+}
+
+fn append_mystech_notice(mut body: String, notice: &str) -> String {
+    if !notice.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(notice);
+    }
+    body
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_fatima_menu_ui(
     hud: &HudAssets,
@@ -14382,6 +15286,7 @@ pub fn build_fatima_menu_ui(
     inventory: &PartyInventory,
     quest_log: &QuestLog,
     state: &FatimaMenuState,
+    elementor_active: bool,
     width: u32,
     height: u32,
 ) -> Vec<UiBatch> {
@@ -14570,6 +15475,11 @@ pub fn build_fatima_menu_ui(
     } else {
         &data.tabs[state.tab]
     };
+    let active_host = if state.tab == 2 {
+        active_owned_elementor_host(data, inventory)
+    } else {
+        None
+    };
     if !items.is_empty()
         && state.selected >= state.scroll
         && state.selected < state.scroll + VISIBLE_ROWS
@@ -14734,10 +15644,42 @@ pub fn build_fatima_menu_ui(
                     String::new()
                 }
             } else if state.tab == 2 {
-                if inventory.equipped_mystech.as_deref() == Some(entry.title.as_str()) {
-                    " [EQUIPPED]".to_string()
-                } else if inventory.items.contains_key(&entry.title) {
-                    " [OWNED]".to_string()
+                if let Some(host) = data
+                    .elementor_hosts
+                    .iter()
+                    .find(|host| host.item_name.eq_ignore_ascii_case(&entry.title))
+                {
+                    if inventory_item_count(inventory, &host.item_name) == 0 {
+                        " [HOST]".to_string()
+                    } else if active_host.is_some_and(|active| {
+                        active.item_name.eq_ignore_ascii_case(&host.item_name)
+                    }) {
+                        " [ACTIVE]".to_string()
+                    } else {
+                        " [OWNED]".to_string()
+                    }
+                } else if let Some(recipe) = data
+                    .mystech_recipes
+                    .iter()
+                    .find(|recipe| recipe.name.eq_ignore_ascii_case(&entry.title))
+                {
+                    if inventory
+                        .equipped_mystech
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&entry.title))
+                    {
+                        " [EQUIPPED]".to_string()
+                    } else if inventory_item_count(inventory, &entry.title) > 0 {
+                        " [OWNED]".to_string()
+                    } else if !elementor_active {
+                        " [LOCKED]".to_string()
+                    } else if active_host.is_none() {
+                        " [NO HOST]".to_string()
+                    } else if mystech_recipe_missing_ingredients(recipe, inventory).is_empty() {
+                        " [READY]".to_string()
+                    } else {
+                        " [NEED BUGS]".to_string()
+                    }
                 } else {
                     String::new()
                 }
@@ -14768,6 +15710,11 @@ pub fn build_fatima_menu_ui(
         }
 
         if let Some(sel) = items.get(state.selected) {
+            let detail_body = if state.tab == 2 {
+                mystech_detail_body(data, inventory, sel, elementor_active, &state.notice)
+            } else {
+                append_mystech_notice(sel.body.clone(), &state.notice)
+            };
             tq.extend(build_text_quads(
                 &sel.title.to_ascii_uppercase(),
                 right_x + 24.0,
@@ -14793,7 +15740,7 @@ pub fn build_fatima_menu_ui(
                 grid,
             ));
             tq.extend(build_text_quads(
-                &sel.body,
+                &detail_body,
                 right_x + 24.0,
                 content_y + 98.0,
                 18.5,
@@ -14808,7 +15755,7 @@ pub fn build_fatima_menu_ui(
 
         let footer = match state.tab {
             0 => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] SWAP INTO PARTY    [TAB / ESC] RESUME",
-            2 => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [ENTER] EQUIP OWNED    [TAB / ESC] RESUME",
+            2 => "[1-5 / LEFT-RIGHT] TABS    [UP/DOWN] SCROLL    [ENTER] HOST / EQUIP    [C] CRAFT    [TAB / ESC] RESUME",
             _ => "[1-5 / LEFT-RIGHT] SWITCH TAB    [UP/DOWN] SCROLL    [TAB / ESC] RESUME",
         };
         tq.extend(build_text_quads(
@@ -14890,6 +15837,7 @@ fn run_menu_demo(
                         &PartyInventory::default(),
                         &QuestLog::default(),
                         &state,
+                        false,
                         cur_size.0,
                         cur_size.1,
                     );
@@ -14928,6 +15876,7 @@ fn run_menu_demo(
                         &PartyInventory::default(),
                         &QuestLog::default(),
                         &state,
+                        false,
                         WIDTH,
                         HEIGHT,
                     );
