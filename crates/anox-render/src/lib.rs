@@ -161,6 +161,27 @@ pub enum DoorPhase {
     Closing,
 }
 
+/// Door-local trace setup returned by
+/// [`DoorState::local_trace`] for exact oriented collision against a
+/// rotating door: feed `start`/`end`/`corners` to
+/// `BspFile::trace_box_oriented` (all in door-local space).
+#[derive(Debug, Clone, Copy)]
+pub struct DoorLocalTrace {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub corners: [Vec3; 8],
+    /// Live door rotation (local → world), for mapping hit normals back.
+    pub rotation: Mat4,
+}
+
+impl DoorLocalTrace {
+    /// Maps a door-local direction (e.g. a trace hit normal) back to
+    /// world space.
+    pub fn to_world_dir(&self, local: Vec3) -> Vec3 {
+        self.rotation.transform_vector3(local)
+    }
+}
+
 /// Runtime state and collision/render metadata for one `func_door` or
 /// `func_door_rotating` entity parsed from a BSP's `ENTITIES` lump.
 #[derive(Debug, Clone)]
@@ -230,7 +251,10 @@ impl DoorState {
     /// position so their collision box moves seamlessly with the visible brush.
     /// Rotating doors (`func_door_rotating`) block while mostly shut
     /// (`open_fraction < 0.45`) and become passable once swung open (since
-    /// `BspFile::trace_box` operates in axis-aligned space).
+    /// `BspFile::trace_box` operates in axis-aligned space). Prefer
+    /// [`local_trace`](Self::local_trace) for rotating doors — it traces
+    /// exactly in the door's rotated frame at every angle; this offset
+    /// approximation is retained for sliding doors and compatibility.
     pub fn current_collision_offset(&self) -> Option<Vec3> {
         match self.kind {
             DoorKind::Slide { dir, travel } => {
@@ -244,6 +268,48 @@ impl DoorState {
                 }
             }
         }
+    }
+
+    /// Sets up an exact oriented trace against a rotating door's local
+    /// frame: rotates the world-space trace segment (`start`/`end`, box
+    /// center path) and the player's AABB corner offsets into door-local
+    /// space (submodel geometry is stored unrotated, offset by
+    /// `base_offset` from closed world pose; live world pose is
+    /// `base_offset + R * v_local`). Feed the result to
+    /// `BspFile::trace_box_oriented(head_node, …)`; fractions are
+    /// rotation-invariant, and hit normals map back to world space via
+    /// [`DoorLocalTrace::to_world_dir`]. Returns `None` for sliding doors
+    /// (use [`current_collision_offset`](Self::current_collision_offset)
+    /// translation traces there). Confirmed against all 147 retail
+    /// rotating doors in `anox-bsp`'s validator: at 0° the oriented trace
+    /// exactly matches the plain local trace on all three axes
+    /// (441/441); brushes whose `contents` lack the solid bit (small
+    /// rotating props) remain pass-through at every angle, matching
+    /// trace semantics everywhere else.
+    pub fn local_trace(&self, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> Option<DoorLocalTrace> {
+        let DoorKind::Rotate { axis, angle_deg, .. } = self.kind else {
+            return None;
+        };
+        let angle = (angle_deg * self.open_fraction).to_radians();
+        let rotation = Mat4::from_axis_angle(axis, angle);
+        let inv_rotation = Mat4::from_axis_angle(axis, -angle);
+        let to_local_point = |w: Vec3| inv_rotation.transform_vector3(w - self.base_offset);
+        let corner_offsets = [
+            Vec3::new(mins.x, mins.y, mins.z),
+            Vec3::new(maxs.x, mins.y, mins.z),
+            Vec3::new(mins.x, maxs.y, mins.z),
+            Vec3::new(maxs.x, maxs.y, mins.z),
+            Vec3::new(mins.x, mins.y, maxs.z),
+            Vec3::new(maxs.x, mins.y, maxs.z),
+            Vec3::new(mins.x, maxs.y, maxs.z),
+            Vec3::new(maxs.x, maxs.y, maxs.z),
+        ];
+        Some(DoorLocalTrace {
+            start: to_local_point(start),
+            end: to_local_point(end),
+            corners: corner_offsets.map(|c| inv_rotation.transform_vector3(c)),
+            rotation,
+        })
     }
 
     /// Returns `true` if the player's world AABB (`[eye + mins, eye + maxs]`)

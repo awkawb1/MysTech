@@ -588,9 +588,15 @@ const DIST_EPSILON: f32 = 0.03125; // matches id Tech 2's CM_RecursiveHullCheck
 
 struct TraceCtx<'a> {
     bsp: &'a BspFile,
-    mins: Vec3,
-    maxs: Vec3,
-    extents: [f32; 3], // per-axis max(|mins|, |maxs|), for the fast axial-plane node test
+    /// The trace box's 8 corner offsets relative to the moving point
+    /// (`start`/`end` trace the box center). For an axis-aligned box
+    /// these are the `mins`/`maxs` combinations; for an oriented box
+    /// they are the rotated corners. Plane support in
+    /// `clip_box_to_brush` is the corner minimizing dot with the plane
+    /// normal, which reduces exactly to the classic per-component
+    /// mins/maxs choice for axis-aligned boxes.
+    corners: [Vec3; 8],
+    extents: [f32; 3], // per-axis max |corner component|, for the fast axial-plane node test
     // The ORIGINAL, full start/end points for the whole trace - brushes are
     // always clipped against these, not the current recursive call's
     // node-local sub-segment (matching upstream CM_TraceToLeaf, where
@@ -629,15 +635,43 @@ impl BspFile {
     /// with the trace direction (it opposes the motion, as a surface
     /// being walked into should).
     pub fn trace_box(&self, head_node: i32, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> TraceResult {
-        let extents = [
-            mins.x.abs().max(maxs.x.abs()),
-            mins.y.abs().max(maxs.y.abs()),
-            mins.z.abs().max(maxs.z.abs()),
+        let corners = [
+            Vec3 { x: mins.x, y: mins.y, z: mins.z },
+            Vec3 { x: maxs.x, y: mins.y, z: mins.z },
+            Vec3 { x: mins.x, y: maxs.y, z: mins.z },
+            Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
+            Vec3 { x: mins.x, y: mins.y, z: maxs.z },
+            Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
+            Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
+            Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
         ];
+        self.trace_box_oriented(head_node, start, end, corners)
+    }
+
+    /// Like [`trace_box`](Self::trace_box), but the swept box is an
+    /// oriented box given by its 8 corner offsets relative to the
+    /// moving point (`start`/`end` trace the box center). This is the
+    /// Quake II `PM_ClipBoxToBrush` formulation: each brush plane is
+    /// expanded by the box's support extent along its normal (the
+    /// corner minimizing dot with the normal), which is exact for any
+    /// box orientation. `trace_box` is the axis-aligned special case
+    /// and delegates here, producing identical results.
+    ///
+    /// Primary use: collision against a rotating brush submodel
+    /// (`func_door_rotating`) by rotating the trace (start, end, and
+    /// box corners) into the submodel's local frame, tracing there,
+    /// and rotating any hit normal back — fractions are invariant
+    /// under the rigid transform.
+    pub fn trace_box_oriented(&self, head_node: i32, start: Vec3, end: Vec3, corners: [Vec3; 8]) -> TraceResult {
+        let mut extents = [0.0f32; 3];
+        for c in &corners {
+            extents[0] = extents[0].max(c.x.abs());
+            extents[1] = extents[1].max(c.y.abs());
+            extents[2] = extents[2].max(c.z.abs());
+        }
         let mut ctx = TraceCtx {
             bsp: self,
-            mins,
-            maxs,
+            corners,
             extents,
             trace_start: start,
             trace_end: end,
@@ -705,11 +739,19 @@ fn clip_box_to_brush(ctx: &mut TraceCtx, brush: &Brush) {
     for side in &ctx.bsp.brush_sides[bs_start..bs_end] {
         let plane = &ctx.bsp.planes[side.plane_num as usize];
         let n = plane.normal;
-        let ofs = Vec3 {
-            x: if n.x < 0.0 { ctx.maxs.x } else { ctx.mins.x },
-            y: if n.y < 0.0 { ctx.maxs.y } else { ctx.mins.y },
-            z: if n.z < 0.0 { ctx.maxs.z } else { ctx.mins.z },
-        };
+        // Support corner: the box corner minimizing dot(corner, n).
+        // For an axis-aligned box this is exactly the classic
+        // per-component mins/maxs choice; the dot value (all that
+        // `dist` depends on) is identical either way.
+        let mut ofs = ctx.corners[0];
+        let mut ofs_dot = ofs.dot(n);
+        for c in &ctx.corners[1..] {
+            let d = c.dot(n);
+            if d < ofs_dot {
+                ofs = *c;
+                ofs_dot = d;
+            }
+        }
         let dist = plane.dist - ofs.dot(n);
 
         let d1 = p1.dot(n) - dist;

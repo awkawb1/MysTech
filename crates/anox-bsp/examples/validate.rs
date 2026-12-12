@@ -22,6 +22,16 @@ fn main() -> ExitCode {
     let names: Vec<String> = archive.entries().iter().map(|e| e.name.clone()).collect();
 
     let mut problems = 0u64;
+    // Oriented-trace identity + rotating-door checks (see module docs)
+    let mut orient_identity_checked = 0u64;
+    let mut orient_identity_mismatch = 0u64;
+    let mut rot_total = 0u64;
+    let mut rot_closed_blocked = 0u64;
+    let mut rot_open_passed = 0u64;
+    let mut rot_open_ge90 = 0u64;
+    let mut rot_open_ge90_passed = 0u64;
+    let mut rot_identity_checked = 0u64;
+    let mut rot_identity_mismatch = 0u64;
     // trigger_changelevel exact-containment checks (see module docs)
     let mut trig_total = 0u64;
     let mut trig_center_fail = 0u64;
@@ -226,11 +236,216 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        // Oriented trace identity: trace_box (axis-aligned) must agree
+        // bit-for-bit with trace_box_oriented over the same AABB's
+        // corners, on deterministic pseudo-random world traces.
+        {
+            let mut rng: u64 = 0x5eed_1234_5678_9abc;
+            let mut next = move || {
+                rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = rng;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            let unit = |r: u64| (r >> 40) as f32 / (1u64 << 24) as f32;
+            let wmins = bsp.models[0].mins;
+            let wmaxs = bsp.models[0].maxs;
+            let corners = [
+                anox_bsp::Vec3 { x: mins.x, y: mins.y, z: mins.z },
+                anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: mins.z },
+                anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: mins.z },
+                anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
+                anox_bsp::Vec3 { x: mins.x, y: mins.y, z: maxs.z },
+                anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
+                anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
+                anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
+            ];
+            for _ in 0..50 {
+                let start = anox_bsp::Vec3 {
+                    x: wmins.x + (wmaxs.x - wmins.x) * unit(next()),
+                    y: wmins.y + (wmaxs.y - wmins.y) * unit(next()),
+                    z: wmins.z + (wmaxs.z - wmins.z) * unit(next()),
+                };
+                let end = anox_bsp::Vec3 {
+                    x: start.x + (unit(next()) - 0.5) * 800.0,
+                    y: start.y + (unit(next()) - 0.5) * 800.0,
+                    z: start.z + (unit(next()) - 0.5) * 800.0,
+                };
+                let a = bsp.trace_box(head, start, end, mins, maxs);
+                let b = bsp.trace_box_oriented(head, start, end, corners);
+                orient_identity_checked += 1;
+                let normal_eq = match (a.normal, b.normal) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => x == y,
+                    _ => false,
+                };
+                if a.fraction != b.fraction || a.start_solid != b.start_solid || !normal_eq {
+                    orient_identity_mismatch += 1;
+                    if orient_identity_mismatch <= 3 {
+                        println!(
+                            "{name}: oriented identity mismatch start={start:?} end={end:?} a=({:.6},{:?},{}) b=({:.6},{:?},{})",
+                            a.fraction, a.normal, a.start_solid, b.fraction, b.normal, b.start_solid
+                        );
+                    }
+                }
+            }
+        }
+
+        // Rotating doors: trace the player box through each door's AABB
+        // center along its thinnest axis, in door-local space via the
+        // oriented trace. Closed (0 deg) must block; fully open is
+        // reported (informational - swing direction/pivot vary).
+        for ent in anox_bsp::parse_entities(&bsp.entities) {
+            if ent.get("classname").map(String::as_str) != Some("func_door_rotating") {
+                continue;
+            }
+            rot_total += 1;
+            let Some(model_idx) = ent
+                .get("model")
+                .and_then(|m| m.strip_prefix('*'))
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&k| k > 0 && k < bsp.models.len())
+            else {
+                println!("{name}: func_door_rotating with unresolvable model field {:?}", ent.get("model"));
+                problems += 1;
+                continue;
+            };
+            let model = &bsp.models[model_idx];
+            let base = ent
+                .get("origin")
+                .and_then(|s| {
+                    let mut p = s.split_whitespace().map(str::parse::<f32>);
+                    Some(anox_bsp::Vec3 { x: p.next()?.ok()?, y: p.next()?.ok()?, z: p.next()?.ok()? })
+                })
+                .unwrap_or(anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+            let spawnflags: u32 = ent.get("spawnflags").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let axis = if spawnflags & 64 != 0 {
+                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            } else if spawnflags & 128 != 0 {
+                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            } else {
+                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            };
+            let mut distance: f32 = ent.get("distance").and_then(|s| s.trim().parse().ok()).unwrap_or(90.0);
+            if spawnflags & 2 != 0 {
+                distance = -distance;
+            }
+            let cmins = anox_bsp::Vec3 { x: model.mins.x + base.x, y: model.mins.y + base.y, z: model.mins.z + base.z };
+            let cmaxs = anox_bsp::Vec3 { x: model.maxs.x + base.x, y: model.maxs.y + base.y, z: model.maxs.z + base.z };
+            let center = anox_bsp::Vec3 {
+                x: (cmins.x + cmaxs.x) / 2.0,
+                y: (cmins.y + cmaxs.y) / 2.0,
+                z: (cmins.z + cmaxs.z) / 2.0,
+            };
+            let size = anox_bsp::Vec3 { x: cmaxs.x - cmins.x, y: cmaxs.y - cmins.y, z: cmaxs.z - cmins.z };
+            // thinnest axis = panel normal (horizontal for Z-axis doors)
+            let dir = if size.x <= size.y && size.x <= size.z {
+                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+            } else if size.y <= size.z {
+                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            } else {
+                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            };
+            // Rodrigues rotation of a vector around a cardinal axis
+            let rot = |v: anox_bsp::Vec3, ang: f32| {
+                let (s, c) = ang.to_radians().sin_cos();
+                // v' = v*c + (axis x v)*s + axis*(axis.v)*(1-c)
+                let cross = anox_bsp::Vec3 {
+                    x: axis.y * v.z - axis.z * v.y,
+                    y: axis.z * v.x - axis.x * v.z,
+                    z: axis.x * v.y - axis.y * v.x,
+                };
+                let d = axis.x * v.x + axis.y * v.y + axis.z * v.z;
+                anox_bsp::Vec3 {
+                    x: v.x * c + cross.x * s + axis.x * d * (1.0 - c),
+                    y: v.y * c + cross.y * s + axis.y * d * (1.0 - c),
+                    z: v.z * c + cross.z * s + axis.z * d * (1.0 - c),
+                }
+            };
+            let trace_at = |frac: f32, dir: anox_bsp::Vec3| {
+                let ang = -distance * frac; // world -> local
+                let to_local = |w: anox_bsp::Vec3, is_dir: bool| {
+                    if is_dir {
+                        rot(w, ang)
+                    } else {
+                        rot(anox_bsp::Vec3 { x: w.x - base.x, y: w.y - base.y, z: w.z - base.z }, ang)
+                    }
+                };
+                let corner_offsets = [
+                    anox_bsp::Vec3 { x: mins.x, y: mins.y, z: mins.z },
+                    anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: mins.z },
+                    anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: mins.z },
+                    anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
+                    anox_bsp::Vec3 { x: mins.x, y: mins.y, z: maxs.z },
+                    anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
+                    anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
+                    anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
+                ];
+                let corners = corner_offsets.map(|c| to_local(c, true));
+                let s_w = anox_bsp::Vec3 { x: center.x - dir.x * 250.0, y: center.y - dir.y * 250.0, z: center.z - dir.z * 250.0 };
+                let e_w = anox_bsp::Vec3 { x: center.x + dir.x * 250.0, y: center.y + dir.y * 250.0, z: center.z + dir.z * 250.0 };
+                bsp.trace_box_oriented(model.head_node, to_local(s_w, false), to_local(e_w, false), corners)
+            };
+            // Identity at 0 degrees: oriented trace must exactly match
+            // the plain axis-aligned local trace_box on all three axes.
+            for dir in [
+                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            ] {
+                let oriented = trace_at(0.0, dir);
+                let s_w = anox_bsp::Vec3 { x: center.x - dir.x * 250.0, y: center.y - dir.y * 250.0, z: center.z - dir.z * 250.0 };
+                let e_w = anox_bsp::Vec3 { x: center.x + dir.x * 250.0, y: center.y + dir.y * 250.0, z: center.z + dir.z * 250.0 };
+                let plain = bsp.trace_box(
+                    model.head_node,
+                    anox_bsp::Vec3 { x: s_w.x - base.x, y: s_w.y - base.y, z: s_w.z - base.z },
+                    anox_bsp::Vec3 { x: e_w.x - base.x, y: e_w.y - base.y, z: e_w.z - base.z },
+                    mins,
+                    maxs,
+                );
+                rot_identity_checked += 1;
+                if oriented.fraction != plain.fraction || oriented.start_solid != plain.start_solid {
+                    rot_identity_mismatch += 1;
+                    if rot_identity_mismatch <= 3 {
+                        println!(
+                            "{name}: rotating door model {model_idx} 0deg identity mismatch dir={dir:?} oriented={:.6} plain={:.6}",
+                            oriented.fraction, plain.fraction
+                        );
+                    }
+                }
+            }
+            let closed = trace_at(0.0, dir);
+            if closed.fraction < 1.0 {
+                rot_closed_blocked += 1;
+            }
+            let open = trace_at(1.0, dir);
+            if open.fraction >= 1.0 {
+                rot_open_passed += 1;
+                if distance.abs() >= 90.0 {
+                    rot_open_ge90_passed += 1;
+                }
+            }
+            if distance.abs() >= 90.0 {
+                rot_open_ge90 += 1;
+            }
+        }
     }
 
     println!(
         "trigger_changelevel exact containment: {trig_total} triggers, center_fail={trig_center_fail}, outside_but_exact={trig_outside_exact}, origin_nonzero={trig_origin_nonzero}, AABB-vs-exact interior-grid disagreements={trig_grid_disagree}/{trig_grid_samples} (informational)"
     );
+    println!(
+        "oriented trace identity: {orient_identity_checked} traces checked, {orient_identity_mismatch} mismatches (expect 0)"
+    );
+    println!(
+        "func_door_rotating oriented traces: {rot_total} doors, closed-blocked(thin axis)={rot_closed_blocked}, open-passed={rot_open_passed} (angle>=90deg: {rot_open_ge90_passed}/{rot_open_ge90} passed); door-local identity at 0deg: {rot_identity_checked} checked, {rot_identity_mismatch} mismatched (expect 0)"
+    );
+    if orient_identity_mismatch > 0 || rot_identity_mismatch > 0 {
+        eprintln!("FAIL: oriented-trace identity checks failed");
+        problems += 1;
+    }
     println!("{} maps checked, {problems} problems found", names.len());
     if problems == 0 {
         ExitCode::SUCCESS
