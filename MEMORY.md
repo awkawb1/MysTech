@@ -835,9 +835,22 @@ entries once they're no longer relevant.
   are the forward `bind_matrix` = `inverse(inv_bind_matrix)` (2,063
   bones / 125 files, max diff `3.1e-5`), stored all-zero in 16 whole
   files (incl. `rho`, `paco`, `stiletto`). The always-zero offsets
-  48/64/80 were that matrix's homogeneous column. Still unconfirmed:
-  the runtime role of the secondary vertex-pair `bones` records
-  (`raw[15] * 28`). The `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
+  48/64/80 were that matrix's homogeneous column. The secondary
+  vertex-pair `bones` records (`raw[15] * 28`, 12,517 records in 52
+  files) are now also resolved: `vertex_a`/`vertex_b` are mesh-local
+  vertex indices (19 out-of-bounds records, all `fatima_holo`'s LOD
+  carryover); `uv_b` (bytes 20..28) is `vertex_b`'s UV — deterministic
+  per `vertex_b`, matching some `tri_block` corner occurrence for
+  12,137/12,517 records (all exceptions: `fatima_holo` 302 + 13 in each
+  of six `grumpos` variants); `reserved` (bytes 8..16) is exporter
+  stack residue (mostly zero, `0xCDCDCDCD` in 628 records); and the
+  byte-16 float is an opaque exporter-internal accumulation/sort key
+  (always finite, median ≈500 in character files, heavy-tailed spikes
+  to 39M in `mys_tornado_3` — every geometric/UV/weight/cumulative
+  formula tested corpus-wide failed, so it is preserved verbatim and
+  documented as uninterpretable in `anox-ctc`'s module docs). Their
+  runtime role remains inferred from structure only. The
+  `.mda` `$BONE`/`$ANIP`/`$MRPH` cross-reference
   remains separate (targets `.md2` head-attachment rigs, not `.ctc`) - see
   the `.mda` head-attachment entry below for what was found there.
 - **`boots.mda`'s one `$TEST` blob doesn't decode**: the general armor
