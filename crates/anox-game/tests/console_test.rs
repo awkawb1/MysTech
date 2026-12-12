@@ -1,0 +1,206 @@
+//! Console cvar/bind execution tests (the deferred APE `Console` verbs
+//! surveyed across all 175 retail `.ape` files: bind 85, gl_fog 71,
+//! forcecursormode 40, pushbind/popbind 35, gamevar 30, invoke 14,
+//! fov/speed/mouse cvars, loadgame/savegame/quit/ui_* aliases).
+//!
+//! Drives `setmusicdir`-style sequences through the real
+//! `classify_ape_effects` + `process_ape_effects` pipeline against the
+//! zordos fixture, mirroring `dmusic_game_test.rs`'s harness.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anox_ape::{ApeEffect, ApeState};
+use anox_bsp::BspFile;
+use anox_game::{
+    classify_ape_effects, console_fov_deg, console_mouse_sens, console_noclip, console_slot_save_path,
+    console_walk_speed, parse_doors, process_ape_effects, resolve_bind_command, ApeEffectRuntime,
+    ApeEngineAction, PartyInventory, DEFAULT_MOUSE_SENS,
+};
+use anox_sound::AudioOutput;
+
+fn zordos_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("anox-{label}-{}-{nonce}", std::process::id()))
+}
+
+struct Harness {
+    bsp: BspFile,
+    doors: Vec<anox_render::DoorState>,
+    trains: Vec<anox_game::TrainState>,
+    inventory: PartyInventory,
+    catalog: HashMap<String, anox_game::ShopCatalogItem>,
+    runtime: ApeEffectRuntime,
+    audio: AudioOutput,
+    state: ApeState,
+    data_dir: String,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).unwrap()).unwrap();
+        let doors = parse_doors(&bsp);
+        Self {
+            bsp,
+            doors,
+            trains: Vec::new(),
+            inventory: PartyInventory::default(),
+            catalog: HashMap::new(),
+            runtime: ApeEffectRuntime::default(),
+            audio: AudioOutput::start(false),
+            state: ApeState::new(),
+            data_dir: unique_temp_dir("console").to_string_lossy().to_string(),
+        }
+    }
+
+    fn run(&mut self, effects: &[ApeEffect]) {
+        process_ape_effects(
+            effects,
+            &mut self.runtime,
+            &self.bsp,
+            &mut self.doors,
+            &mut self.trains,
+            &mut self.inventory,
+            &self.catalog,
+            &self.audio,
+            &self.data_dir,
+            None,
+            &mut self.state,
+        );
+    }
+
+    fn console(&mut self, cmd: &str) {
+        self.run(&[ApeEffect::Console(cmd.to_string())]);
+    }
+}
+
+#[test]
+fn classify_covers_bind_gamevar_invoke_and_cvar_verbs() {
+    let actions = classify_ape_effects(&[
+        ApeEffect::Console("bind ESCAPE \"invoke 83:1005\"".to_string()),
+        ApeEffect::Console("gamevar CURRENT_PLANET 1".to_string()),
+        ApeEffect::Console("invoke 83:1005".to_string()),
+        ApeEffect::Console("fov 90".to_string()),
+        ApeEffect::Console("gl_fog .0001 .3 1 .3".to_string()),
+        ApeEffect::Console("ui_playscene grumpos_scene4".to_string()),
+        ApeEffect::Console("a3_playambient automap_x".to_string()),
+        ApeEffect::Console("nosuchverb_xyz 1".to_string()),
+    ]);
+    assert!(matches!(&actions[0], ApeEngineAction::Bind { key, command } if key == "ESCAPE" && command == "invoke 83:1005"), "{actions:?}");
+    assert!(matches!(&actions[1], ApeEngineAction::SetGameVar { name, value } if name == "CURRENT_PLANET" && value == "1"));
+    assert!(matches!(&actions[2], ApeEngineAction::Invoke { flow } if flow == "83:1005"));
+    assert!(matches!(&actions[3], ApeEngineAction::SetConsoleVar { name, value } if name == "fov" && value == "90"));
+    assert!(matches!(&actions[4], ApeEngineAction::SetConsoleVar { name, .. } if name == "gl_fog"));
+    assert!(matches!(&actions[5], ApeEngineAction::PlayCine { script } if script == "grumpos_scene4"));
+    assert!(matches!(&actions[6], ApeEngineAction::PlayAmbient { script } if script == "automap_x"));
+    assert!(matches!(&actions[7], ApeEngineAction::Ignored { verb } if verb == "nosuchverb_xyz"));
+    // Aliases from the retail ±cmd pattern.
+    let alias = classify_ape_effects(&[ApeEffect::Console("alias +rage \"gamevar @ControlRage 1\"".to_string())]);
+    assert!(matches!(&alias[0], ApeEngineAction::Alias { name, body } if name == "+rage" && body == "gamevar @ControlRage 1"), "{alias:?}");
+}
+
+#[test]
+fn bind_stack_alias_and_dispatch_execute() {
+    let mut h = Harness::new();
+    h.console("bind ESCAPE \"invoke 83:1005\"");
+    h.console("bind i invoke 666:48");
+    h.console("alias +rage \"gamevar @ControlRage 1\"");
+    h.console("alias -rage \"gamevar @ControlRage 0\"");
+    h.console("bind mouse1 +rage");
+    assert_eq!(h.runtime.key_binds.get("escape").map(|s| s.as_str()), Some("invoke 83:1005"));
+    assert_eq!(h.runtime.key_binds.get("i").map(|s| s.as_str()), Some("invoke 666:48"));
+
+    // Press expands the +rage alias; release expands -rage.
+    assert_eq!(resolve_bind_command(&h.runtime, "mouse1", true).as_deref(), Some("gamevar @ControlRage 1"));
+    assert_eq!(resolve_bind_command(&h.runtime, "mouse1", false).as_deref(), Some("gamevar @ControlRage 0"));
+    // Plain binds fire on press only.
+    assert_eq!(resolve_bind_command(&h.runtime, "escape", true).as_deref(), Some("invoke 83:1005"));
+    assert_eq!(resolve_bind_command(&h.runtime, "escape", false), None);
+    assert_eq!(resolve_bind_command(&h.runtime, "f9", true), None);
+
+    // pushbind/popbind snapshot + restore.
+    h.console("pushbind");
+    h.console("unbind i");
+    assert!(!h.runtime.key_binds.contains_key("i"));
+    h.console("popbind");
+    assert_eq!(h.runtime.key_binds.get("i").map(|s| s.as_str()), Some("invoke 666:48"));
+
+    // unbindall clears binds but not aliases.
+    h.console("unbindall");
+    assert!(h.runtime.key_binds.is_empty());
+    assert!(h.runtime.aliases.contains_key("+rage"));
+}
+
+#[test]
+fn gamevar_sets_ape_state_and_pending_flags_queue() {
+    let mut h = Harness::new();
+    h.console("gamevar CURRENT_PLANET 3");
+    assert_eq!(h.state.get_float("CURRENT_PLANET"), 3.0);
+    h.console("gamevar anox_cursortrailstate 1; fov 60");
+    assert_eq!(h.state.get_float("anox_cursortrailstate"), 1.0);
+    assert_eq!(console_fov_deg(&h.runtime), 60.0);
+
+    h.console("invoke 83:1005");
+    assert_eq!(h.runtime.pending_invoke.as_deref(), Some("83:1005"));
+    h.console("savegame 8888");
+    assert_eq!(h.runtime.pending_save_slot.as_deref(), Some("8888"));
+    h.console("loadgame 903");
+    assert_eq!(h.runtime.pending_load_slot.as_deref(), Some("903"));
+    h.console("ui_closeallwindows");
+    assert!(h.runtime.pending_close_dialogue);
+    h.console("quit");
+    assert!(h.runtime.pending_quit);
+    // None of these were counted as ignored.
+    assert_eq!(h.runtime.ignored_counts.get("gamevar"), None);
+    assert_eq!(h.runtime.ignored_counts.get("invoke"), None);
+    assert_eq!(h.runtime.ignored_counts.get("fov"), None);
+
+    // Map-scoped clear drops pendings but keeps binds/cvars.
+    h.console("bind space \"invoke 111:5\"");
+    h.runtime.clear_map_scoped();
+    assert_eq!(h.runtime.pending_invoke, None);
+    assert!(!h.runtime.pending_quit);
+    assert!(h.runtime.key_binds.contains_key("space"));
+    assert_eq!(console_fov_deg(&h.runtime), 60.0);
+}
+
+#[test]
+fn cvar_helpers_read_stored_values() {
+    let mut h = Harness::new();
+    // Defaults before any console command.
+    assert_eq!(console_fov_deg(&h.runtime), 75.0);
+    assert_eq!(console_walk_speed(&h.runtime), anox_game::WALK_SPEED);
+    assert!(!console_noclip(&h.runtime));
+    assert_eq!(console_mouse_sens(&h.runtime), (DEFAULT_MOUSE_SENS, DEFAULT_MOUSE_SENS));
+
+    h.console("cl_forwardspeed 80; cl_sidespeed 80; noclip on; fov 150");
+    assert_eq!(console_walk_speed(&h.runtime), 80.0);
+    assert!(console_noclip(&h.runtime));
+    assert_eq!(console_fov_deg(&h.runtime), 150.0);
+
+    h.console("sensitivity 6");
+    let (yaw, pitch) = console_mouse_sens(&h.runtime);
+    assert!((yaw - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9, "sensitivity 6 doubles: {yaw}");
+    assert!((pitch - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9);
+
+    h.console("m_yaw 0.022");
+    let (yaw, pitch) = console_mouse_sens(&h.runtime);
+    assert!((yaw - 0.022).abs() < 1e-9, "m_yaw overrides yaw axis: {yaw}");
+    assert!((pitch - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9, "pitch keeps sensitivity scale: {pitch}");
+
+    // Stored-only cvars round-trip verbatim (gl_fog args preserved).
+    h.console("gl_fog .0001 .3 1 .3");
+    assert_eq!(h.runtime.console_vars.get("gl_fog").map(|s| s.as_str()), Some(".0001 .3 1 .3"));
+
+    // Slot paths are sanitized single filenames.
+    assert_eq!(console_slot_save_path("8888"), "savegame-8888.txt");
+    assert_eq!(console_slot_save_path("../evil/x"), "savegame-___evil_x.txt");
+    assert_eq!(console_slot_save_path(""), "savegame.txt");
+}

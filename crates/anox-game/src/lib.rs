@@ -3445,6 +3445,61 @@ pub enum ApeEngineAction {
     /// `APE_ARCADE_ReturnFromGame`: leaving a mini-game; clears transient
     /// 2D state (the interpreter's own close/finish flow ends the session).
     ArcadeReturnFromGame,
+    /// Console `bind <key> "<command>"`: Quake-style key binding, stored
+    /// in [`ApeEffectRuntime::key_binds`] and dispatched on key press by
+    /// the walking loop.
+    Bind {
+        key: String,
+        command: String,
+    },
+    /// Console `unbind <key>`.
+    Unbind {
+        key: String,
+    },
+    /// Console `unbindall`.
+    UnbindAll,
+    /// Console `pushbind`: snapshot current binds onto the bind stack.
+    PushBind,
+    /// Console `popbind`: restore the most recent bind-stack snapshot.
+    PopBind,
+    /// Console `alias <name> "<body>"` (`+name`/`-name` press-release
+    /// pairs are the observed retail shape).
+    Alias {
+        name: String,
+        body: String,
+    },
+    /// Console `gamevar <name> <value>`: sets an APE gamevar directly.
+    SetGameVar {
+        name: String,
+        value: String,
+    },
+    /// Console `invoke <bank:entry>`: execute an APE switch by flow id.
+    /// Drained by the walking loop against the active dialogue session's
+    /// file set (see `pending_invoke`).
+    Invoke {
+        flow: String,
+    },
+    /// Console `loadgame <slot>`.
+    LoadGame {
+        slot: String,
+    },
+    /// Console `savegame <slot>`.
+    SaveGameSlot {
+        slot: String,
+    },
+    /// Console `quit`.
+    QuitConsole,
+    /// Console `ui_closeallwindows`.
+    CloseAllWindows,
+    /// A surveyed retail console variable assignment (`gl_fog ...`,
+    /// `fov 90`, `cl_forwardspeed 80`, ...): stored in
+    /// [`ApeEffectRuntime::console_vars`]; receivers that exist in the
+    /// walking loop (fov, walk speed, mouse sensitivity, noclip) read
+    /// it back through the `console_*` helpers.
+    SetConsoleVar {
+        name: String,
+        value: String,
+    },
     /// A verb with no runtime execution yet (counted in
     /// [`ApeEffectRuntime::ignored_counts`]).
     Ignored {
@@ -3736,6 +3791,36 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
             "echo" => out.push(ApeEngineAction::Echo {
                 text: segment.replacen("echo", "", 1).trim().to_string(),
             }),
+            "bind" => out.push(ApeEngineAction::Bind {
+                key: arg(&args, 0),
+                command: args.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
+            }),
+            "unbind" => out.push(ApeEngineAction::Unbind { key: arg(&args, 0) }),
+            "unbindall" => out.push(ApeEngineAction::UnbindAll),
+            "pushbind" => out.push(ApeEngineAction::PushBind),
+            "popbind" => out.push(ApeEngineAction::PopBind),
+            "alias" => out.push(ApeEngineAction::Alias {
+                name: arg(&args, 0),
+                body: args.iter().skip(1).cloned().collect::<Vec<_>>().join(" "),
+            }),
+            "gamevar" => out.push(ApeEngineAction::SetGameVar {
+                name: arg(&args, 0),
+                value: arg(&args, 1),
+            }),
+            "invoke" => out.push(ApeEngineAction::Invoke { flow: arg(&args, 0) }),
+            "loadgame" => out.push(ApeEngineAction::LoadGame { slot: arg(&args, 0) }),
+            "savegame" => out.push(ApeEngineAction::SaveGameSlot { slot: arg(&args, 0) }),
+            "quit" => out.push(ApeEngineAction::QuitConsole),
+            "ui_closeallwindows" => out.push(ApeEngineAction::CloseAllWindows),
+            "ui_playscene" => out.push(ApeEngineAction::PlayCine { script: arg(&args, 0) }),
+            "ui_chainscripts" => out.push(ApeEngineAction::ChainScripts { scripts: args }),
+            "a3_playambient" => out.push(ApeEngineAction::PlayAmbient { script: arg(&args, 0) }),
+            _ if CONSOLE_VAR_NAMES.contains(&verb.as_str()) => {
+                out.push(ApeEngineAction::SetConsoleVar {
+                    name: verb.clone(),
+                    value: args.join(" "),
+                })
+            }
             _ => out.push(ApeEngineAction::Ignored { verb: verb.clone() }),
         }
     }
@@ -4766,6 +4851,28 @@ pub struct ApeEffectRuntime {
     /// Whether `loaded_music_segment` is a native `.sgt` render (vs the
     /// MP3 bridge), for `playmusicseg` logging on preload reuse.
     pub loaded_music_segment_native: bool,
+    /// Retail console variables by lowercase name (`gl_fog`, `fov`, ...)
+    /// as last set by APE Console commands, values kept as the raw
+    /// argument string. Binds, aliases, and cvars persist across maps
+    /// (retail console state is process-global, not map-scoped).
+    pub console_vars: BTreeMap<String, String>,
+    /// Key binds by lowercase key name (`escape`, `mouse1`, `space`, ...)
+    /// to console command strings, from APE `bind` commands.
+    pub key_binds: BTreeMap<String, String>,
+    /// `pushbind` snapshots of `key_binds` (most recent last).
+    pub bind_stack: Vec<BTreeMap<String, String>>,
+    /// Console aliases by lowercase name (including `+name`/`-name`).
+    pub aliases: BTreeMap<String, String>,
+    /// Pending `invoke <flow>` drained by the walking loop against the
+    /// active dialogue session's file set.
+    pub pending_invoke: Option<String>,
+    /// Pending console `savegame <slot>` / `loadgame <slot>` drained by
+    /// the walking loop (which owns the live eye/inventory state).
+    pub pending_save_slot: Option<String>,
+    pub pending_load_slot: Option<String>,
+    /// Pending console `quit` / `ui_closeallwindows`.
+    pub pending_quit: bool,
+    pub pending_close_dialogue: bool,
     /// Segment name currently occupying the mixer's music channel.
     pub playing_music_segment: Option<String>,
     /// `LoadApe`-loaded secondary APE files (Milestone 29), in load order,
@@ -4837,6 +4944,144 @@ impl ApeEffectRuntime {
         self.drawn_pics.clear();
         self.drawn_rects.clear();
         self.pending_mouse_pos = None;
+        // Console pendings are map-transition stale; binds/aliases/cvars
+        // deliberately persist (process-global retail console state).
+        self.pending_invoke = None;
+        self.pending_save_slot = None;
+        self.pending_load_slot = None;
+        self.pending_quit = false;
+        self.pending_close_dialogue = false;
+    }
+}
+
+/// Retail console variable names observed across the 175-file APE corpus
+/// (851 Console strings surveyed; counts in `MEMORY.md`'s APE entry).
+/// Assignments to these classify as [`ApeEngineAction::SetConsoleVar`]
+/// instead of `Ignored`; genuinely unknown verbs stay `Ignored`.
+const CONSOLE_VAR_NAMES: &[&str] = &[
+    "+mlook", "-actiona", "bbox", "bedvoladj", "battlewin", "cam_anoxmariomode", "caminit", "camkill",
+    "cl_footsteps", "cl_forwardspeed", "cl_sidespeed", "cylcam_yawbounds", "firstperson_pitchbounds",
+    "firstperson_yawbounds", "forcecursormode", "fov", "gl_cleartoblack", "gl_cursortrail", "gl_fog",
+    "goto", "loadflo", "m_pitch", "m_yaw", "mainmenu", "mm_open", "noclip", "photo_toggle", "r_drawentities",
+    "r_mapsizewarning", "rca", "resetbattle", "return", "sensitivity", "showbattlegrid", "subtitles",
+];
+
+/// First whitespace-separated console-var token parsed as `f32`.
+pub fn console_var_f32(runtime: &ApeEffectRuntime, name: &str) -> Option<f32> {
+    runtime
+        .console_vars
+        .get(name)
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|t| t.parse::<f32>().ok())
+}
+
+/// Console `fov <deg>` (retail vertical FOV), defaulting to the walking
+/// loop's historical 75 degrees.
+pub fn console_fov_deg(runtime: &ApeEffectRuntime) -> f32 {
+    console_var_f32(runtime, "fov")
+        .filter(|v| *v > 0.0)
+        .unwrap_or(75.0)
+        .clamp(20.0, 170.0)
+}
+
+/// Console `cl_forwardspeed <units/sec>` override of [`WALK_SPEED`]
+/// (retail temple sections set 30/80 for slow movement).
+pub fn console_walk_speed(runtime: &ApeEffectRuntime) -> f32 {
+    console_var_f32(runtime, "cl_forwardspeed")
+        .filter(|v| *v > 0.0)
+        .unwrap_or(WALK_SPEED)
+}
+
+/// Console `noclip on|1` toggle state.
+pub fn console_noclip(runtime: &ApeEffectRuntime) -> bool {
+    matches!(
+        runtime.console_vars.get("noclip").map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("on" | "1" | "true")
+    )
+}
+
+/// Default mouse-look sensitivity (radians per count), matching the
+/// walking loop's historical `MOUSE_SENS`.
+pub const DEFAULT_MOUSE_SENS: f32 = 0.0025;
+
+/// Per-axis mouse sensitivities `(yaw, pitch)` in radians per count,
+/// honoring console `sensitivity` (scales both by `value / 3.0`, the
+/// retail default) and absolute `m_yaw`/`m_pitch` overrides when set.
+pub fn console_mouse_sens(runtime: &ApeEffectRuntime) -> (f32, f32) {
+    let mut yaw = DEFAULT_MOUSE_SENS;
+    let mut pitch = DEFAULT_MOUSE_SENS;
+    if let Some(s) = console_var_f32(runtime, "sensitivity").filter(|v| *v > 0.0) {
+        let scale = s / 3.0;
+        yaw *= scale;
+        pitch *= scale;
+    }
+    if let Some(v) = console_var_f32(runtime, "m_yaw") {
+        yaw = v;
+    }
+    if let Some(v) = console_var_f32(runtime, "m_pitch") {
+        pitch = v;
+    }
+    (yaw, pitch)
+}
+
+/// Save-file path for a retail console save slot. Retail slot naming is
+/// not present in the shipped assets (`SAVE/` contains only the `GLOBAL`
+/// directory), so this mirrors this runtime's single-file `SAVE_PATH`
+/// convention with a sanitized slot suffix.
+pub fn console_slot_save_path(slot: &str) -> String {
+    let sanitized: String = slot
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if sanitized.is_empty() {
+        "savegame.txt".to_string()
+    } else {
+        format!("savegame-{sanitized}.txt")
+    }
+}
+
+/// Resolves a key press/release through the runtime bind table (with
+/// alias expansion, depth-bounded) to the console command string to
+/// execute, or `None` when the key is unbound. `+name` bodies fire their
+/// alias on press and the `-name` alias (or the literal `-name` verb)
+/// on release, matching the retail `alias +rage/-rage` pattern.
+pub fn resolve_bind_command(runtime: &ApeEffectRuntime, key: &str, pressed: bool) -> Option<String> {
+    let body = runtime.key_binds.get(&key.to_ascii_lowercase())?;
+    let expand = |runtime: &ApeEffectRuntime, cmd: &str| -> String {
+        let mut current = cmd.to_string();
+        for _ in 0..4 {
+            let (verb, _) = split_ape_command(&current);
+            match runtime.aliases.get(&verb.to_ascii_lowercase()) {
+                Some(alias_body) => current = alias_body.clone(),
+                None => break,
+            }
+        }
+        current
+    };
+    if pressed {
+        Some(expand(runtime, body))
+    } else if let Some(stripped) = body.trim().strip_prefix('+') {
+        let minus = format!("-{stripped}");
+        Some(expand(runtime, &minus))
+    } else {
+        None
+    }
+}
+
+/// Maps a winit `KeyCode` to the lowercase retail bind name
+/// (`escape`, `space`, `i`, `f1`, ...), from the debug representation.
+pub fn bind_key_name(code: &KeyCode) -> Option<String> {
+    let debug = format!("{code:?}");
+    let name = debug
+        .strip_prefix("Key")
+        .or_else(|| debug.strip_prefix("Digit"))
+        .unwrap_or(&debug);
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() || lower == "undefined" {
+        None
+    } else {
+        Some(lower)
     }
 }
 
@@ -6104,6 +6349,59 @@ pub fn process_ape_effects(
                 runtime.drawn_rects.clear();
                 runtime.pending_mouse_pos = None;
                 println!("ape-effect: ape_arcade_returnfromgame (2D controls cleared)");
+            }
+            ApeEngineAction::Bind { key, command } => {
+                runtime.key_binds.insert(key.to_ascii_lowercase(), command.clone());
+                println!("ape-effect: bind {key} {command:?}");
+            }
+            ApeEngineAction::Unbind { key } => {
+                runtime.key_binds.remove(&key.to_ascii_lowercase());
+            }
+            ApeEngineAction::UnbindAll => {
+                runtime.key_binds.clear();
+                println!("ape-effect: unbindall");
+            }
+            ApeEngineAction::PushBind => {
+                runtime.bind_stack.push(runtime.key_binds.clone());
+            }
+            ApeEngineAction::PopBind => {
+                if let Some(prev) = runtime.bind_stack.pop() {
+                    runtime.key_binds = prev;
+                }
+            }
+            ApeEngineAction::Alias { name, body } => {
+                runtime.aliases.insert(name.to_ascii_lowercase(), body.clone());
+                println!("ape-effect: alias {name} {body:?}");
+            }
+            ApeEngineAction::SetGameVar { name, value } => {
+                match value.trim().parse::<f32>() {
+                    Ok(v) => ape_state.set_float(name, v),
+                    Err(_) => ape_state.set_string(name, value),
+                }
+                println!("ape-effect: gamevar {name} = {value}");
+            }
+            ApeEngineAction::Invoke { flow } => {
+                runtime.pending_invoke = Some(flow.clone());
+                println!("ape-effect: invoke {flow} (queued for dialogue session)");
+            }
+            ApeEngineAction::LoadGame { slot } => {
+                runtime.pending_load_slot = Some(slot.clone());
+                println!("ape-effect: loadgame {slot} (queued)");
+            }
+            ApeEngineAction::SaveGameSlot { slot } => {
+                runtime.pending_save_slot = Some(slot.clone());
+                println!("ape-effect: savegame {slot} (queued)");
+            }
+            ApeEngineAction::QuitConsole => {
+                runtime.pending_quit = true;
+                println!("ape-effect: quit (queued)");
+            }
+            ApeEngineAction::CloseAllWindows => {
+                runtime.pending_close_dialogue = true;
+            }
+            ApeEngineAction::SetConsoleVar { name, value } => {
+                runtime.console_vars.insert(name.to_ascii_lowercase(), value.clone());
+                println!("ape-effect: console {name} {value}");
             }
             ApeEngineAction::Echo { text } => println!("ape-echo: {text}"),
             ApeEngineAction::Ignored { verb } => {
@@ -8422,7 +8720,6 @@ fn run_walking(
     }
     let mut elevator_inside: HashSet<usize> = HashSet::new();
     let mut last_ui_key: UiStateKey = (None, None, None, None, (0, 0));
-    const MOUSE_SENS: f32 = 0.0025;
     // `Option` so the map-transition sites below (`trigger_changelevel`
     // crossings and `F7` quickload) can drop the old `LiveRenderer` (and
     // its `wgpu::Surface`) via `.take()` - see the note in `run_save_demo`
@@ -8467,8 +8764,22 @@ fn run_walking(
         .run(move |event, elwt| match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => elwt.exit(),
             Event::WindowEvent { event: WindowEvent::Resized(size), .. } => renderer.as_mut().unwrap().resize(size.width, size.height),
-            Event::WindowEvent { event: WindowEvent::MouseInput { state: mouse_state, .. }, .. } => {
+            Event::WindowEvent { event: WindowEvent::MouseInput { state: mouse_state, button, .. }, .. } => {
                 let mouse_pressed = mouse_state == ElementState::Pressed;
+                // Console bind dispatch (`bind mouse1 "..."`): fire the
+                // bound command on press/release through the normal
+                // APE-effect pipeline.
+                let mouse_bind = match button {
+                    MouseButton::Left => Some("mouse1"),
+                    MouseButton::Right => Some("mouse2"),
+                    MouseButton::Middle => Some("mouse3"),
+                    _ => None,
+                };
+                if let Some(key) = mouse_bind {
+                    if let Some(cmd) = resolve_bind_command(&effect_runtime, key, mouse_pressed) {
+                        pending_ape_effects.push(anox_ape::ApeEffect::Console(cmd));
+                    }
+                }
                 mouse_left_down = mouse_pressed;
                 let game_window_active = ape_dialogue
                     .as_ref()
@@ -8560,6 +8871,22 @@ fn run_walking(
                 }
                 if matches!(code, KeyCode::KeyE | KeyCode::Enter) {
                     confirm_held = pressed;
+                }
+                // Console bind dispatch: a bound key additionally fires
+                // its command string through the APE-effect pipeline
+                // (retail binds mostly target `invoke <flow>` during
+                // scripted sequences; releases fire `-name` aliases).
+                if let Some(key_name) = bind_key_name(&code) {
+                    let bind_cmd = if pressed && !repeat {
+                        resolve_bind_command(&effect_runtime, &key_name, true)
+                    } else if !pressed {
+                        resolve_bind_command(&effect_runtime, &key_name, false)
+                    } else {
+                        None
+                    };
+                    if let Some(cmd) = bind_cmd {
+                        pending_ape_effects.push(anox_ape::ApeEffect::Console(cmd));
+                    }
                 }
                 if pressed && !repeat && code == KeyCode::F9 {
                     let mut m = audio.mixer().lock().unwrap();
@@ -8968,8 +9295,9 @@ fn run_walking(
                     .as_ref()
                     .is_some_and(|s| is_ape_game_window(&s.active));
                 if cursor_grabbed && !menu_open && !effect_runtime.dialogue_camera.is_active() && !game_window_active {
-                    yaw -= delta.0 as f32 * MOUSE_SENS;
-                    pitch = (pitch - delta.1 as f32 * MOUSE_SENS).clamp(-89f32.to_radians(), 89f32.to_radians());
+                    let (yaw_sens, pitch_sens) = console_mouse_sens(&effect_runtime);
+                    yaw -= delta.0 as f32 * yaw_sens;
+                    pitch = (pitch - delta.1 as f32 * pitch_sens).clamp(-89f32.to_radians(), 89f32.to_radians());
                 }
                 // Milestone 30: track the virtual mouse for func_mousex/y
                 // and 2D-control hover/clicks (scaled to 640x480 space).
@@ -8990,6 +9318,78 @@ fn run_walking(
                 let now = Instant::now();
                 let dt = (now - last_frame).as_secs_f32().min(0.1);
                 last_frame = now;
+
+                // Console-effect drains queued by process_ape_effects:
+                // quit / close-all-windows / slot save+load (the slot
+                // paths mirror the F5/F7 quicksave handlers below).
+                if effect_runtime.pending_quit {
+                    effect_runtime.pending_quit = false;
+                    println!("walking: console quit");
+                    elwt.exit();
+                }
+                if effect_runtime.pending_close_dialogue {
+                    effect_runtime.pending_close_dialogue = false;
+                    ape_dialogue = None;
+                    active_dialogue = None;
+                }
+                if let Some(slot) = effect_runtime.pending_save_slot.take() {
+                    let path = console_slot_save_path(&slot);
+                    let save = SaveGame {
+                        map_name: scene.map_name.clone(),
+                        eye,
+                        yaw,
+                        pitch,
+                        vertical_vel,
+                        populate,
+                        inventory: inventory.clone(),
+                        quest_log: quest_log.clone(),
+                        ape_state: ape_state.clone(),
+                    };
+                    match save_game(&path, &save) {
+                        Ok(()) => println!(
+                            "console savegame {slot}: saved to {path}: map={}, eye={eye:?}, credits={}",
+                            scene.map_name, inventory.credits
+                        ),
+                        Err(e) => eprintln!("console savegame {slot} failed: {e}"),
+                    }
+                }
+                if let Some(slot) = effect_runtime.pending_load_slot.take() {
+                    let path = console_slot_save_path(&slot);
+                    if let Some(save) = load_game(&path) {
+                        if save.map_name != scene.map_name {
+                            let new_scene = load_scene(&data_dir, &save.map_name, populate);
+                            drop(renderer.take());
+                            renderer = Some(
+                                pollster::block_on(LiveRenderer::new(
+                                    window.clone(),
+                                    &new_scene.map_mesh,
+                                    &new_scene.map_textures,
+                                    &new_scene.models,
+                                    new_scene.skybox.as_ref(),
+                                ))
+                                .expect("create live renderer for loaded map"),
+                            );
+                            scene = new_scene;
+                            monster_defeated.clear();
+                            effect_runtime.clear_map_scoped();
+                            pending_ape_effects.clear();
+                        }
+                        eye = save.eye;
+                        yaw = save.yaw;
+                        pitch = save.pitch;
+                        vertical_vel = save.vertical_vel;
+                        inventory = save.inventory;
+                        quest_log = save.quest_log;
+                        ape_state = save.ape_state;
+                        active_dialogue = None;
+                        ape_dialogue = None;
+                        menu_open = false;
+                        last_ui_key = (None, None, None, None, (0, 0));
+                        println!("console loadgame {slot}: loaded from {path}: map={}, eye={eye:?}, credits={}", scene.map_name, inventory.credits);
+                    } else {
+                        println!("console loadgame {slot}: no save file found at {path}");
+                    }
+                }
 
                 if let Some(bstate) = battle.as_mut() {
                     let outcome = battle_advance(bstate, dt, &mut battle_elapsed, &mut battle_ui_dirty);
@@ -9114,6 +9514,79 @@ fn run_walking(
                             }
                         }
                     }
+                    // Console `invoke <flow>` drain: execute the target
+                    // switch in its owning file (map file or a LoadApe'd
+                    // file) against the live dialogue session, mirroring
+                    // the tick transition logic above.
+                    if let Some(flow) = effect_runtime.pending_invoke.take() {
+                        if let Some(session) = ape_dialogue.take() {
+                            let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
+                            let npc_index = session.npc_index;
+                            let source = session.source.clone();
+                            let mut return_stack = session.return_stack.clone();
+                            let mut handled = false;
+                            if let Some(switch_id) = anox_ape::parse_flow_id(&flow) {
+                                if let Some((label, ape)) = files
+                                    .iter()
+                                    .find(|(_, f)| f.switches.iter().any(|s| s.id == switch_id))
+                                {
+                                    let label = label.clone();
+                                    let mut result = ape.execute_switch(switch_id, &mut ape_state);
+                                    let next_session = if result.closed {
+                                        resume_return_window(&files, &mut return_stack, &ape_state)
+                                            .map(|(src, active)| {
+                                                let mut s = multi_session(&files, npc_index, src, active);
+                                                s.return_stack = return_stack.clone();
+                                                s
+                                            })
+                                    } else if let Some(target) = result.next_window.or(result.goto_target) {
+                                        if result.via_gosub {
+                                            return_stack.push((source.clone(), session.active.window_id));
+                                        }
+                                        enter_window_multi(
+                                            &files,
+                                            target,
+                                            source.clone(),
+                                            &mut ape_state,
+                                            &mut result.effects,
+                                            &mut return_stack,
+                                        )
+                                        .map(|(src, active)| {
+                                            let mut s = multi_session(&files, npc_index, src, active);
+                                            s.return_stack = return_stack.clone();
+                                            s
+                                        })
+                                    } else {
+                                        files
+                                            .iter()
+                                            .find(|(l, _)| l == &label)
+                                            .and_then(|(_, f)| f.refresh_window(session.active.window_id, &ape_state))
+                                            .map(|active| {
+                                                let selected = session
+                                                    .selected_choice
+                                                    .min(active.choices.len().saturating_sub(1));
+                                                let mut s = multi_session(&files, npc_index, label.clone(), active);
+                                                s.selected_choice = selected;
+                                                s.return_stack = return_stack.clone();
+                                                s
+                                            })
+                                    };
+                                    pending_ape_effects.extend(result.effects.iter().cloned());
+                                    sync_ape_quest_state(&mut quest_log, &mut ape_state);
+                                    sync_ape_inventory_state(&mut inventory, &ape_state);
+                                    println!("walking: invoke {flow} executed (switch {switch_id} in {label:?})");
+                                    ape_dialogue = next_session;
+                                    handled = true;
+                                }
+                            }
+                            if !handled {
+                                println!("walking: invoke {flow} unresolved against the dialogue file set, dropped");
+                                ape_dialogue = Some(session);
+                            }
+                        } else {
+                            println!("walking: invoke {flow} with no active dialogue session, dropped");
+                        }
+                    }
                     pending_ape_effects.extend(std::mem::take(&mut effect_runtime.entry_effects));
                     if ape_dialogue.is_none() && active_dialogue.is_none() && effect_runtime.shop_session.is_none() {
                         effect_runtime.dialogue_camera.clear();
@@ -9179,7 +9652,7 @@ fn run_walking(
                             wish -= right;
                         }
                     }
-                    let wish = if wish.length_squared() > 0.0 { wish.normalize() * WALK_SPEED } else { Vec3::ZERO };
+                    let wish = if wish.length_squared() > 0.0 { wish.normalize() * console_walk_speed(&effect_runtime) } else { Vec3::ZERO };
 
                     update_doors(&mut scene.doors, eye, PLAYER_MINS, PLAYER_MAXS, dt);
                     // Milestone 29 trains: advance `func_train` movers,
@@ -9236,10 +9709,22 @@ fn run_walking(
                             fire_train_target(&mut effect_runtime, &scene.bsp, &mut scene.trains, name);
                         }
                     }
-                    let (new_eye, new_vz, _grounded) =
-                        step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
-                    eye = new_eye;
-                    vertical_vel = new_vz;
+                    if console_noclip(&effect_runtime) {
+                        // Console `noclip on`: free-fly inside walking mode
+                        // (horizontal wish + jump lift, no collision).
+                        let lift = if jump_pressed && !dialogue_active && !menu_open {
+                            Vec3::Z * console_walk_speed(&effect_runtime)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        eye += (wish + lift) * dt;
+                        vertical_vel = 0.0;
+                    } else {
+                        let (new_eye, new_vz, _grounded) =
+                            step_physics(&scene.bsp, &scene.solids, &scene.doors, eye, vertical_vel, wish, jump_pressed && !dialogue_active && !menu_open, dt);
+                        eye = new_eye;
+                        vertical_vel = new_vz;
+                    }
 
                     for cl in &scene.changelevels {
                         if scene.bsp.point_in_model(cl.model_idx, to_bsp_vec(eye)) {
@@ -9514,7 +9999,7 @@ fn run_walking(
                             .dialogue_camera
                             .frame(eye, forward_look, fallback_point, dt);
                         let view = Mat4::look_at_rh(render_eye, render_eye + render_look, Vec3::Z);
-                        let proj = Mat4::perspective_rh(75f32.to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
+                        let proj = Mat4::perspective_rh(console_fov_deg(&effect_runtime).to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
                         let view_proj = proj * view;
 
                         let cam_right = render_look.cross(Vec3::Z).normalize_or_zero();

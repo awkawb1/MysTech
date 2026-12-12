@@ -366,8 +366,10 @@ fn ape_effects_classify_into_engine_actions() {
         spawn_target: Some("fromwhitendon".to_string()),
     }));
     assert!(actions.contains(&ApeEngineAction::StartBattle { number: 0 }));
-    assert!(actions.contains(&ApeEngineAction::Ignored {
-        verb: "invoke".to_string()
+    // `invoke` executes natively now (queued for the dialogue session);
+    // see tests/console_test.rs for the full console-verb coverage.
+    assert!(actions.contains(&ApeEngineAction::Invoke {
+        flow: "12:3020".to_string()
     }));
     assert!(actions.contains(&ApeEngineAction::FireTarget {
         name: "backdoor".to_string()
@@ -1635,5 +1637,5 @@ fn getbug_awards_persistent_inventory_and_updates_ape_queries() {
     );
     assert_eq!(inventory.items.get("PurpleBeetle"), Some(&3));
     assert_eq!(state.item_count("purplebeetle"), 3);
-    assert!(runtime.ignored_counts.get("getbug").is_none());
+    assert!(!runtime.ignored_counts.contains_key("getbug"));
 }
