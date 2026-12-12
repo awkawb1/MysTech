@@ -9,19 +9,19 @@ use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
     battle_force_victory, battle_grid_particles, changelevel_volumes, clamp_yaw_degrees,
-    classify_ape_effects, craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs,
-    mario_orbit_frame, parse_doors, party_member_spec, photo_crosshair, photo_in_frame,
-    photo_target_origin, pick_waypoints, process_ape_effects, rearm_monster_triggers,
-    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
-    save_tga_rgb24, shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels,
-    split_ape_command, standing_on_train, start_ape_dialogue, start_ape_dialogue_multi,
-    step_physics, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
-    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
-    ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
-    ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
-    MystechIngredient, MystechRecipe, PartyInventory, PhotoTarget, PhotoTargetKind, PlayerBox,
-    QuestLog, SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
-    WALK_SPEED,
+    classify_ape_effects, craft_mystech, drop_to_floor, fire_train, follower_pose, load_game,
+    load_map_npcs, mario_orbit_frame, parse_doors, party_member_spec, photo_crosshair,
+    photo_in_frame, photo_target_origin, pick_waypoints, process_ape_effects,
+    rearm_monster_triggers, resolve_battlestart_bed, resolve_equipped_weapons,
+    resolve_music_segment_clip, save_game, save_tga_rgb24, shop_buy_selected, shop_rows,
+    shop_sell_selected, solid_submodels, split_ape_command, standing_on_train, start_ape_dialogue,
+    start_ape_dialogue_multi, step_physics, swap_in_party_member, sync_ape_inventory_state,
+    sync_ape_quest_state, sync_ape_state_from_inventory, sync_ape_state_from_quest_log,
+    update_doors, update_trains, ApeEffectRuntime, ApeEngineAction, BattleCombatant,
+    CraftedMystech, DrawnPic, ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng,
+    MystechCraftError, MystechIngredient, MystechRecipe, PartyInventory, PhotoTarget,
+    PhotoTargetKind, PlayerBox, QuestLog, SaveGame, ShopCatalogItem, ShopMode, TrainState,
+    TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
 };
 use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
@@ -2009,4 +2009,26 @@ fn old_save_without_seen_intro_lines_loads_empty() {
         loaded.seen_intros.is_empty(),
         "pre-seen-intro saves start empty"
     );
+}
+
+#[test]
+fn follower_pose_leader_and_trail_slots() {
+    let ground = Vec3::new(100.0, 0.0, -200.0);
+    let trail: Vec<Vec3> = (0..8)
+        .map(|i| Vec3::new(100.0 - 20.0 * (i as f32 + 1.0), 0.0, -200.0))
+        .collect();
+    // Leader at the current ground point facing heading yaw.
+    let (pos, face) = follower_pose(0, ground, &trail, 0.5);
+    assert_eq!(pos, ground);
+    assert_eq!(face, 0.5);
+    // Slot 1: trail[1] (40 units back along -X), lateral -14 on Y, facing +X.
+    let (pos, face) = follower_pose(1, ground, &trail, 0.0);
+    assert_eq!(pos, Vec3::new(60.0, -14.0, -200.0));
+    assert!((face - 0.0).abs() < 1e-6, "faces along trail: {face}");
+    // Slot 2: trail[3] (80 back), lateral +14.
+    let (pos, _) = follower_pose(2, ground, &trail, 0.0);
+    assert_eq!(pos, Vec3::new(20.0, 14.0, -200.0));
+    // Short trail falls back to the ground point.
+    let (pos, _) = follower_pose(2, ground, &[], 0.0);
+    assert_eq!(pos, Vec3::new(100.0, 14.0, -200.0));
 }

@@ -1432,9 +1432,8 @@ entries once they're no longer relevant.
   a wall panel (headless render there shows wall/void; the
   pulled-in framing through the gunshop doorway is sane).
   `cam_anoxmariomode 0`/`camkill` (Killed) and `caminit firstperson`
-  keep the head eye. Still not reproduced: party-follow rendering
-  in exploration (the orbit frames the unseen leader's head point;
-  pre-existing gap — static NPC models only). Verified by
+  keep the head eye. Party-follow rendering was resolved in the
+  next entry below. Verified by
   mario_orbit_frame_orbits_behind_and_above (game_test) + inspected
   populated orbit-framing renders at ideal and pulled-in spots.
   "Intro cutscene seen-once gating": the Open/unverified entry above
@@ -1449,6 +1448,26 @@ entries once they're no longer relevant.
   in the map-entry switches) is not reproduced — seen-once per
   playthrough is the behavior contract. Verified by save
   round-trip + old-format load tests (game_test).
+  "Party-follow rendering": appends static-pose party models
+  (`append_party_followers`: .ctc frame-0 with the battle path's
+  -90° yaw offset, else static .md2 via entity.dat) at run_walking
+  entry (renderer rebuilt to include them), in walking_load_map,
+  and at both cross-map load sites (F7/console loadgame manual
+  reloads bypass walking_load_map — caught by review, not by
+  compiler). Per frame: leader at the player ground point facing
+  heading yaw; slots 1/2 at sampled trail points (16u spacing,
+  newest-first, alternating ±14 lateral, facing along the trail)
+  via follower_pose/sync_party_followers (renderer + scene.models
+  transform sync, the battle pattern). Party swaps (and same-map
+  loads changing the party) are caught by a per-frame composition
+  check -> truncate to pre_follower_model_count, re-append,
+  rebuild renderer. Battle start/end truncation already brackets
+  followers correctly. Limits: static poses (no walk cycle — same
+  as populated NPCs), no follower collision (sharp corners can
+  clip). Verified by follower_pose_leader_and_trail_slots
+  (game_test) + a temporary-example render (deleted after use):
+  populated zordos from the Mario orbit framing — Boots leading,
+  Stiletto/Grumpos trailing behind toward camera.
 
 ## Workflow conventions
 

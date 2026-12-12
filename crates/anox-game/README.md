@@ -90,7 +90,8 @@ Authoritative detail is in the `//!` module docs in `src/lib.rs` and the
   walking physics, battle verbs `battlewin`/`resetbattle`, render
   toggles `r_drawentities`/`gl_cleartoblack`, and camera modes
   (`caminit`/`camkill`/`cam_anoxmariomode` with firstperson/cylcam
-  bounds and the Mario orbit follow-cam), the `showbattlegrid` tactical-grid overlay, the
+  bounds and the Mario orbit follow-cam with party-follow trail
+  rendering), the `showbattlegrid` tactical-grid overlay, the
   `gl_cursortrail` ghost-cursor trail, and Cordicam photo mode
   (`photo_toggle`/`photo_findentity` evidence captures)),
   party/camera queries, door targets, queued `playscene`/`chainscripts`,

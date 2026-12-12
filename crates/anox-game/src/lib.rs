@@ -9214,10 +9214,14 @@ fn walking_load_map(
     ape_state: &mut anox_ape::ApeState,
     monster_defeated: &mut HashSet<usize>,
     runtime: &mut ApeEffectRuntime,
+    followers: &mut Vec<FollowerRecord>,
+    pre_follower_model_count: &mut usize,
 ) {
     println!("walking: loading map {map_name} (spawn target {spawn_target:?})");
     ape_state.engine.maptime_ms = 0.0;
-    let new_scene = load_scene(data_dir, map_name, populate);
+    let mut new_scene = load_scene(data_dir, map_name, populate);
+    *pre_follower_model_count = new_scene.models.len();
+    *followers = append_party_followers(data_dir, &mut new_scene, &inventory.active_party);
     let (spawn_origin, _spawn_angle) =
         find_spawn_point(&new_scene.bsp, spawn_target).unwrap_or((Vec3::ZERO, 0.0));
     *eye = drop_to_floor(
@@ -9437,7 +9441,7 @@ const SAVE_PATH: &str = "savegame.txt";
 fn run_walking(
     mut scene: Scene,
     hud: HudAssets,
-    renderer: LiveRenderer,
+    mut renderer: LiveRenderer,
     window: Arc<Window>,
     event_loop: EventLoop<()>,
     data_dir: String,
@@ -9547,6 +9551,24 @@ fn run_walking(
             sync_ape_inventory_state(&mut inventory, &ape_state);
         }
     }
+    // Exploration party followers (static poses trailing the player):
+    // appended before the renderer wrap below so the initial upload
+    // includes them; rebuilt on party swaps and map loads.
+    let mut pre_follower_model_count = scene.models.len();
+    let mut follower_party = inventory.active_party.clone();
+    let mut followers = append_party_followers(&data_dir, &mut scene, &follower_party);
+    if !followers.is_empty() {
+        drop(renderer);
+        renderer = pollster::block_on(LiveRenderer::new(
+            window.clone(),
+            &scene.map_mesh,
+            &scene.map_textures,
+            &scene.models,
+            scene.skybox.as_ref(),
+        ))
+        .expect("create live renderer with party followers");
+    }
+    let mut follower_trail: Vec<Vec3> = Vec::new();
     let mut elevator_inside: HashSet<usize> = HashSet::new();
     let mut last_ui_key: UiStateKey = (None, None, None, None, (0, 0));
     // `Option` so the map-transition sites below (`trigger_changelevel`
@@ -10208,7 +10230,11 @@ fn run_walking(
                     KeyCode::F7 if pressed && !repeat => {
                         if let Some(save) = load_game(SAVE_PATH) {
                             if save.map_name != scene.map_name {
-                                let new_scene = load_scene(&data_dir, &save.map_name, populate);
+                                let mut new_scene = load_scene(&data_dir, &save.map_name, populate);
+                                pre_follower_model_count = new_scene.models.len();
+                                followers = append_party_followers(&data_dir, &mut new_scene, &save.inventory.active_party);
+                                follower_party = save.inventory.active_party.clone();
+                                follower_trail.clear();
                                 drop(renderer.take());
                                 renderer = Some(
                                     pollster::block_on(LiveRenderer::new(
@@ -10329,7 +10355,11 @@ fn run_walking(
                     let path = console_slot_save_path(&slot);
                     if let Some(save) = load_game(&path) {
                         if save.map_name != scene.map_name {
-                            let new_scene = load_scene(&data_dir, &save.map_name, populate);
+                            let mut new_scene = load_scene(&data_dir, &save.map_name, populate);
+                            pre_follower_model_count = new_scene.models.len();
+                            followers = append_party_followers(&data_dir, &mut new_scene, &save.inventory.active_party);
+                            follower_party = save.inventory.active_party.clone();
+                            follower_trail.clear();
                             drop(renderer.take());
                             renderer = Some(
                                 pollster::block_on(LiveRenderer::new(
@@ -10727,6 +10757,8 @@ fn run_walking(
                                 &mut ape_state,
                                 &mut monster_defeated,
                                 &mut effect_runtime,
+                                &mut followers,
+                                &mut pre_follower_model_count,
                             );
                             active_dialogue = None;
                             ape_dialogue = None;
@@ -10844,6 +10876,8 @@ fn run_walking(
                                 &mut ape_state,
                                 &mut monster_defeated,
                                 &mut effect_runtime,
+                                &mut followers,
+                                &mut pre_follower_model_count,
                             );
                             active_dialogue = None;
                             ape_dialogue = None;
@@ -11070,6 +11104,42 @@ fn run_walking(
                             dt,
                         );
 
+                        {
+                            let ground = eye - Vec3::new(0.0, 0.0, PLAYER_EYE_HEIGHT);
+                            let sample = follower_trail
+                                .first()
+                                .map(|p| ground.distance_squared(*p) > 256.0)
+                                .unwrap_or(true);
+                            if sample {
+                                follower_trail.insert(0, ground);
+                                follower_trail.truncate(24);
+                            }
+                            if inventory.active_party != follower_party {
+                                scene.models.truncate(pre_follower_model_count);
+                                followers =
+                                    append_party_followers(&data_dir, &mut scene, &inventory.active_party);
+                                follower_party = inventory.active_party.clone();
+                                drop(renderer.take());
+                                renderer = Some(
+                                    pollster::block_on(LiveRenderer::new(
+                                        window.clone(),
+                                        &scene.map_mesh,
+                                        &scene.map_textures,
+                                        &scene.models,
+                                        scene.skybox.as_ref(),
+                                    ))
+                                    .expect("create live renderer for party followers"),
+                                );
+                            }
+                            sync_party_followers(
+                                renderer.as_mut().unwrap(),
+                                &mut scene,
+                                &followers,
+                                ground,
+                                &follower_trail,
+                                yaw,
+                            );
+                        }
                         let d_xforms = combined_submodel_transforms(&scene.doors, &scene.trains);
                         let visible = visible_faces_for(&scene.bsp, scene.pvs.as_ref(), &scene.face_clusters, &scene.all_face_indices, render_eye);
                         match renderer.as_mut().unwrap().render_with_doors(view_proj, render_eye, Some(&visible), &d_xforms) {
@@ -11511,6 +11581,122 @@ fn append_entity_combatant(
         });
     }
     Some((indices, min_z))
+}
+
+/// One exploration party-follower model set (static pose, appended to
+/// `Scene::models` at map load and transformed per frame by
+/// [`sync_party_followers`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FollowerRecord {
+    pub member: String,
+    pub indices: Vec<usize>,
+    pub min_z: f32,
+    pub yaw_offset_deg: f32,
+}
+
+/// Appends static-pose models for `active_party` to `scene.models`
+/// (skinned `.ctc` frame-0 where a dedicated model exists, static
+/// `.md2` via `entity.dat` otherwise — the same paths battle loading
+/// uses). Models are placed at the origin; per-frame
+/// [`sync_party_followers`] poses them. Returns the follower records
+/// (slots with no resolvable model are skipped).
+pub fn append_party_followers(
+    data_dir: &str,
+    scene: &mut Scene,
+    active_party: &[String; 3],
+) -> Vec<FollowerRecord> {
+    let mut archive = match AdatArchive::open(format!("{data_dir}/MODELS.dat")) {
+        Ok(a) => a,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(entity_bytes) = archive.extract("entity.dat") else {
+        return Vec::new();
+    };
+    let Ok(table) = EntityTable::parse(&entity_bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for name in active_party {
+        let spec = party_member_spec(name);
+        let appended = if let Some(ctc_path) = spec.ctc_path {
+            append_ctc_combatant(&mut archive, ctc_path, Vec3::ZERO, -90.0, &mut scene.models)
+                .map(|(indices, min_z)| (indices, min_z, -90.0))
+        } else {
+            append_entity_combatant(
+                &mut archive,
+                &table,
+                spec.classname,
+                Vec3::ZERO,
+                0.0,
+                &mut scene.models,
+            )
+            .map(|(indices, min_z)| (indices, min_z, 0.0))
+        };
+        if let Some((indices, min_z, yaw_offset_deg)) = appended {
+            if !indices.is_empty() {
+                out.push(FollowerRecord {
+                    member: name.clone(),
+                    indices,
+                    min_z,
+                    yaw_offset_deg,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Follower slot pose: slot 0 (leader) stands at the current ground
+/// point facing `yaw`; later slots take ground-trail points (newest
+/// first, sampled >=16 units apart) with alternating lateral offsets
+/// (slot 1 left -14, slot 2 right +14), facing along the trail.
+pub fn follower_pose(slot: usize, ground: Vec3, trail: &[Vec3], yaw: f32) -> (Vec3, f32) {
+    if slot == 0 {
+        return (ground, yaw);
+    }
+    let idx = slot * 2 - 1;
+    let back = trail.get(idx).copied().unwrap_or(ground);
+    let ahead = if idx == 0 {
+        ground
+    } else {
+        trail.get(idx - 1).copied().unwrap_or(back)
+    };
+    let dir = Vec3::new(ahead.x - back.x, ahead.y - back.y, 0.0);
+    let face = if dir.length_squared() > 1e-4 {
+        dir.y.atan2(dir.x)
+    } else {
+        yaw
+    };
+    let perp = Vec3::new(-face.sin(), face.cos(), 0.0);
+    let lateral = if slot % 2 == 1 { -14.0 } else { 14.0 };
+    (back + perp * lateral, face)
+}
+
+/// Poses every follower model from the current ground point + trail
+/// (see [`follower_pose`]), syncing both the live renderer and
+/// `scene.models` transforms (the battle-sync pattern).
+pub fn sync_party_followers(
+    renderer: &mut LiveRenderer,
+    scene: &mut Scene,
+    followers: &[FollowerRecord],
+    ground: Vec3,
+    trail: &[Vec3],
+    yaw: f32,
+) {
+    for (slot, rec) in followers.iter().enumerate() {
+        let (pos, face_yaw) = follower_pose(slot, ground, trail, yaw);
+        let xform = entity_transform(
+            pos - Vec3::new(0.0, 0.0, rec.min_z),
+            Vec3::new(0.0, face_yaw.to_degrees() + rec.yaw_offset_deg, 0.0),
+            Vec3::ONE,
+        );
+        for &idx in &rec.indices {
+            renderer.set_model_transform(idx, xform);
+            if let Some(m) = scene.models.get_mut(idx) {
+                m.transform = xform;
+            }
+        }
+    }
 }
 
 /// Finds a clean elevated 3/4 tactical battle camera looking across BOTH teams
