@@ -118,7 +118,8 @@ pub use anox_render::{
 };
 use anox_script::{CineScript, ScriptFile};
 use anox_sound::{
-    AudioClip, AudioMixer, AudioOutput, LipTrack, MixMeters, Mp3Audio, SoundScene, WavAudio,
+    render_segment, AudioClip, AudioMixer, AudioOutput, DlsFile, LipTrack, MixMeters, Mp3Audio,
+    RenderOptions, SegmentFile, SegmentSources, SoundScene, StyleFile, WavAudio,
 };
 use glam::{Mat4, Vec3};
 use winit::event::{DeviceEvent, ElementState, Event, KeyEvent, MouseButton, WindowEvent};
@@ -2946,8 +2947,9 @@ pub fn collect_map_entry_effects(
 // `create_party`/`set_party_members`/`activate_party`/
 // `operate_on_party`/`move_party_to_point` scripting, and the
 // `check_party_size`/`get_party_order` query verbs. Legacy Miles
-// `playmusicseg` calls are bridged to the GOG install's replacement MP3s;
-// this is not native DirectMusic `.sgt` playback.
+// `playmusicseg` calls prefer a real on-disk DirectMusic `.sgt` (native
+// decode + offline render, `anox_sound::dmusic`) and otherwise bridge to
+// the GOG install's replacement MP3s.
 // ---------------------------------------------------------------------
 
 /// Splits an engine command string into its verb and arguments, honoring
@@ -4646,8 +4648,16 @@ pub struct ApeEffectRuntime {
     /// `Music/Bricks`), used to select the corresponding modern MP3 folder.
     pub music_dir: Option<String>,
     /// Last segment loaded by APE `loadmusicseg`, as its original name and
-    /// decoded MP3/WAV replacement.
+    /// decoded clip (native `.sgt` render when a real segment file exists
+    /// on disk, otherwise the GOG MP3/WAV replacement).
     pub loaded_music_segment: Option<(String, Arc<AudioClip>)>,
+    /// Loop region (clip frames) of `loaded_music_segment` when it was a
+    /// native DirectMusic render; `(None, None)` for MP3 preloads. Set
+    /// together with `loaded_music_segment` by `loadmusicseg`.
+    pub loaded_music_segment_loop: Option<(Option<usize>, Option<usize>)>,
+    /// Whether `loaded_music_segment` is a native `.sgt` render (vs the
+    /// MP3 bridge), for `playmusicseg` logging on preload reuse.
+    pub loaded_music_segment_native: bool,
     /// Segment name currently occupying the mixer's music channel.
     pub playing_music_segment: Option<String>,
     /// `LoadApe`-loaded secondary APE files (Milestone 29), in load order,
@@ -4817,11 +4827,12 @@ fn collect_music_audio_files(dir: &std::path::Path, out: &mut Vec<std::path::Pat
 }
 
 /// Resolves an APE legacy `.sgt` segment to the closest matching pre-rendered
-/// track shipped by the GOG retail install. The current retail data contains no
+/// track shipped by the GOG retail install. The GOG retail data contains no
 /// `.sgt`, `.sty`, `.dls`, `.mid`, `.xmi`, or `.mss` assets, so this is a
-/// compatibility bridge to `MUSIC/MP3`, not a DirectMusic segment decoder:
-/// the filename matches are not verified audio-equivalent replacements, and
-/// tempo/pattern variation and instrument-bank synthesis are not reproduced.
+/// compatibility bridge to `MUSIC/MP3`: the filename matches are not verified
+/// audio-equivalent replacements. [`resolve_music_segment`] tries a real
+/// on-disk `.sgt` first (via [`resolve_music_segment_native`]) and falls
+/// back to this bridge.
 ///
 /// `music_dir` is the APE `setmusicdir` value (e.g. `Music/Bricks` or
 /// `Music/SenderStation`). It selects that folder when both a general and a
@@ -4892,6 +4903,168 @@ pub fn resolve_music_segment_clip(
     })?;
     let rel = path.strip_prefix(data_dir).ok()?.to_string_lossy();
     load_loose_audio(data_dir, &rel)
+}
+
+/// A resolved legacy music segment: either a native DirectMusic render
+/// (with the segment's loop region) or the GOG MP3/WAV bridge clip.
+#[derive(Debug, Clone)]
+pub struct ResolvedMusicSegment {
+    pub clip: Arc<AudioClip>,
+    pub loop_start_frame: Option<usize>,
+    pub loop_end_frame: Option<usize>,
+    /// True when `clip` was rendered from a real on-disk `.sgt` file.
+    pub native_sgt: bool,
+}
+
+fn collect_files_with_ext(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_with_ext(&path, ext, out);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+            out.push(path);
+        }
+    }
+}
+
+/// Candidate directories for a segment's companion files, in priority
+/// order: the segment's own directory, the `setmusicdir` tree (both as
+/// given and its leaf under `MUSIC/`), then `MUSIC/` itself.
+fn music_segment_search_dirs(
+    data_dir: &str,
+    music_dir: Option<&str>,
+    segment_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut push = |p: std::path::PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(dir) = segment_dir {
+        push(dir.to_path_buf());
+    }
+    if let Some(md) = music_dir {
+        let cleaned = md.trim().trim_matches('"');
+        push(std::path::Path::new(data_dir).join(cleaned));
+        if let Some(leaf) = cleaned.rsplit(['/', '\\']).next() {
+            push(std::path::Path::new(data_dir).join("MUSIC").join(leaf));
+        }
+    }
+    push(std::path::Path::new(data_dir).join("MUSIC"));
+    dirs
+}
+
+/// Finds a real `.sgt` file for an APE segment name under the music
+/// directories (case-insensitive basename match; `.sgt` appended when the
+/// segment argument carries no extension).
+fn find_sgt_file(data_dir: &str, music_dir: Option<&str>, segment: &str) -> Option<std::path::PathBuf> {
+    let cleaned = segment.trim().trim_matches('"');
+    let basename = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    let wanted = if basename.to_ascii_lowercase().ends_with(".sgt") {
+        basename.to_string()
+    } else {
+        format!("{basename}.sgt")
+    };
+    // Direct path first (segment given as a relative path).
+    for root in music_segment_search_dirs(data_dir, music_dir, None) {
+        let direct = root.join(&wanted);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let nested = root.join(cleaned);
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    let mut files = Vec::new();
+    for root in music_segment_search_dirs(data_dir, music_dir, None) {
+        collect_files_with_ext(&root, "sgt", &mut files);
+    }
+    files.sort();
+    files.into_iter().find(|f| {
+        f.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&wanted))
+    })
+}
+
+/// Resolves an APE legacy `.sgt` segment to a **native** DirectMusic
+/// render when a real segment file exists on disk (original-CD installs
+/// and user-supplied music folders). Companion `.sty`/`.dls` files are
+/// pooled from the segment's directory and the `setmusicdir` tree.
+/// Returns `None` when no `.sgt` file is found or it fails to parse or
+/// render — callers fall back to the GOG MP3 bridge
+/// ([`resolve_music_segment_clip`]).
+pub fn resolve_music_segment_native(
+    data_dir: &str,
+    music_dir: Option<&str>,
+    segment: &str,
+) -> Option<ResolvedMusicSegment> {
+    let sgt_path = find_sgt_file(data_dir, music_dir, segment)?;
+    let bytes = std::fs::read(&sgt_path).ok()?;
+    let parsed = SegmentFile::parse(&bytes).ok()?;
+
+    let search_dirs = music_segment_search_dirs(data_dir, music_dir, sgt_path.parent());
+    let mut styles: Vec<StyleFile> = Vec::new();
+    let mut banks: Vec<DlsFile> = Vec::new();
+    for dir in &search_dirs {
+        let mut sty_files = Vec::new();
+        collect_files_with_ext(dir, "sty", &mut sty_files);
+        for f in sty_files {
+            if let Ok(raw) = std::fs::read(&f) {
+                if let Ok(sty) = StyleFile::parse(&raw) {
+                    styles.push(sty);
+                }
+            }
+        }
+        let mut dls_files = Vec::new();
+        collect_files_with_ext(dir, "dls", &mut dls_files);
+        for f in dls_files {
+            if let Ok(raw) = std::fs::read(&f) {
+                if let Ok(dls) = DlsFile::parse(&raw) {
+                    banks.push(dls);
+                }
+            }
+        }
+    }
+    let sources = SegmentSources {
+        styles: styles.iter().collect(),
+        dls: banks.iter().collect(),
+    };
+    let rendered = render_segment(&parsed, &sources, &RenderOptions::default()).ok()?;
+    println!(
+        "ape-effect: native .sgt render of {} ({} styles, {} DLS banks pooled)",
+        sgt_path.display(),
+        styles.len(),
+        banks.len()
+    );
+    Some(ResolvedMusicSegment {
+        clip: Arc::new(rendered.clip),
+        loop_start_frame: rendered.loop_start_frame,
+        loop_end_frame: rendered.loop_end_frame,
+        native_sgt: true,
+    })
+}
+
+/// Full legacy-segment resolution used by `playmusicseg`/`loadmusicseg`:
+/// native `.sgt` render first, GOG MP3/WAV bridge second.
+pub fn resolve_music_segment(
+    data_dir: &str,
+    music_dir: Option<&str>,
+    segment: &str,
+) -> Option<ResolvedMusicSegment> {
+    resolve_music_segment_native(data_dir, music_dir, segment).or_else(|| {
+        resolve_music_segment_clip(data_dir, music_dir, segment).map(|clip| ResolvedMusicSegment {
+            clip,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            native_sgt: false,
+        })
+    })
 }
 
 fn load_apd_effect(data_dir: &str, apd_path: &str) -> Option<ApdFile> {
@@ -5571,25 +5744,40 @@ pub fn process_ape_effects(
                 segment,
                 play_count,
             } => {
-                let clip = runtime
+                let resolved = runtime
                     .loaded_music_segment
                     .as_ref()
                     .filter(|(loaded, _)| loaded.eq_ignore_ascii_case(segment))
-                    .map(|(_, clip)| Arc::clone(clip))
-                    .or_else(|| {
-                        resolve_music_segment_clip(data_dir, runtime.music_dir.as_deref(), segment)
-                    });
-                if let Some(clip) = clip {
-                    audio
-                        .mixer()
-                        .lock()
-                        .unwrap()
-                        .play_music_n_times(clip, 0.45, *play_count);
-                    runtime.playing_music_segment = Some(segment.clone());
-                    println!(
-                        "ape-effect: playmusicseg {segment:?} ({play_count} plays via retail \
-                         music replacement)"
+                    .map(|(_, clip)| {
+                        let (ls, le) = runtime.loaded_music_segment_loop.unwrap_or((None, None));
+                        ResolvedMusicSegment {
+                            clip: Arc::clone(clip),
+                            loop_start_frame: ls,
+                            loop_end_frame: le,
+                            native_sgt: runtime.loaded_music_segment_native,
+                        }
+                    })
+                    .or_else(|| resolve_music_segment(data_dir, runtime.music_dir.as_deref(), segment));
+                if let Some(resolved) = resolved {
+                    audio.mixer().lock().unwrap().play_music_with_loop(
+                        resolved.clip,
+                        0.45,
+                        Some(*play_count),
+                        resolved.loop_start_frame,
+                        resolved.loop_end_frame,
                     );
+                    runtime.playing_music_segment = Some(segment.clone());
+                    if resolved.native_sgt {
+                        println!(
+                            "ape-effect: playmusicseg {segment:?} ({play_count} plays, native \
+                             DirectMusic .sgt render)"
+                        );
+                    } else {
+                        println!(
+                            "ape-effect: playmusicseg {segment:?} ({play_count} plays via retail \
+                             music replacement)"
+                        );
+                    }
                 } else {
                     println!(
                         "ape-effect: playmusicseg {segment:?} (no matching retail MP3/WAV, \
@@ -5599,13 +5787,22 @@ pub fn process_ape_effects(
                 }
             }
             ApeEngineAction::LoadMusicSeg { segment } => {
-                if let Some(clip) =
-                    resolve_music_segment_clip(data_dir, runtime.music_dir.as_deref(), segment)
+                if let Some(resolved) =
+                    resolve_music_segment(data_dir, runtime.music_dir.as_deref(), segment)
                 {
-                    runtime.loaded_music_segment = Some((segment.clone(), clip));
-                    println!(
-                        "ape-effect: loadmusicseg {segment:?} (retail music replacement decoded)"
-                    );
+                    runtime.loaded_music_segment = Some((segment.clone(), Arc::clone(&resolved.clip)));
+                    runtime.loaded_music_segment_loop =
+                        Some((resolved.loop_start_frame, resolved.loop_end_frame));
+                    runtime.loaded_music_segment_native = resolved.native_sgt;
+                    if resolved.native_sgt {
+                        println!(
+                            "ape-effect: loadmusicseg {segment:?} (native DirectMusic .sgt rendered)"
+                        );
+                    } else {
+                        println!(
+                            "ape-effect: loadmusicseg {segment:?} (retail music replacement decoded)"
+                        );
+                    }
                 } else {
                     println!(
                         "ape-effect: loadmusicseg {segment:?} (no matching retail MP3/WAV, \
