@@ -952,21 +952,21 @@ entries once they're no longer relevant.
   translucent glass pass enables `FrontFace::Cw` + `Face::Back` culling
   everywhere (headless and live) to avoid double-blending both sides of
   display glass.
-- **`func_door_rotating` exact collision — API done, game wiring
-  pending**: `BspFile::trace_box_oriented` (corner-offset boxes; the
+- **`func_door_rotating` exact collision — wired**:
+  `BspFile::trace_box_oriented` (corner-offset boxes; the
   axis-aligned `trace_box` delegates to it and is bit-identical —
   4,900/4,900 randomized world traces match exactly in `anox-bsp`'s
   validator) plus `DoorState::local_trace` in `anox-render` (rotates
   segment + box corners into door-local space at the live angle;
   door-local identity at 0° matches plain traces on all 147 retail
-  rotating doors × 3 axes, 441/441). Still approximate in `anox-game`'s
-  `trace_combined`: rotating doors use the Milestone 12 hack via
-  `current_collision_offset` (closed hull while `open_fraction < 0.45`,
-  then passable) — swapping that loop to `local_trace` +
-  `trace_box_oriented` (rotating hit normals back with
-  `DoorLocalTrace::to_world_dir`) is the remaining one-spot follow-up,
-  deferred while another agent is mid-edit in `anox-game` (Miles
-  segments). Corpus notes from the survey: 14/147 rotating doors do
+  rotating doors × 3 axes, 441/441). `anox-game`'s `trace_combined`
+  now uses it: rotating doors trace exactly in their live rotated
+  frame at every angle via `local_trace` + `trace_box_oriented`
+  (hit normals rotated back with `DoorLocalTrace::to_world_dir`),
+  replacing the Milestone 12 `< 0.45` passability hack; sliding doors
+  unchanged. Verified live by `--door-demo` on `ballotine.bsp`
+  (paired sliding doors still block closed at fraction 0.562 and
+  cross cleanly once open). Corpus notes from the survey: 14/147 rotating doors do
   not block a closed center trace along their thinnest axis — 8 have
   brush `contents` without the solid bit (small rotating props,
   pass-through at every angle, consistent with trace semantics
@@ -979,8 +979,7 @@ entries once they're no longer relevant.
   kinds animate smoothly via per-door `Mat4` transforms in
   `LiveRenderer::render_with_doors` and
   `render_headless_models_with_sky_and_doors`.
-- **`trigger_changelevel` exact containment — API done, game wiring
-  pending**: `BspFile::point_in_model(model_index, point)` now provides
+- **`trigger_changelevel` exact containment — wired**: `BspFile::point_in_model(model_index, point)` provides
   exact point-in-brush testing against a trigger submodel's own
   `head_node` tree (with `leaf_at_in` as the generalized walk;
   `leaf_at` delegates to it with the worldspawn head). Corpus facts
@@ -992,9 +991,10 @@ entries once they're no longer relevant.
   alone cannot discriminate and the brush side-plane test decides.
   Interior-grid AABB-vs-exact disagreement is 300/13,000 (2.3%, angled
   brushes); points just outside the AABB are never exact-inside.
-  `anox-game`'s `ChangeLevel` test still uses the world-space AABB
-  (`Model::mins`/`maxs`) — swapping its call site to `point_in_model`
-  is a one-line follow-up once that crate is free.
+  `anox-game`'s `ChangeLevel` now carries `model_idx` and both
+  crossing checks (walking + flythrough) use `point_in_model`
+  instead of the old world-space AABB test (`mins`/`maxs` retained
+  for diagnostics).
 - **`trigger_changelevel`'s real fields, confirmed by hand against
   several real maps' `ENTITIES` text** (not assumed from vanilla Quake
   II): `"map"` (destination `MAPS.dat` base name, no extension) and
