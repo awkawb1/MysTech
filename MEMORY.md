@@ -573,10 +573,21 @@ entries once they're no longer relevant.
   global tuning config objects referencing map-progression names like
   `"routubes1_second"`/`"onegate"`) are a *different*, deeper crafting
   system (assembling a device by filling hex-shaped slots with colored
-  "beetle" items) that was deliberately **not** simulated - scoped out as
-  beyond what's needed for "MysTech does something real in battle," and
-  flagged here as a legitimate deeper rabbit hole if anyone wants to chase
-  the full Hex Core mechanic later. `mystech_tier`'s `buy_value`-based
+  "beetle" items). That system's **data** is now decoded in `anox-gdb`
+  (crafting gameplay/UI still not simulated in `anox-game`): hosts via
+  `GdbObject::mystech_host` (desc `(a-b-c)` tuple = `Function{g}{a,b,c}`
+  group sizes for all 13, every slot `"open"`, all buy 500/sell 240);
+  device requirements via `hex_nodes()` (128 `HexNode<Color> =
+  "<Beetle>, <count>"` fields, all parse; required beetle per node color
+  varies by tier, e.g. `HexNodeRed` takes GreenBeetle in tiers 1–4 but
+  YellowBeetle in Harmonic tier 5 — decode per-field, never derive);
+  balance objects via `weapon_damage_ranges()` (7 chained map ranges),
+  `mystech_damage_keys()` (8 keys) and `mystech_energy_levels()`
+  (`2, 32, 512, 1296, 1872, 2656, 10000, 100000`). Also note every attack
+  device carries `hardcoded int 1` (40/40; hosts/balance objects lack
+  the field), and tier 1–2 devices' `Function1a` color tokens include a
+  `white` socket with no corresponding `HexNodeWhite` requirement field.
+  `mystech_tier`'s `buy_value`-based
   classification alone would misfire on these 16 (`"Elementor Host"`'s
   `buy_value=500` collides with tier-1 attack devices) - always check
   `mystech_element` is also `Some` before trusting a `buy_value` match,
