@@ -1192,8 +1192,32 @@ entries once they're no longer relevant.
    the second `playmusicseg` argument at every observed call site; both
    playback paths interpret it as a finite total-play count (loop-region
    passes natively), a reimplementation choice because the parameter's
-   retail semantics are undocumented here. Remaining deferred effects are console cvar/bind
-   chatter (`bind`, `gl_fog`, `fov`, ...). Mini-game 2D control rendering and
+   retail semantics are undocumented here. Console cvar/bind execution is now implemented
+   (851 Console strings surveyed: `bind` 85, `gl_fog` 71,
+   `forcecursormode` 40, `pushbind`/`popbind` 35, `gamevar` 30,
+   `invoke` 14, `fov` 9, plus ~30 stored cvars): binds/unbinds maintain
+   a key-bind table with a push/pop snapshot stack, aliases expand
+   (`+name` on press / `-name` on release), and the walking loop
+   dispatches bound commands on key/mouse press-release through the
+   normal effect pipeline; `gamevar` sets `ApeState` directly;
+   `invoke <flow>` executes the switch in its owning file against the
+   live dialogue session (dropped with a log when no session/switch
+   resolves); `loadgame`/`savegame <slot>` queue slot saves
+   (`savegame-<slot>.txt` — retail slot naming is not in the shipped
+   assets, `SAVE/` holds only the `GLOBAL` directory) drained via the
+   F5/F7 machinery; `quit`/`ui_closeallwindows` queue quit/close;
+   `ui_playscene`/`ui_chainscripts`/`a3_playambient` alias the existing
+   verbs. Surveyed cvars store into `console_vars`, with walking-loop
+   receivers for `fov` (projection), `cl_forwardspeed` (wish speed),
+   `sensitivity`/`m_yaw`/`m_pitch` (mouse look), and `noclip` (free-fly
+   branch). Stored-but-not-applied: `gl_fog` and render toggles (no
+   renderer fog yet), `bbox` (`step_physics` still uses the
+   `PLAYER_MINS`/`MAXS` consts), `caminit`/`firstperson_*`/`cylcam_*`
+   camera modes, and battle-context verbs (`battlewin`,
+   `resetbattle`, `showbattlegrid` — no `BattleState` in
+   `process_ape_effects` scope). Bind dispatch and the
+   invoke/save-load drains live in `run_walking` only (not the
+   flythrough/minigame loops). Mini-game 2D control rendering and
    per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
   below); train player-carrying was resolved in a later follow-up (see
   "Known bugs fixed" below). The Tours validation seeds the
