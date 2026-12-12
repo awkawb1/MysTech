@@ -135,41 +135,67 @@
 //! and facial morph targets (`morph_targets`) are now decoded and exposed via
 //! typed methods on [`CtcModel`].
 //!
-//! ## `bones` record fields (confirmed: 2 of 7 `u32`s, across 139/140 real
-//! character files with a nonempty `bones` array)
+//! ## `bones` record fields (confirmed across 52 files / 12,517 records)
 //!
-//! Each 28-byte `bones` record is 7 little-endian `u32`s. Interpreting the
-//! first two as indices into this same file's `vertex_block_a` array and
-//! checking `index < vertex_block_a.len()` holds for every bone record in
-//! **139 of the 140 real character/NPC `.ctc` files with a nonempty
-//! `bones` array** (51 files total have bones; see [`BoneRecord`]). In the
-//! real data these two indices are usually close together (e.g.
-//! `(353, 352)`, `(231, 232)`) — consistent with each bone being the
-//! "stick" between two specific vertices of the base mesh, a simple
-//! vertex-anchored skeleton rather than a hierarchical joint tree with its
-//! own independent transform space. The one exception,
-//! `fatima\fatima_holo.ctc`, has indices up to 343 against a
-//! `vertex_block_a` of only 326 — plausibly a trimmed/"holographic" LOD
-//! variant that still carries bone-index data sized for the base
-//! `fatima.ctc` model's larger vertex set, not a counterexample to the
-//! general rule.
+//! Each 28-byte secondary `bones` record is 7 little-endian `u32`s, now
+//! laid out as [`BoneRecord`]:
 //!
-//! The remaining two `u32`s (bytes 8..16) were hypothesized to always be
-//! zero from a small sample, but checking the full corpus refutes that:
-//! many real files carry nonzero, non-repeating values there, including in
-//! at least one file (`grumpos\boots.ctc`) the literal `0xCDCDCDCD`
-//! pattern — MSVC's classic "uninitialized stack memory" debug-heap
-//! sentinel (distinct from the `0xCCCCCCCC` *heap* sentinel seen elsewhere
-//! in this format's header). This is the same root cause as the header's
-//! known-opaque pointer-like fields: leftover exporter-tool memory, not
-//! real content. Exposed as [`BoneRecord::reserved`] rather than hidden,
-//! but not meaningful.
+//! | bytes | field | meaning |
+//!---|---|---|
+//! | `0..4` | `vertex_a: u32` | index into `vertex_block_a` |
+//! | `4..8` | `vertex_b: u32` | index into `vertex_block_a` |
+//! | `8..16` | `reserved: [u8; 8]` | exporter garbage (mostly zero; see below) |
+//! | `16..20` | `unknown: f32` | exporter-internal accumulated/sort key (see below) |
+//! | `20..28` | `uv_b: [f32; 2]` | `vertex_b`'s UV coordinates |
 //!
-//! The last three `u32`s (bytes 16..28) are plausible as three `f32`s by
-//! magnitude (small-to-moderate values observed, e.g. `0.0005`, `0.57`,
-//! `0.71` for one real bone) and are exposed as [`BoneRecord::unknown`],
-//! but their exact semantic role (bone length? a blend/stretch parameter?
-//! something else?) was not pinned down.
+//! Confirmed invariants (all re-checked by `examples/validate.rs`):
+//! - **Vertex indices are in-bounds for 12,498/12,517 records.** The 19
+//!   exceptions are all in `fatima\fatima_holo.ctc` (indices up to 343
+//!   against a 326-vertex `vertex_block_a`) — a trimmed/"holographic"
+//!   LOD variant still carrying bone-index data sized for the base
+//!   `fatima.ctc` model's larger vertex set. The two indices are usually
+//!   close together (`|vertex_a - vertex_b| == 1` for 2,558 records) —
+//!   consistent with each record being a mesh-local "stick" between two
+//!   nearby vertices, dominated by the same primary bone on both ends.
+//! - **`uv_b` is `vertex_b`'s UV**: it is deterministic per `vertex_b`
+//!   (6,201/6,201 records-beyond-the-first within same-`vertex_b` groups
+//!   share identical bits), equals vb's *last* `tri_block` corner UV for
+//!   11,565/12,517 records, and equals *some* corner occurrence of vb
+//!   for 12,137/12,517 (97.0%). Every non-match is accounted for: 302 of
+//!   `fatima\fatima_holo.ctc`'s 305 records (its records reference
+//!   `fatima.ctc`'s vertex set, per the indices above) and exactly 13
+//!   records in each of six `grumpos\` variants (`grumpos.ctc`,
+//!   `grumpos_com.ctc`, `grumposcs_2.ctc`, `grumpos_jeff.ctc`,
+//!   `grumpos_lab.ctc`, `grumpos_oldbutgood.ctc`). (`cine\newsring.ctc`
+//!   and `objects\newsring.ctc` store `(0, 0)` because their `vertex_b`
+//!   UVs are themselves `(0, 0)` — untextured props.) Seam vertices have
+//!   several distinct corner UVs, which is why "last occurrence" (92.4%)
+//!   is weaker than "some occurrence" (97.0%): the stored pair is the
+//!   exporter's per-vertex UV, not tied to one triangle.
+//! - **`reserved` (bytes 8..16) is exporter stack residue**: zero in
+//!   11,446/12,517 records (first `u32`), the literal `0xCDCDCDCD`
+//!   MSVC uninitialized-stack sentinel in 628 (`grumpos\boots.ctc`
+//!   carries it for every record), and assorted nonzero garbage
+//!   elsewhere (186/182 distinct values per slot, no repeats pattern).
+//!   Same root cause as the header's known-opaque pointer-like fields.
+//! - **`unknown` (bytes 16..20) is an exporter-internal accumulation/
+//!   sort key with no recoverable geometric meaning.** Empirically,
+//!   corpus-wide: always finite (0 NaN in 12,517; minimum exactly `0.0`
+//!   in one file); median ≈500.1–501.6 in every character file checked
+//!   (`boots` 500.73, `grumpos` 501.64, `fatima` 500.24, `rho` 500.90,
+//!   `stiletto` 500.06) with segment-end medians ≈501–506; nondecreasing
+//!   for 93–99% of adjacent record pairs per file, with 411 resets
+//!   total; heavy-tailed spikes (per-file maxima: `boots` 5,465.9,
+//!   `grumpos` 139,311, `mystech\mys_tornado_3` 39,497,432;
+//!   `cine\newsring`/`objects\newsring` are strictly monotonic across
+//!   all 84 records, 135,848→8,413,957, with `uv_b` zero). Ruled out by
+//!   direct corpus-wide matching: bind- and skinned-pose vertex
+//!   distances and squared distances (to origin, to dominant-bone
+//!   origins, between the pair), UV-space distances and their
+//!   reciprocals (every occurrence variant), STGW weights, and
+//!   cumulative `dlen`/`uvd` sums in file order, in value order, and
+//!   normalized — none matches above chance (~2%). It is preserved
+//!   verbatim as [`BoneRecord::unknown`]; do not interpret it.
 //!
 //! ## `stgw_chunk` - fully decoded as a per-vertex blend-weight table
 //! (confirmed: 140/140 real `version == 11` files)
@@ -347,10 +373,12 @@
 //!   bound - a small, isolated residual on minor effect props, not
 //!   characters, left undecoded rather than special-cased. See
 //!   [`AnimationSeq::keyframe_range`].
-//! - Secondary `bones` records (`raw[15] * 28`) have confirmed vertex-pair
-//!   indices (`vertex_a`, `vertex_b`) but their exact runtime role (e.g.
-//!   secondary motion/cloth/edge constraints) and trailing 3 floats remain
-//!   unconfirmed.
+//! - Secondary `bones` records (`raw[15] * 28`) are now field-decoded —
+//!   see the "`bones` record fields" section above (`uv_b` is
+//!   `vertex_b`'s UV; the byte-16 `unknown` float is an opaque
+//!   exporter-internal key). Their exact *runtime* role (e.g. secondary
+//!   motion/cloth/edge constraints) is still inferred from structure
+//!   only — no runtime behavior depends on them in this reimplementation.
 //! - A cross-reference against `anox-mda`'s decoded `$BONE`/`$ANIP`/`$MRPH`
 //!   armor blobs (three real characters — `fatima`, `mystech\hexaura`, and
 //!   `stiletto` — have both a `.ctc` and a `.mda` with these blobs) was
@@ -625,17 +653,28 @@ pub struct BoneRecord {
     /// refuted on the full corpus — many real files carry nonzero,
     /// non-repeating (including known debug-sentinel) values here. Opaque.
     pub reserved: [u8; 8],
-    /// Bytes 16..28 as three `f32`s. Plausible by magnitude, but their
-    /// semantic meaning was not confirmed.
-    pub unknown: [f32; 3],
+    /// Bytes 16..20 as an `f32`. An exporter-internal accumulated/sort
+    /// key: finite for all 12,517 retail records, median ≈500 in
+    /// character files, nondecreasing within runs between resets, with
+    /// heavy-tailed spikes. No geometric formula was found despite
+    /// corpus-wide tests (distances, squared distances, UV distances
+    /// and reciprocals, STGW weights, cumulative sums) — see the module
+    /// docs' `bones` section. Preserved verbatim; do not interpret.
+    pub unknown: f32,
+    /// Bytes 20..28: `vertex_b`'s UV coordinates. Deterministic per
+    /// `vertex_b` (6,201/6,201 grouped records share identical bits);
+    /// equals vb's last `tri_block` corner UV for 11,565/12,517 records
+    /// and some corner occurrence for 12,137/12,517 — see module docs
+    /// for the two documented exception groups.
+    pub uv_b: [f32; 2],
 }
 
 impl BoneRecord {
     fn from_bytes(b: &[u8; 28]) -> Self {
         let mut reserved = [0u8; 8];
         reserved.copy_from_slice(&b[8..16]);
-        let unknown = [
-            f32::from_le_bytes(b[16..20].try_into().unwrap()),
+        let unknown = f32::from_le_bytes(b[16..20].try_into().unwrap());
+        let uv_b = [
             f32::from_le_bytes(b[20..24].try_into().unwrap()),
             f32::from_le_bytes(b[24..28].try_into().unwrap()),
         ];
@@ -644,6 +683,7 @@ impl BoneRecord {
             vertex_b: read_u32_le(b, 4),
             reserved,
             unknown,
+            uv_b,
         }
     }
 }

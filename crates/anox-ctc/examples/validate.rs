@@ -3,6 +3,7 @@
 //!
 //! Usage: cargo run --release --example validate -- /path/to/MODELS.dat
 
+use std::collections::HashMap;
 use std::env;
 use std::process::ExitCode;
 
@@ -179,6 +180,11 @@ fn main() -> ExitCode {
     let mut b164_euler_fail_examples: Vec<String> = Vec::new();
     let mut b164_length_firstchild_eq = 0u64;
     let mut b164_with_children = 0u64;
+    // secondary `bones` record checks
+    let mut bones_records_total = 0u64;
+    let mut bones_uv_match = 0u64;
+    let mut bones_uv_mismatch_files: Vec<String> = Vec::new();
+    let mut bones_unknown_nonfinite = 0u64;
 
     for name in &names {
         let data = archive.extract(name).expect("extract entry");
@@ -392,6 +398,53 @@ fn main() -> ExitCode {
                     }
                 }
 
+                // Secondary `bones` records: uv_b must equal some
+                // tri_block corner UV of vertex_b (expected exceptions:
+                // fatima_holo 302/305, six grumpos variants 13 each);
+                // the byte-16 `unknown` float must always be finite.
+                if !model.sections.bones.is_empty() {
+                    let mut uv_all: HashMap<u32, Vec<[f32; 2]>> = HashMap::new();
+                    for t in model.triangles() {
+                        for c in 0..3 {
+                            uv_all
+                                .entry(t.vertex_indices[c] as u32)
+                                .or_default()
+                                .push(t.uvs[c]);
+                        }
+                    }
+                    let mut file_nonmatch = 0u64;
+                    for rec in &model.sections.bones {
+                        bones_records_total += 1;
+                        if !rec.unknown.is_finite() {
+                            bones_unknown_nonfinite += 1;
+                        }
+                        let matched = uv_all.get(&rec.vertex_b).is_some_and(|uvs| {
+                            uvs.iter()
+                                .any(|uv| close(rec.uv_b[0], uv[0]) && close(rec.uv_b[1], uv[1]))
+                        });
+                        if matched {
+                            bones_uv_match += 1;
+                        } else {
+                            file_nonmatch += 1;
+                        }
+                    }
+                    let expected = match name.as_str() {
+                        "fatima\\fatima_holo.ctc" => 302,
+                        "grumpos\\grumpos.ctc"
+                        | "grumpos\\grumpos_com.ctc"
+                        | "grumpos\\grumposcs_2.ctc"
+                        | "grumpos\\grumpos_jeff.ctc"
+                        | "grumpos\\grumpos_lab.ctc"
+                        | "grumpos\\grumpos_oldbutgood.ctc" => 13,
+                        _ => 0,
+                    };
+                    if file_nonmatch != expected {
+                        bones_uv_mismatch_files.push(format!(
+                            "{name} uv_b nonmatches={file_nonmatch} expected={expected}"
+                        ));
+                    }
+                }
+
                 // Keyframe track stride
                 let tracks = model.keyframe_tracks_per_frame();
                 let kf = model.num_keyframes();
@@ -525,6 +578,10 @@ fn main() -> ExitCode {
     println!(
         "block_164 bone_length == first-child rest_offset.z: {b164_length_firstchild_eq}/{b164_with_children} bones with children (authored property, informational)"
     );
+    println!(
+        "secondary bones records: {bones_records_total} total, uv_b matches some vertex_b corner UV for {bones_uv_match}; nonfinite unknown={bones_unknown_nonfinite}; unexpected-nonmatch files: {:?}",
+        bones_uv_mismatch_files
+    );
 
     println!(
         "checked {} entries: ok={ok} unsupported_version={unsupported_version} other_failures={other_failures}",
@@ -544,6 +601,8 @@ fn main() -> ExitCode {
         && b164_bind_other == 0
         && b164_bind_mixed_files.is_empty()
         && b164_euler_fail <= 2
+        && bones_uv_mismatch_files.is_empty()
+        && bones_unknown_nonfinite == 0
     {
         ExitCode::SUCCESS
     } else {
