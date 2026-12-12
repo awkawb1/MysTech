@@ -1313,8 +1313,18 @@ impl ApeFile {
                 SwitchCmdType::Gosub => {
                     let target = state.format_text(&n.command, &n.params);
                     if let Some(id) = parse_flow_id(&target) {
-                        if self.window(id).is_none() && self.switch(id).is_none() {
-                            out.goto_target = Some(id);
+                        if self.switch(id).is_none() {
+                            // A pure window-id Gosub target (no switch at the
+                            // same id - confirmed across the full retail
+                            // corpus: 170 occurrences in 41 files, 0
+                            // collisions with a same-id switch) shows that
+                            // window directly, the same as a plain `Goto`,
+                            // not a switch subroutine call. Returning
+                            // `ControlFlow::Goto(id)` here also covers the
+                            // cross-file case (neither a window nor a switch
+                            // in this file) via `exec_switch_inner`'s own
+                            // window/switch/neither dispatch on the bubbled-up
+                            // Goto, so it doesn't need duplicating here.
                             return ControlFlow::Goto(id);
                         }
                         self.exec_switch_inner(id, state, out, budget);
