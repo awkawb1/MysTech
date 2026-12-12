@@ -580,6 +580,45 @@ entries once they're no longer relevant.
   keep hitting the exact original code path. Confirmed byte-identical by
   re-running `--battle-demo` after this milestone's changes and diffing
   its printed combat-log line against the pre-change run - unchanged.
+- **Milestone 30 `--minigame-demo`'s original 55/90-frame screenshot window
+  (1.8s/3s of virtual game time) was too short to ever reach real gameplay**:
+  every one of the four real retail arcade files (`pooper`/`bugaboo`/`ox`/
+  `zong2`) spends its first couple of seconds on a static intro/title splash
+  (`"THE BUGABOOS ARE COMING"`, `"WELCOME TO OX"`) before its own switch
+  logic creates `CreateAPE2DControl` buttons or starts moving sprites - at
+  the original cutoff, every screenshot silently captured only that splash,
+  never actual gameplay or real 2D controls, even though the pipeline was
+  working correctly underneath (confirmed by rerunning with an ad hoc 600-
+  frame/20s cutoff before settling on a permanent fix). Bumped to 200/220
+  frames (~6.7s/7.3s), which is enough for `ox`'s title screen to show its
+  own real `START`/`QUIT` `CreateAPE2DControl` buttons and for `bugaboo`/
+  `pooper` to reach live moving gameplay (ship+shot+HUD; player+pickup+
+  ghost). A good general lesson for scripted verification harnesses in this
+  codebase: a screenshot that "doesn't crash and shows *something*" can
+  still be capturing the wrong moment - the frame budget itself needs
+  checking, not just whether the renderer errored.
+- **Milestone 30: `zong2` is a confirmed, specific exception to "mini-game
+  2D controls now render"** - traced with temporary debug prints (removed
+  before committing), not just inferred: at the instant `zong2`'s window
+  (`500000001`) is entered, its `xyprints` are real and non-empty
+  (`"Wibble: [0]"`, `"Boots: [0]"`, `"[ESC] To Quit"`), and its `RegisterPic`
+  calls genuinely fire (`zong_back.tga`, 4 ship + 4 switch sprites). But by
+  as early as 20 ticks later - and unchanged all the way out to 200/600
+  ticks, tried with both scripted-confirm and scripted-mouse-click input -
+  the live window's own re-evaluated `xyprints` have collapsed to just a
+  single static `"[ESC] To Exit"` line (different wording from the entry
+  value, confirming the window really did re-evaluate, not just get stuck),
+  `images` stays at 0, and `runtime.drawn_pics`/`ape2d_controls` never
+  leave 0: no `DrawPic` ever fires for any of the 9 real `RegisterPic`'d
+  sprites. This is a different code path from `ox`/`bugaboo`/`pooper`
+  (whose visuals come from the window's own evaluated `images` list, not
+  `DrawPic`), and the leading hypothesis - not yet confirmed - is that
+  `zong2`'s whole visual update loop is gated behind a gamevar that only
+  the still-unimplemented `assign` verb would set (both `bugaboo` and
+  `pooper` also hit unimplemented `assign` calls per the `ignored_counts`
+  log, but evidently don't need it for *their* specific visuals). Documented
+  here rather than silently claimed working, per this project's "verify,
+  don't assume" discipline - a real future lead, not a guess.
 
 ## Environment quirks
 
@@ -890,17 +929,14 @@ entries once they're no longer relevant.
   theoretical only). Deferred with counted logs in
   `ApeEffectRuntime::ignored_counts`: Miles `playmusicseg`/
   `loadmusicseg`/`stopmusicseg`/`setmusicdir` (`.sgt` segments can't play
-  through the mp3/wav mixer), mini-game 2D control rendering
-  (`createape2dcontrol`/`registerpic`/`drawpic` screens inside
-  bugaboo/pooper/ox/zong2 - the files now load and their
-  windows/switches/logic run, the arcade screens don't draw), per-member
-  weapon `equip_item` (only owned MysTech equips), train player-carrying
-  (trains collide at their animated offset but a standing player isn't
-  carried - same limit as sliding doors), and console cvar/bind chatter
-  (`bind`, `gl_fog`, `fov`, ...). The Tours validation
-  seeds the `briefcase_follow_mode`/`handoff` game-engine preconditions
-  for switch `182001`; implementing every non-APE engine event that sets
-  such inputs is still separate work.
+  through the mp3/wav mixer), train player-carrying (trains collide at
+  their animated offset but a standing player isn't carried - same limit
+  as sliding doors), and console cvar/bind chatter (`bind`, `gl_fog`,
+  `fov`, ...). Mini-game 2D control rendering and per-member weapon
+  `equip_item` were resolved in Milestone 30 (see that entry below). The
+  Tours validation seeds the `briefcase_follow_mode`/`handoff`
+  game-engine preconditions for switch `182001`; implementing every
+  non-APE engine event that sets such inputs is still separate work.
   No-dialogue map-transition handling evaluates switch trees against the
   live `ApeState` and only applies quest changes from a switch branch that
   emits an actual `Console("map ...")` effect. The map-entry switch is still
@@ -1022,7 +1058,12 @@ entries once they're no longer relevant.
   `Weap_A` <-> `glue_a` inside populated `zordos.bsp`, `28-` retail shop
   overlay (Zordo's Gun Palace built by executing real switch `6:0105`
   effects, real `shop_picture` portrait/prices, buy/sell round-trip via
-  `--shop-demo`))
+  `--shop-demo`), `29-` animated `func_train` dock elevator riding a real
+  `PathTarget corner4` + `Target docktrigger` pair in `bricksb.bsp` via
+  `--train-demo`, `30-` live APE mini-game 2D control rendering
+  (`--minigame-demo`): `ox`'s title screen showing its own real
+  `CreateAPE2DControl` `START`/`QUIT` buttons, and `bugaboo`/`pooper`
+  reaching live moving gameplay (ship+shot+HUD; player+pickup+ghost))
   - swap a numbered file in place when a better/more-representative example
   replaces an earlier one (e.g. `03`/`04` were both swapped from
   `health_box.md2` to `barrel1.md2`) rather than accumulating every
