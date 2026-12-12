@@ -113,7 +113,7 @@ use anox_render::{
     decode_texture, entity_transform, evaluate_atd_texture, find_vantage, load_ctc_skins,
     load_map_entities, load_md2_skins, load_mda_skins, load_skybox_for_bsp, load_textures_for_bsp,
     model_parts_bounds, render_headless_models_with_sky_and_doors,
-    render_headless_models_with_sky_doors_particles_and_ui, LiveRenderer, LoadedTexture,
+    render_headless_models_with_sky_doors_particles_and_ui, FogParams, LiveRenderer, LoadedTexture,
     ParticleBatch, SceneModel, Skybox, TexturedMesh, UiBatch, UiQuad,
 };
 pub use anox_render::{
@@ -3001,7 +3001,12 @@ fn is_map_entry_effect(effect: &anox_ape::ApeEffect) -> bool {
             let (verb, _) = split_ape_command(segment.trim());
             matches!(
                 verb.as_str(),
-                "msound_playfile" | "msound_stopfile" | "stopmusic" | "target"
+                "msound_playfile"
+                    | "msound_stopfile"
+                    | "stopmusic"
+                    | "target"
+                    | "gl_fog"
+                    | "gl_allow_fog"
             )
         }),
         _ => false,
@@ -4993,6 +4998,7 @@ const CONSOLE_VAR_NAMES: &[&str] = &[
     "fov",
     "gl_cleartoblack",
     "gl_cursortrail",
+    "gl_allow_fog",
     "gl_fog",
     "goto",
     "loadflo",
@@ -5036,6 +5042,37 @@ pub fn console_walk_speed(runtime: &ApeEffectRuntime) -> f32 {
     console_var_f32(runtime, "cl_forwardspeed")
         .filter(|v| *v > 0.0)
         .unwrap_or(WALK_SPEED)
+}
+
+/// Console `gl_fog <intensity> <r> <g> <b>` (retail `ref_gl` semantics:
+/// intensity + RGB, default print "Fog settings are: %.7f intensity,
+/// RGB=(%.3f, %.3f, %.3f)") as render-ready [`FogParams`]. Returns
+/// `None` when `gl_allow_fog` is `0`, no `gl_fog` was set, or the
+/// intensity is non-positive/unparseable. RGB clamps to `0.0..=1.0`
+/// (retail values >1 exist, e.g. `gl_fog .00004 .5 3 4`).
+pub fn console_fog(runtime: &ApeEffectRuntime) -> Option<FogParams> {
+    if runtime
+        .console_vars
+        .get("gl_allow_fog")
+        .is_some_and(|v| v.trim() == "0")
+    {
+        return None;
+    }
+    let raw = runtime.console_vars.get("gl_fog")?;
+    let mut tokens = raw.split_whitespace();
+    let density: f32 = tokens.next()?.parse().ok()?;
+    if density <= 0.0 || !density.is_finite() {
+        return None;
+    }
+    let mut color = [0.0f32; 3];
+    for c in &mut color {
+        *c = tokens
+            .next()
+            .and_then(|t| t.parse::<f32>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+    }
+    Some(FogParams { density, color })
 }
 
 /// Console `noclip on|1` toggle state.
@@ -10235,6 +10272,7 @@ fn run_walking(
                             .dialogue_camera
                             .frame(eye, forward_look, fallback_point, dt);
                         let view = Mat4::look_at_rh(render_eye, render_eye + render_look, Vec3::Z);
+                        renderer.as_mut().unwrap().set_fog(console_fog(&effect_runtime));
                         let proj = Mat4::perspective_rh(console_fov_deg(&effect_runtime).to_radians(), renderer.as_ref().unwrap().aspect(), 1.0, 8000.0);
                         let view_proj = proj * view;
 

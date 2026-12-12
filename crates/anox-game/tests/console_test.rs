@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
-    classify_ape_effects, console_fov_deg, console_mouse_sens, console_noclip,
+    classify_ape_effects, console_fog, console_fov_deg, console_mouse_sens, console_noclip,
     console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
     resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory, DEFAULT_MOUSE_SENS,
 };
@@ -255,4 +255,31 @@ fn cvar_helpers_read_stored_values() {
         "savegame-___evil_x.txt"
     );
     assert_eq!(console_slot_save_path(""), "savegame.txt");
+}
+
+#[test]
+fn console_fog_parses_retail_tuples_and_allow_toggle() {
+    let mut h = Harness::new();
+    assert_eq!(console_fog(&h.runtime), None, "no gl_fog set yet");
+
+    // Retail slime-pit ramp value (ballotine): intensity + RGB.
+    h.console("gl_fog .0003 .3 1 .3");
+    let fog = console_fog(&h.runtime).expect("fog resolves after gl_fog");
+    assert!((fog.density - 0.0003).abs() < 1e-9);
+    assert_eq!(fog.color, [0.3, 1.0, 0.3]);
+
+    // RGB above 1 clamps (retail global05 preset .00004 .5 3 4).
+    h.console("gl_fog .00004 .5 3 4");
+    let fog = console_fog(&h.runtime).expect("fog resolves");
+    assert_eq!(fog.color, [0.5, 1.0, 1.0]);
+
+    // Zero intensity disables; gl_allow_fog 0 is the master toggle.
+    h.console("gl_fog 0 0 0 0");
+    assert_eq!(console_fog(&h.runtime), None);
+    h.console("gl_fog .001 0 0 1");
+    assert!(console_fog(&h.runtime).is_some());
+    h.console("gl_allow_fog 0");
+    assert_eq!(console_fog(&h.runtime), None);
+    h.console("gl_allow_fog 1");
+    assert!(console_fog(&h.runtime).is_some());
 }

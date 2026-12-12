@@ -174,7 +174,7 @@ fn zordos_textured_has_more_color_variety_than_flat_shaded() {
     );
 
     let textured_image =
-        try_render_headless_textured(&textured_mesh, &textures, view_proj, 320, 180)
+        try_render_headless_textured(&textured_mesh, &textures, view_proj, 320, 180, None)
             .expect("textured render should succeed if the flat one just did, same GPU/device");
     let textured_variety =
         distinct_quantized_colors(&textured_image.rgba, textured_image.background_sample());
@@ -225,7 +225,7 @@ fn model_placed_in_scene_changes_the_rendered_frame() {
     let map_mesh = build_textured_mesh(&bsp, &textures);
 
     let map_only_image =
-        match try_render_headless_textured(&map_mesh, &textures, view_proj, 320, 180) {
+        match try_render_headless_textured(&map_mesh, &textures, view_proj, 320, 180, None) {
             Ok(image) => image,
             Err(e) => {
                 eprintln!("skipping: no usable wgpu adapter/device in this environment ({e})");
@@ -407,7 +407,7 @@ fn ctc_character_renders_non_background_pixels() {
         max = max.max(p);
     }
     let view_proj = camera_view_proj(min, max, 16.0 / 9.0);
-    let image = match try_render_headless_textured(&mesh, &textures, view_proj, 320, 180) {
+    let image = match try_render_headless_textured(&mesh, &textures, view_proj, 320, 180, None) {
         Ok(img) => img,
         Err(e) => {
             eprintln!("skipping: no usable wgpu adapter/device ({e})");

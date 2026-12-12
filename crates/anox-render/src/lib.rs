@@ -3316,9 +3316,10 @@ pub fn try_render_headless_textured(
     view_proj: Mat4,
     width: u32,
     height: u32,
+    fog: Option<FogParams>,
 ) -> Result<RenderedImage, String> {
     pollster::block_on(render_headless_textured_async(
-        mesh, textures, view_proj, width, height,
+        mesh, textures, view_proj, width, height, fog,
     ))
 }
 
@@ -3334,8 +3335,9 @@ pub fn render_headless_textured(
     view_proj: Mat4,
     width: u32,
     height: u32,
+    fog: Option<FogParams>,
 ) -> RenderedImage {
-    try_render_headless_textured(mesh, textures, view_proj, width, height)
+    try_render_headless_textured(mesh, textures, view_proj, width, height, fog)
         .expect("headless textured wgpu render failed")
 }
 
@@ -3647,14 +3649,37 @@ fn upload_buffer<T: Pod>(
     buffer
 }
 
+/// Exponential-squared fog parameters (retail `gl_fog <intensity> <r> <g> <b>`;
+/// see `anox-game`'s console cvar wiring). `density <= 0` disables fog.
+/// Applied by the textured pipeline only (skybox, flat-shaded, particle,
+/// and UI passes stay unfogged, matching the retail GL fog toggles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FogParams {
+    pub density: f32,
+    pub color: [f32; 3],
+}
+
+impl FogParams {
+    /// Uniform packing: `[density, r, g, b]` (all-zero when disabled).
+    pub fn uniform(&self) -> [f32; 4] {
+        if self.density <= 0.0 || !self.density.is_finite() {
+            [0.0; 4]
+        } else {
+            [self.density, self.color[0], self.color[1], self.color[2]]
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ObjectUniforms {
     view_proj: [[f32; 4]; 4],
     tint: [f32; 4],
     light_bias: [f32; 4],
+    fog: [f32; 4],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_object_bind_group_with_lm(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -3663,11 +3688,13 @@ fn make_object_bind_group_with_lm(
     tint: [f32; 4],
     light_bias: [f32; 3],
     lm_view: &wgpu::TextureView,
+    fog: [f32; 4],
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let uniforms = ObjectUniforms {
         view_proj: mvp.to_cols_array_2d(),
         tint,
         light_bias: [light_bias[0], light_bias[1], light_bias[2], 0.0],
+        fog,
     };
     let buffer = upload_buffer(
         device,
@@ -3703,6 +3730,7 @@ async fn render_headless_textured_async(
     view_proj: Mat4,
     width: u32,
     height: u32,
+    fog: Option<FogParams>,
 ) -> Result<RenderedImage, String> {
     render_headless_models_async(
         mesh,
@@ -3715,6 +3743,7 @@ async fn render_headless_textured_async(
         view_proj,
         width,
         height,
+        fog,
     )
     .await
 }
@@ -3740,6 +3769,7 @@ pub fn try_render_headless_models(
         view_proj,
         width,
         height,
+        None,
     ))
 }
 
@@ -3780,6 +3810,7 @@ pub fn try_render_headless_models_with_sky(
         view_proj,
         width,
         height,
+        None,
     ))
 }
 
@@ -3832,6 +3863,7 @@ pub fn try_render_headless_models_with_sky_and_doors(
         view_proj,
         width,
         height,
+        None,
     ))
 }
 
@@ -4128,6 +4160,7 @@ pub fn try_render_headless_models_with_sky_doors_and_particles(
         view_proj,
         width,
         height,
+        None,
     ))
 }
 
@@ -4243,6 +4276,35 @@ pub fn try_render_headless_models_with_sky_doors_particles_and_ui(
     width: u32,
     height: u32,
 ) -> Result<RenderedImage, String> {
+    try_render_headless_models_with_sky_doors_particles_and_ui_with_fog(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_render_headless_models_with_sky_doors_particles_and_ui_with_fog(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+    fog: Option<FogParams>,
+) -> Result<RenderedImage, String> {
     pollster::block_on(render_headless_models_async(
         map_mesh,
         map_textures,
@@ -4254,6 +4316,7 @@ pub fn try_render_headless_models_with_sky_doors_particles_and_ui(
         view_proj,
         width,
         height,
+        fog,
     ))
 }
 
@@ -4272,7 +4335,7 @@ pub fn render_headless_models_with_sky_doors_particles_and_ui(
     width: u32,
     height: u32,
 ) -> RenderedImage {
-    try_render_headless_models_with_sky_doors_particles_and_ui(
+    try_render_headless_models_with_sky_doors_particles_and_ui_with_fog(
         map_mesh,
         map_textures,
         models,
@@ -4283,6 +4346,40 @@ pub fn render_headless_models_with_sky_doors_particles_and_ui(
         view_proj,
         width,
         height,
+        None,
+    )
+    .expect("headless full scene+UI wgpu render failed")
+}
+
+/// Same as [`render_headless_models_with_sky_doors_particles_and_ui`],
+/// with exponential-squared fog applied to the textured passes
+/// (skybox, particles, and UI stay unfogged).
+#[allow(clippy::too_many_arguments)]
+pub fn render_headless_models_with_sky_doors_particles_and_ui_with_fog(
+    map_mesh: &TexturedMesh,
+    map_textures: &HashMap<String, LoadedTexture>,
+    models: &[SceneModel],
+    skybox: Option<(&Skybox, Vec3)>,
+    door_transforms: &[(usize, Mat4)],
+    particles: &[ParticleBatch],
+    ui_batches: &[UiBatch],
+    view_proj: Mat4,
+    width: u32,
+    height: u32,
+    fog: Option<FogParams>,
+) -> RenderedImage {
+    try_render_headless_models_with_sky_doors_particles_and_ui_with_fog(
+        map_mesh,
+        map_textures,
+        models,
+        skybox,
+        door_transforms,
+        particles,
+        ui_batches,
+        view_proj,
+        width,
+        height,
+        fog,
     )
     .expect("headless full scene+UI wgpu render failed")
 }
@@ -4574,7 +4671,9 @@ async fn render_headless_models_async(
     view_proj: Mat4,
     width: u32,
     height: u32,
+    fog: Option<FogParams>,
 ) -> Result<RenderedImage, String> {
+    let fog_uniform = fog.map(|f| f.uniform()).unwrap_or([0.0; 4]);
     let (device, queue) = create_headless_device().await?;
     let (color_texture, color_view, depth_view) = create_offscreen_targets(&device, width, height);
     let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -4628,6 +4727,7 @@ async fn render_headless_models_async(
         [1.0, 1.0, 1.0, 1.0],
         [0.0; 3],
         &map_lm_view,
+        fog_uniform,
     );
     // Linear-space alpha values tuned so blending into an `Rgba8UnormSrgb`
     // target matches Quake II's gamma-space `SURF_TRANS33` / `SURF_TRANS66`
@@ -4640,6 +4740,7 @@ async fn render_headless_models_async(
         [1.0, 1.0, 1.0, 0.14],
         [0.0; 3],
         &map_lm_view,
+        fog_uniform,
     );
     let (_map_ub_t66, map_bg_t66) = make_object_bind_group_with_lm(
         &device,
@@ -4649,6 +4750,7 @@ async fn render_headless_models_async(
         [1.0, 1.0, 1.0, 0.42],
         [0.0; 3],
         &map_lm_view,
+        fog_uniform,
     );
 
     let mut map_bind_groups: HashMap<Option<String>, wgpu::BindGroup> = HashMap::new();
@@ -4698,6 +4800,7 @@ async fn render_headless_models_async(
             [1.0, 1.0, 1.0, 1.0],
             [0.0; 3],
             &map_lm_view,
+            fog_uniform,
         );
         let (ub_t33, bg_t33) = make_object_bind_group_with_lm(
             &device,
@@ -4707,6 +4810,7 @@ async fn render_headless_models_async(
             [1.0, 1.0, 1.0, 0.14],
             [0.0; 3],
             &map_lm_view,
+            fog_uniform,
         );
         let (ub_t66, bg_t66) = make_object_bind_group_with_lm(
             &device,
@@ -4716,6 +4820,7 @@ async fn render_headless_models_async(
             [1.0, 1.0, 1.0, 0.42],
             [0.0; 3],
             &map_lm_view,
+            fog_uniform,
         );
         gpu_doors.push((&d.groups, ub_op, bg_op, ub_t33, bg_t33, ub_t66, bg_t66));
     }
@@ -4745,6 +4850,7 @@ async fn render_headless_models_async(
             [1.0, 1.0, 1.0, 1.0],
             [0.0; 3],
             &white_lm_view,
+            [0.0; 4],
         );
         let face_bgs: Vec<wgpu::BindGroup> = sky
             .faces
@@ -4781,6 +4887,7 @@ async fn render_headless_models_async(
             m.tint,
             m.light_bias,
             &white_lm_view,
+            fog_uniform,
         );
         let tex_bg = upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
         gpu_models.push((vb, ib, ub, obj_bg, tex_bg, m.mesh.indices.len() as u32));
@@ -5080,11 +5187,13 @@ fn write_object_uniforms(
     view_proj: Mat4,
     tint: [f32; 4],
     light_bias: [f32; 3],
+    fog: [f32; 4],
 ) {
     let uniforms = ObjectUniforms {
         view_proj: view_proj.to_cols_array_2d(),
         tint,
         light_bias: [light_bias[0], light_bias[1], light_bias[2], 0.0],
+        fog,
     };
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(&[uniforms]));
 }
@@ -5126,6 +5235,9 @@ pub struct LiveRenderer {
     models_gpu: Vec<LiveModel>,
     overlay_pipelines: ParticlePipelines,
     particle_uniform_buffer: wgpu::Buffer,
+    /// Current fog uniform `[density, r, g, b]` (zeros = off); set via
+    /// [`LiveRenderer::set_fog`], consumed by `write_object_uniforms`.
+    fog: [f32; 4],
     particle_uniform_bg: wgpu::BindGroup,
     particles_gpu: Vec<(wgpu::Buffer, wgpu::BindGroup, u32, bool)>,
     _ui_uniform_buffer: wgpu::Buffer,
@@ -5251,6 +5363,7 @@ impl LiveRenderer {
             [1.0, 1.0, 1.0, 1.0],
             [0.0; 3],
             &map_lm_view,
+            [0.0; 4],
         );
         let (map_uniform_t33, map_bg_t33) = make_object_bind_group_with_lm(
             &device,
@@ -5260,6 +5373,7 @@ impl LiveRenderer {
             [1.0, 1.0, 1.0, 0.14],
             [0.0; 3],
             &map_lm_view,
+            [0.0; 4],
         );
         let (map_uniform_t66, map_bg_t66) = make_object_bind_group_with_lm(
             &device,
@@ -5269,6 +5383,7 @@ impl LiveRenderer {
             [1.0, 1.0, 1.0, 0.42],
             [0.0; 3],
             &map_lm_view,
+            [0.0; 4],
         );
 
         let mut doors_gpu = Vec::with_capacity(map_mesh.doors.len() + map_mesh.trains.len());
@@ -5281,6 +5396,7 @@ impl LiveRenderer {
                 [1.0, 1.0, 1.0, 1.0],
                 [0.0; 3],
                 &map_lm_view,
+                [0.0; 4],
             );
             let (uniform_t33, bg_t33) = make_object_bind_group_with_lm(
                 &device,
@@ -5290,6 +5406,7 @@ impl LiveRenderer {
                 [1.0, 1.0, 1.0, 0.14],
                 [0.0; 3],
                 &map_lm_view,
+                [0.0; 4],
             );
             let (uniform_t66, bg_t66) = make_object_bind_group_with_lm(
                 &device,
@@ -5299,6 +5416,7 @@ impl LiveRenderer {
                 [1.0, 1.0, 1.0, 0.42],
                 [0.0; 3],
                 &map_lm_view,
+                [0.0; 4],
             );
             doors_gpu.push(LiveDoor {
                 model_idx: d.model_idx,
@@ -5329,6 +5447,7 @@ impl LiveRenderer {
                 [1.0, 1.0, 1.0, 1.0],
                 [0.0; 3],
                 &white_lm_view,
+                [0.0; 4],
             );
             let face_bind_groups = sky
                 .faces
@@ -5370,6 +5489,7 @@ impl LiveRenderer {
                 m.tint,
                 m.light_bias,
                 &white_lm_view,
+                [0.0; 4],
             );
             let texture_bind_group =
                 upload_texture(&device, &queue, &m.texture, &tp.texture_bgl, &tp.sampler);
@@ -5452,6 +5572,7 @@ impl LiveRenderer {
             models_gpu,
             overlay_pipelines,
             particle_uniform_buffer,
+            fog: [0.0; 4],
             particle_uniform_bg,
             particles_gpu: Vec::new(),
             _ui_uniform_buffer: ui_uniform_buffer,
@@ -5484,6 +5605,12 @@ impl LiveRenderer {
     /// Uploads a new set of screen-space 2D HUD / dialogue [`UiBatch`]es to be
     /// drawn on top of every subsequent live frame until replaced. Call only
     /// when HUD/dialogue state or window size changes.
+    /// Sets exponential-squared fog for the textured passes (skybox,
+    /// particles, and UI stay unfogged). `None` or density <= 0 disables.
+    pub fn set_fog(&mut self, fog: Option<FogParams>) {
+        self.fog = fog.map(|f| f.uniform()).unwrap_or([0.0; 4]);
+    }
+
     pub fn set_ui(&mut self, batches: &[UiBatch]) {
         self.ui_gpu.clear();
         for b in batches {
@@ -5609,6 +5736,7 @@ impl LiveRenderer {
             view_proj,
             [1.0, 1.0, 1.0, 1.0],
             [0.0; 3],
+            self.fog,
         );
         write_object_uniforms(
             &self.queue,
@@ -5616,6 +5744,7 @@ impl LiveRenderer {
             view_proj,
             [1.0, 1.0, 1.0, 0.14],
             [0.0; 3],
+            self.fog,
         );
         write_object_uniforms(
             &self.queue,
@@ -5623,6 +5752,7 @@ impl LiveRenderer {
             view_proj,
             [1.0, 1.0, 1.0, 0.42],
             [0.0; 3],
+            self.fog,
         );
         if let Some(sky) = &self.skybox_gpu {
             write_object_uniforms(
@@ -5631,6 +5761,7 @@ impl LiveRenderer {
                 view_proj * Mat4::from_translation(eye),
                 [1.0, 1.0, 1.0, 1.0],
                 [0.0; 3],
+                [0.0; 4],
             );
         }
         let door_xform_map: HashMap<usize, Mat4> = door_transforms.iter().copied().collect();
@@ -5646,6 +5777,7 @@ impl LiveRenderer {
                 mvp,
                 [1.0, 1.0, 1.0, 1.0],
                 [0.0; 3],
+                self.fog,
             );
             write_object_uniforms(
                 &self.queue,
@@ -5653,6 +5785,7 @@ impl LiveRenderer {
                 mvp,
                 [1.0, 1.0, 1.0, 0.14],
                 [0.0; 3],
+                self.fog,
             );
             write_object_uniforms(
                 &self.queue,
@@ -5660,6 +5793,7 @@ impl LiveRenderer {
                 mvp,
                 [1.0, 1.0, 1.0, 0.42],
                 [0.0; 3],
+                self.fog,
             );
         }
         for m in &self.models_gpu {
@@ -5669,6 +5803,7 @@ impl LiveRenderer {
                 view_proj * m.transform,
                 m.tint,
                 m.light_bias,
+                self.fog,
             );
         }
         if !self.particles_gpu.is_empty() {

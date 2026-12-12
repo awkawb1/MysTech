@@ -401,3 +401,17 @@ shortfalls, and structured custom devices persisting through saves
 The crafted `Custom Freeze/Poison (great)` equips through the same slot as retail slags, with
 multi-function bonus damage/energy in battle; `--hexcore-demo` phases 2-3 verify the full custom
 flow live
+
+## Milestone 33
+
+![Retail gl_fog exponential-squared fog in Zordo's Gun Shop](33-fog-gunshop.png)
+
+Retail `gl_fog` renderer fog (Milestone 33): `anox-render`'s textured pipeline now applies
+exponential-squared fog (`1 - exp(-(density * view_depth)^2)`) from the `FogParams` uniform,
+driven live by APE `gl_fog <intensity> <r> <g> <b>` console commands (71 retail call sites
+surveyed; `ref_gl.dll`'s own print format confirms intensity+RGB arguments) through
+`anox-game`'s `console_fog` receiver and `LiveRenderer::set_fog`. Shown in populated
+`zordos.bsp` from the `info_player_start` vantage with the retail slime-ramp tuple
+`.001,.3,1,.3`: near geometry stays crisp while Zordo's counter at ~600 units hazes green;
+skybox, particles, and UI stay unfogged. Headless equivalent: `render_headless --fog
+<intensity,r,g,b>` (fog-off frame compared during development).

@@ -1241,10 +1241,11 @@ entries once they're no longer relevant.
    verbs. Surveyed cvars store into `console_vars`, with walking-loop
    receivers for `fov` (projection), `cl_forwardspeed` (wish speed),
    `sensitivity`/`m_yaw`/`m_pitch` (mouse look), and `noclip` (free-fly
-   branch). Stored-but-not-applied: `gl_fog` and render toggles (no
-   renderer fog yet), `bbox` (`step_physics` still uses the
-   `PLAYER_MINS`/`MAXS` consts), `caminit`/`firstperson_*`/`cylcam_*`
-   camera modes, and battle-context verbs (`battlewin`,
+   branch), plus `gl_fog` since Milestone 33 (below). Stored-but-not-applied:
+   render toggles (`gl_cleartoblack`, `gl_cursortrail`,
+   `r_drawentities`, `r_mapsizewarning`), `bbox` (`step_physics` still
+   uses the `PLAYER_MINS`/`MAXS` consts), `caminit`/`firstperson_*`/
+   `cylcam_*` camera modes, and battle-context verbs (`battlewin`,
    `resetbattle`, `showbattlegrid` — no `BattleState` in
    `process_ape_effects` scope). Bind dispatch and the
    invoke/save-load drains live in `run_walking` only (not the

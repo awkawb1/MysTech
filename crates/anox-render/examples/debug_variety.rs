@@ -69,7 +69,8 @@ fn main() {
             .filter(|g| g.texture.is_some())
             .count()
     );
-    let img = try_render_headless_textured(&textured_mesh, &textures, view_proj, 224, 126).unwrap();
+    let img =
+        try_render_headless_textured(&textured_mesh, &textures, view_proj, 224, 126, None).unwrap();
     image::save_buffer(
         "/tmp/debug_textured.png",
         &img.rgba,

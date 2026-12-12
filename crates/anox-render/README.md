@@ -32,7 +32,10 @@ live under `screenshots/` numbered in milestone order, indexed in
 - Six-face cubemap skyboxes from `GRAPHICS.dat`
   (`sky\<name>{rt,lf,bk,ft,up,dn}.*`, via the `worldspawn` `"sky"` key).
 - Billboarded `.apd` particle batches (alpha-blended and additive),
-  and screen-space 2D HUD / dialogue overlays (`.pcx` fonts/icons).
+  screen-space 2D HUD / dialogue overlays (`.pcx` fonts/icons), and
+  exponential-squared fog on the textured passes (`FogParams`,
+  `LiveRenderer::set_fog`, `render_headless --fog` — skybox/particles/UI
+  stay unfogged; driven live by retail `gl_fog` console commands).
 
 No `examples/validate.rs` exists here (unlike the format crates):
 real-data correctness is shown by rendering maps/models to PNG.

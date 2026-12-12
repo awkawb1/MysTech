@@ -50,9 +50,10 @@ use anox_render::{
     decode_pcx_texture, decode_texture, entity_transform, find_vantage, load_ctc_skins,
     load_map_entities, load_md2_skin, load_md2_skins, load_mda_skins, load_skybox_for_bsp,
     load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
-    render_headless_models_with_sky, render_headless_models_with_sky_doors_particles_and_ui,
-    render_headless_scene, render_headless_textured, tag_attach_mat4, DrawGroup, LoadedTexture,
-    ModelMesh, SceneModel, TexturedMesh, UiBatch, UiQuad,
+    render_headless_models_with_sky,
+    render_headless_models_with_sky_doors_particles_and_ui_with_fog, render_headless_scene,
+    render_headless_textured, tag_attach_mat4, DrawGroup, FogParams, LoadedTexture, ModelMesh,
+    SceneModel, TexturedMesh, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -310,6 +311,7 @@ fn main() {
     let mut attach_specs: Vec<(String, usize, String, String)> = Vec::new();
     let mut particle_specs: Vec<(String, Vec3, f32)> = Vec::new();
     let mut hud_demo = false;
+    let mut fog: Option<FogParams> = None;
     let mut anim_name: Option<String> = None;
     let mut anim_t: f32 = 0.0;
     let mut morph_name: Option<String> = None;
@@ -350,6 +352,22 @@ fn main() {
                 &args.next().expect("--particle needs apd@x,y,z[,t]"),
             )),
             "--hud-demo" => hud_demo = true,
+            "--fog" => {
+                let spec = args.next().expect("--fog needs intensity,r,g,b");
+                let vals: Vec<f32> = spec
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse()
+                            .expect("--fog expects intensity,r,g,b floats")
+                    })
+                    .collect();
+                assert_eq!(vals.len(), 4, "--fog expects intensity,r,g,b");
+                fog = Some(FogParams {
+                    density: vals[0],
+                    color: [vals[1], vals[2], vals[3]],
+                });
+            }
             "--anim" => anim_name = Some(args.next().expect("--anim needs a sequence name")),
             "--anim-t" => {
                 anim_t = args
@@ -565,7 +583,7 @@ fn main() {
             camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32)
         };
 
-        render_headless_textured(&mesh, &textures, view_proj, WIDTH, HEIGHT)
+        render_headless_textured(&mesh, &textures, view_proj, WIDTH, HEIGHT, fog)
     } else if let Some(data_dir) = data_dir {
         let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat"))
             .unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
@@ -868,7 +886,7 @@ fn main() {
                 Vec::new()
             };
 
-            render_headless_models_with_sky_doors_particles_and_ui(
+            render_headless_models_with_sky_doors_particles_and_ui_with_fog(
                 &mesh,
                 &textures,
                 &scene_models,
@@ -879,6 +897,7 @@ fn main() {
                 scene_view_proj,
                 WIDTH,
                 HEIGHT,
+                fog,
             )
         } else if with_model {
             let entities = parse_entities(&bsp.entities);

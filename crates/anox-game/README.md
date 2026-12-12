@@ -85,7 +85,8 @@ Authoritative detail is in the `//!` module docs in `src/lib.rs` and the
   makes `ApeEngineAction`s; `process_ape_effects` executes retail shops
   (buy/sell at real `OBJECTS.dat` prices), `map`/`battlestart` console
   commands, console `cvar`/`bind`/alias/`gamevar`/`invoke`/`loadgame`/
-  `savegame` (walking-loop receivers for `fov`, speed, mouse sens, noclip),
+  `savegame` (walking-loop receivers for `fov`, speed, mouse sens, noclip,
+  and `gl_fog` renderer fog),
   party/camera queries, door targets, queued `playscene`/`chainscripts`,
   ambient scripts, `np=` particles, and audio verbs.
 - **Battle** — `.bed` tactical node graph (`alisttext` edges) plus
