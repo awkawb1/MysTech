@@ -951,6 +951,7 @@ impl ApeFile {
             let next_window = res.next_window;
             let goto_target = res.goto_target;
             let closed = res.closed;
+            let via_gosub = res.via_gosub;
             return Some(self.build_active_window(
                 w,
                 state,
@@ -958,12 +959,14 @@ impl ApeFile {
                 next_window,
                 goto_target,
                 closed,
+                via_gosub,
             ));
         }
 
-        Some(self.build_active_window(w, state, effects, None, None, false))
+        Some(self.build_active_window(w, state, effects, None, None, false, false))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_active_window(
         &self,
         w: &ApeWindow,
@@ -972,6 +975,7 @@ impl ApeFile {
         next_window: Option<u32>,
         goto_target: Option<u32>,
         closed: bool,
+        next_window_via_gosub: bool,
     ) -> ActiveWindow {
         let speaker = w
             .titles
@@ -1089,6 +1093,7 @@ impl ApeFile {
             next_window,
             goto_target,
             closed,
+            next_window_via_gosub,
         }
     }
 
@@ -1133,8 +1138,9 @@ impl ApeFile {
     /// Re-evaluates the visible window fragments after gamevars change without
     /// re-running its entry hooks.
     pub fn refresh_window(&self, window_id: u32, state: &ApeState) -> Option<ActiveWindow> {
-        self.window(window_id)
-            .map(|window| self.build_active_window(window, state, Vec::new(), None, None, false))
+        self.window(window_id).map(|window| {
+            self.build_active_window(window, state, Vec::new(), None, None, false, false)
+        })
     }
 
     fn run_window_finish(&self, active: &ActiveWindow, state: &mut ApeState) -> ApeExecResult {
@@ -1149,9 +1155,11 @@ impl ApeFile {
             out.effects.extend(res.effects);
             if res.next_window.is_some() {
                 out.next_window = res.next_window;
+                out.via_gosub = res.via_gosub;
             }
             if res.goto_target.is_some() {
                 out.goto_target = res.goto_target;
+                out.via_gosub = res.via_gosub;
             }
             if res.closed {
                 out.closed = true;
@@ -1174,17 +1182,24 @@ impl ApeFile {
             return;
         }
         if self.window(target_id).is_some() {
+            // A direct choice/goto_flow target, never a Gosub.
             out.next_window = Some(target_id);
             out.closed = false;
+            out.via_gosub = false;
         } else if self.switch(target_id).is_some() {
             let res = self.execute_switch(target_id, state);
             out.effects.extend(res.effects);
             out.next_window = res.next_window;
             out.goto_target = res.goto_target;
             out.closed = res.next_window.is_none() && res.goto_target.is_none();
+            // Propagate: the switch's own execution may itself have reached
+            // a window via a nested Gosub (a real subroutine call), which
+            // this flow resolution should preserve, not override.
+            out.via_gosub = res.via_gosub;
         } else {
             out.goto_target = Some(target_id);
             out.closed = false;
+            out.via_gosub = false;
         }
     }
 
@@ -1305,6 +1320,12 @@ impl ApeFile {
                 SwitchCmdType::Goto => {
                     let target = state.format_text(&n.command, &n.params);
                     if let Some(id) = parse_flow_id(&target) {
+                        // A real `Goto` always means a permanent transition,
+                        // never a non-blocking subroutine call - clears any
+                        // earlier pending `via_gosub` so a later genuine Goto
+                        // in the same switch can't inherit a stale flag from
+                        // an earlier window-id `Gosub` (see below).
+                        out.via_gosub = false;
                         ControlFlow::Goto(id)
                     } else {
                         ControlFlow::Continue
@@ -1314,28 +1335,45 @@ impl ApeFile {
                     let target = state.format_text(&n.command, &n.params);
                     if let Some(id) = parse_flow_id(&target) {
                         if self.switch(id).is_none() {
-                            // A pure window-id Gosub target (no switch at the
-                            // same id - confirmed across the full retail
-                            // corpus: 170 occurrences in 41 files, 0
-                            // collisions with a same-id switch) shows that
-                            // window directly, the same as a plain `Goto`,
-                            // not a switch subroutine call. Returning
-                            // `ControlFlow::Goto(id)` here also covers the
-                            // cross-file case (neither a window nor a switch
-                            // in this file) via `exec_switch_inner`'s own
-                            // window/switch/neither dispatch on the bubbled-up
-                            // Goto, so it doesn't need duplicating here.
-                            return ControlFlow::Goto(id);
+                            // A pure window-id (or cross-file) Gosub target
+                            // (no switch at the same id - confirmed across
+                            // the full retail corpus: 170 occurrences in 41
+                            // files, 0 collisions with a same-id switch) is a
+                            // genuine non-blocking "subroutine call": it
+                            // records the window to show but does NOT abort
+                            // the rest of this switch's own statements,
+                            // unlike a plain `Goto`. Confirmed necessary:
+                            // zong2.ape's think_switch sets
+                            // ZZ_READ_HELP/ZZ_Pause as siblings immediately
+                            // after `Gosub "50000:28"`, and those must still
+                            // run this same tick.
+                            //
+                            // This evaluates to `Continue` as this `match`
+                            // arm's own value - it must NOT `return` early,
+                            // since an early `return` here would exit
+                            // `exec_node` (not just this arm) and silently
+                            // skip those sibling statements, which is
+                            // exactly the bug the first version of this fix
+                            // had (`ZZ_READ_HELP` never got set, re-firing
+                            // the same Gosub every subsequent tick forever).
+                            if self.window(id).is_some() {
+                                out.next_window = Some(id);
+                            } else {
+                                out.goto_target = Some(id);
+                            }
+                            out.via_gosub = true;
+                            ControlFlow::Continue
+                        } else {
+                            self.exec_switch_inner(id, state, out, budget);
+                            if let Some(next_window) = out.next_window {
+                                ControlFlow::Goto(next_window)
+                            } else {
+                                ControlFlow::Continue
+                            }
                         }
-                        self.exec_switch_inner(id, state, out, budget);
-                        if let Some(next_window) = out.next_window {
-                            return ControlFlow::Goto(next_window);
-                        }
-                        if out.goto_target.is_some() {
-                            return ControlFlow::Continue;
-                        }
+                    } else {
+                        ControlFlow::Continue
                     }
-                    ControlFlow::Continue
                 }
                 SwitchCmdType::Extern => {
                     let formatted = state.format_text(&n.command, &n.params);
@@ -1598,6 +1636,10 @@ pub struct ActiveWindow {
     /// resolved inside this file.
     pub goto_target: Option<u32>,
     pub closed: bool,
+    /// True when `next_window`/`goto_target` came from this window's
+    /// `start_switch` reaching a window-only `Gosub` target (mirrors
+    /// [`ApeExecResult::via_gosub`]).
+    pub next_window_via_gosub: bool,
 }
 
 /// Side effect emitted while executing a `#window` or `#switch`.
@@ -1631,6 +1673,15 @@ pub struct ApeExecResult {
     pub goto_target: Option<u32>,
     pub closed: bool,
     pub effects: Vec<ApeEffect>,
+    /// True when `next_window`/`goto_target` was produced by a `Gosub` onto
+    /// a window-only flow id (a real retail "subroutine call" pattern - 170
+    /// occurrences across 41 real files, e.g. `zong2.ape`'s help screen).
+    /// Callers may use this to remember the calling window/switch context
+    /// and resume it once the displayed window closes, instead of ending
+    /// the whole dialogue. Always `false` for ordinary `Goto`/choice/
+    /// `goto_flow` routing - see `follow_flow_into`, which explicitly
+    /// resets it, since that path is never a subroutine call.
+    pub via_gosub: bool,
 }
 
 /// Host-fed engine values behind the `func_*` builtin variables

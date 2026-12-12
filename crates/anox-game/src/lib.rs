@@ -862,6 +862,13 @@ pub struct ApeDialogueSession {
     /// The active window's raw `'M'` cam fragment, applied to the
     /// dialogue camera on entry (Milestone 29).
     pub cam: Option<anox_ape::CamFragment>,
+    /// Stack of `(owning-file source label, window id)` to resume when a
+    /// `Gosub`-into-window transition's displayed window later closes with
+    /// no further routing of its own (Milestone 31: `anox_ape::ApeExecResult
+    /// ::via_gosub` / `ActiveWindow::next_window_via_gosub` mark these
+    /// transitions - e.g. `zong2.ape`'s help screen, which should return to
+    /// the arcade window that called it rather than end the session).
+    pub return_stack: Vec<(String, u32)>,
 }
 
 pub struct HudAssets {
@@ -2357,6 +2364,7 @@ pub fn start_ape_dialogue(
             selected_choice: 0,
             source: String::new(),
             cam,
+            return_stack: Vec::new(),
         }
     });
     (session, effects)
@@ -2385,6 +2393,7 @@ pub fn advance_ape_dialogue(
             active,
             source: String::new(),
             cam,
+            return_stack: Vec::new(),
         }
     });
     (next_session, effects)
@@ -2411,6 +2420,7 @@ pub fn tick_ape_dialogue(
                     active,
                     source: String::new(),
                     cam,
+                    return_stack: Vec::new(),
                 }
             }),
             effects,
@@ -2457,12 +2467,34 @@ fn ape_owner_index(files: &ApeFileSet, prefer: &str, id: u32, window: bool) -> O
         .find(|&i| files[i].0 != prefer && has(i))
 }
 
+/// Pops the top of a Gosub return stack and resumes that window without
+/// re-running its entry hooks (`refresh_window`, matching the existing
+/// no-transition tick path) - falls through to the next frame down if a
+/// popped window has since vanished (shouldn't happen in practice, but a
+/// stale id must never panic).
+fn resume_return_window(
+    files: &ApeFileSet,
+    return_stack: &mut Vec<(String, u32)>,
+    state: &anox_ape::ApeState,
+) -> Option<(String, anox_ape::ActiveWindow)> {
+    while let Some((source, window_id)) = return_stack.pop() {
+        if let Some(idx) = ape_owner_index(files, &source, window_id, true) {
+            if let Some(active) = files[idx].1.refresh_window(window_id, state) {
+                return Some((files[idx].0.clone(), active));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enter_window_multi(
     files: &ApeFileSet,
     mut window_id: u32,
     mut prefer: String,
     state: &mut anox_ape::ApeState,
     effects: &mut Vec<anox_ape::ApeEffect>,
+    return_stack: &mut Vec<(String, u32)>,
 ) -> Option<(String, anox_ape::ActiveWindow)> {
     for _ in 0..64 {
         let idx = ape_owner_index(files, &prefer, window_id, true)?;
@@ -2473,17 +2505,23 @@ fn enter_window_multi(
             (files[idx].0.clone(), active)
         };
         if let Some(next) = active.next_window {
+            if active.next_window_via_gosub {
+                return_stack.push((label.clone(), window_id));
+            }
             prefer = label.clone();
             window_id = next;
             continue;
         }
         if let Some(goto) = active.goto_target {
+            if active.next_window_via_gosub {
+                return_stack.push((label.clone(), window_id));
+            }
             prefer = label.clone();
             window_id = goto;
             continue;
         }
         if active.closed {
-            return None;
+            return resume_return_window(files, return_stack, state);
         }
         return Some((label, active));
     }
@@ -2496,10 +2534,11 @@ fn follow_flow_multi(
     prefer: &str,
     state: &mut anox_ape::ApeState,
     effects: &mut Vec<anox_ape::ApeEffect>,
+    return_stack: &mut Vec<(String, u32)>,
 ) -> Option<(String, anox_ape::ActiveWindow)> {
     if let Some(idx) = ape_owner_index(files, prefer, id, true) {
         let label = files[idx].0.clone();
-        return enter_window_multi(files, id, label.clone(), state, effects);
+        return enter_window_multi(files, id, label.clone(), state, effects, return_stack);
     }
     let idx = ape_owner_index(files, prefer, id, false)?;
     let (label, result) = {
@@ -2508,7 +2547,7 @@ fn follow_flow_multi(
         (files[idx].0.clone(), res)
     };
     let target = result.next_window.or(result.goto_target)?;
-    enter_window_multi(files, target, label, state, effects)
+    enter_window_multi(files, target, label, state, effects, return_stack)
 }
 
 fn multi_session(
@@ -2528,6 +2567,7 @@ fn multi_session(
         selected_choice: 0,
         source,
         cam,
+        return_stack: Vec::new(),
     }
 }
 
@@ -2543,16 +2583,23 @@ pub fn start_ape_dialogue_multi(
     state: &mut anox_ape::ApeState,
 ) -> (Option<ApeDialogueSession>, Vec<anox_ape::ApeEffect>) {
     let mut effects = Vec::new();
+    let mut return_stack = Vec::new();
     let mut entered = None;
     if let Some(flow_id) = entry_flow {
-        entered = follow_flow_multi(files, flow_id, "", state, &mut effects);
+        entered = follow_flow_multi(files, flow_id, "", state, &mut effects, &mut return_stack);
     }
     if entered.is_none() {
+        return_stack.clear();
         if let Some(&id) = fallback_windows.first() {
-            entered = enter_window_multi(files, id, String::new(), state, &mut effects);
+            entered =
+                enter_window_multi(files, id, String::new(), state, &mut effects, &mut return_stack);
         }
     }
-    let session = entered.map(|(source, active)| multi_session(files, npc_index, source, active));
+    let session = entered.map(|(source, active)| {
+        let mut s = multi_session(files, npc_index, source, active);
+        s.return_stack = return_stack;
+        s
+    });
     (session, effects)
 }
 
@@ -2580,11 +2627,23 @@ pub fn advance_ape_dialogue_multi(
     let mut effects = result.effects;
     let npc_index = session.npc_index;
     let source = session.source.clone();
+    let mut return_stack = session.return_stack.clone();
     let target = result.next_window.or(result.goto_target);
-    let next =
-        target.and_then(|id| enter_window_multi(files, id, source.clone(), state, &mut effects));
+    let next = match target {
+        Some(id) => {
+            if result.via_gosub {
+                return_stack.push((source.clone(), session.active.window_id));
+            }
+            enter_window_multi(files, id, source.clone(), state, &mut effects, &mut return_stack)
+        }
+        None => resume_return_window(files, &mut return_stack, state),
+    };
     (
-        next.map(|(src, active)| multi_session(files, npc_index, src, active)),
+        next.map(|(src, active)| {
+            let mut s = multi_session(files, npc_index, src, active);
+            s.return_stack = return_stack;
+            s
+        }),
         effects,
     )
 }
@@ -2602,15 +2661,31 @@ pub fn tick_ape_dialogue_multi(
     };
     let result = files[idx].1.think_window(&session.active, state);
     let mut effects = result.effects;
+    let mut return_stack = session.return_stack.clone();
     if result.closed {
-        return (None, effects);
+        let resumed = resume_return_window(files, &mut return_stack, state);
+        return (
+            resumed.map(|(src, active)| {
+                let mut s = multi_session(files, session.npc_index, src, active);
+                s.return_stack = return_stack;
+                s
+            }),
+            effects,
+        );
     }
     let npc_index = session.npc_index;
     let source = session.source.clone();
     if let Some(target) = result.next_window.or(result.goto_target) {
-        let next = enter_window_multi(files, target, source.clone(), state, &mut effects);
+        if result.via_gosub {
+            return_stack.push((source.clone(), session.active.window_id));
+        }
+        let next = enter_window_multi(files, target, source.clone(), state, &mut effects, &mut return_stack);
         return (
-            next.map(|(src, active)| multi_session(files, npc_index, src, active)),
+            next.map(|(src, active)| {
+                let mut s = multi_session(files, npc_index, src, active);
+                s.return_stack = return_stack;
+                s
+            }),
             effects,
         );
     }
@@ -2622,6 +2697,7 @@ pub fn tick_ape_dialogue_multi(
                 .min(active.choices.len().saturating_sub(1));
             let mut next = multi_session(files, npc_index, source, active);
             next.selected_choice = selected_choice;
+            next.return_stack = return_stack;
             next
         }),
         effects,
@@ -7803,11 +7879,19 @@ fn run_walking(
                             let files = ape_file_set(scene.gameflow_ape.as_ref(), &effect_runtime);
                             if !files.is_empty() {
                                 let npc_index = ape_dialogue.as_ref().map(|s| s.npc_index).unwrap_or(0);
+                                let mut return_stack = ape_dialogue
+                                    .as_ref()
+                                    .map(|s| s.return_stack.clone())
+                                    .unwrap_or_default();
                                 sync_ape_state_from_inventory(&inventory, &mut ape_state);
                                 let mut click_effects = Vec::new();
-                                let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects);
+                                let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects, &mut return_stack);
                                 pending_ape_effects.extend(click_effects);
-                                ape_dialogue = next.map(|(src, active)| multi_session(&files, npc_index, src, active));
+                                ape_dialogue = next.map(|(src, active)| {
+                                    let mut s = multi_session(&files, npc_index, src, active);
+                                    s.return_stack = return_stack;
+                                    s
+                                });
                                 sync_ape_quest_state(&mut quest_log, &mut ape_state);
                                 sync_ape_inventory_state(&mut inventory, &ape_state);
                             }
@@ -11713,6 +11797,12 @@ fn run_minigame_demo(
     let mut frame = 0u32;
     let mut saved = false;
     let mut virtual_mouse = (320.0f32, 240.0f32);
+    // Last frame's session while it was still alive (Milestone 31): some
+    // real rounds (e.g. zong2, once its Gosub-into-window help screen is
+    // dismissed) can finish well before the usual 200-frame screenshot
+    // point - this lets the demo screenshot the final live moment instead
+    // of finding the session already closed and gone.
+    let mut last_live: Option<ApeDialogueSession> = None;
 
     event_loop
         .run(move |event, elwt| {
@@ -11721,6 +11811,9 @@ fn run_minigame_demo(
             }
             if let Event::AboutToWait = event {
                 frame += 1;
+                if let Some(s) = session.as_ref() {
+                    last_live = Some(s.clone());
+                }
                 // Scripted input timeline: confirm to start the game,
                 // then sweep right/down/left/up so sprites move.
                 let (up, right, down, left, confirm) = match frame {
@@ -11768,6 +11861,41 @@ fn run_minigame_demo(
                     }
                 }
 
+                // Generic "click/confirm to continue" (Milestone 31): scripted
+                // counterpart to the interactive launcher's confirm-key edge
+                // handler - advances a plain window with no choices and no
+                // arcade 2D controls (e.g. zong2.ape's "Click to Start" help
+                // screen reached via the Gosub-into-window fix) so the demo
+                // can keep progressing toward real gameplay instead of
+                // stalling on it.
+                let eligible = session
+                    .as_ref()
+                    .is_some_and(|s| s.active.choices.is_empty() && !is_ape_game_window(&s.active));
+                if eligible {
+                    if let Some(sess) = session.take() {
+                        let files = ape_file_set(None, &runtime);
+                        let (next, effects) = advance_ape_dialogue_multi(&files, sess, false, &mut ape_state);
+                        session = next;
+                        process_ape_effects(
+                            &effects,
+                            &mut runtime,
+                            &scene.bsp,
+                            &mut scene.doors,
+                            &mut scene.trains,
+                            &mut inventory,
+                            &catalog,
+                            &audio,
+                            &data_dir,
+                            None,
+                            &mut ape_state,
+                        );
+                        println!(
+                            "minigame-demo: advanced past click-to-continue window at frame {frame} -> {:?}",
+                            session.as_ref().map(|s| s.active.window_id)
+                        );
+                    }
+                }
+
                 let view = Mat4::look_at_rh(eye, target, Vec3::Z);
                 let d_xforms = door_transforms(&scene.doors);
                 let visible = visible_faces_for(
@@ -11804,8 +11932,15 @@ fn run_minigame_demo(
                     }
                 }
 
-                if !saved && frame >= 200 {
-                    if let Some(sess) = session.as_ref() {
+                // Screenshot at the usual fixed frame, or immediately once
+                // the session closes early (some real rounds - e.g. zong2,
+                // once its Gosub-into-window help screen is dismissed - can
+                // finish well before frame 200) - using `last_live`, the
+                // most recent frame the session was still open, since by
+                // the time `session` itself is `None` its final on-screen
+                // state is already gone.
+                if !saved && (frame >= 200 || (session.is_none() && last_live.is_some())) {
+                    if let Some(sess) = session.as_ref().or(last_live.as_ref()) {
                         let shot_ui = hud.build_ape_window_ui(
                             &data_dir,
                             WIDTH,
@@ -11834,11 +11969,12 @@ fn run_minigame_demo(
                         image::save_buffer(&path, &img.rgba, img.width, img.height, image::ColorType::Rgba8)
                             .unwrap_or_else(|e| panic!("writing {path}: {e}"));
                         println!(
-                            "minigame-demo: wrote {path} (window {}, {} images, {} drawn pics, {} controls)",
+                            "minigame-demo: wrote {path} (window {}, {} images, {} drawn pics, {} controls, session_open={})",
                             sess.active.window_id,
                             sess.active.images.len(),
                             runtime.drawn_pics.len(),
                             runtime.ape2d_controls.len(),
+                            session.is_some(),
                         );
                         saved = true;
                     } else {
@@ -11932,6 +12068,7 @@ fn run_walking_minigame(
     let mut mouse_left_down = false;
     let mut escape_held = false;
     let mut confirm_held = false;
+    let mut confirm_pressed_edge = false;
     let mut keys = Keys::default();
     let mut last_frame = Instant::now();
     window.set_cursor_visible(true);
@@ -11958,6 +12095,10 @@ fn run_walking_minigame(
                             }
                         }
                         if let Some(flow) = control.sequence {
+                            let mut return_stack = session
+                                .as_ref()
+                                .map(|s| s.return_stack.clone())
+                                .unwrap_or_default();
                             let click_result = {
                                 let files = ape_file_set(None, &runtime);
                                 if files.is_empty() {
@@ -11965,7 +12106,7 @@ fn run_walking_minigame(
                                 } else {
                                     sync_ape_state_from_inventory(&inventory, &mut ape_state);
                                     let mut click_effects = Vec::new();
-                                    let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects);
+                                    let next = follow_flow_multi(&files, flow, "", &mut ape_state, &mut click_effects, &mut return_stack);
                                     Some((next, click_effects))
                                 }
                             };
@@ -11984,7 +12125,11 @@ fn run_walking_minigame(
                                     &mut ape_state,
                                 );
                                 let files = ape_file_set(None, &runtime);
-                                session = next.map(|(src, active)| multi_session(&files, 0, src, active));
+                                session = next.map(|(src, active)| {
+                                    let mut s = multi_session(&files, 0, src, active);
+                                    s.return_stack = return_stack;
+                                    s
+                                });
                             }
                         }
                     }
@@ -12002,7 +12147,12 @@ fn run_walking_minigame(
             } => {
                 let pressed = state == ElementState::Pressed;
                 if code == KeyCode::Escape { escape_held = pressed; }
-                if matches!(code, KeyCode::KeyE | KeyCode::Enter) { confirm_held = pressed; }
+                if matches!(code, KeyCode::KeyE | KeyCode::Enter) {
+                    if pressed && !confirm_held {
+                        confirm_pressed_edge = true;
+                    }
+                    confirm_held = pressed;
+                }
                 match code {
                     KeyCode::KeyW | KeyCode::ArrowUp => keys.forward = pressed,
                     KeyCode::KeyS | KeyCode::ArrowDown => keys.back = pressed,
@@ -12056,6 +12206,41 @@ fn run_walking_minigame(
                         None,
                         &mut ape_state,
                     );
+                }
+
+                // Generic "click/confirm to continue" (Milestone 31): a
+                // plain window with no choices and no arcade 2D controls
+                // (e.g. zong2.ape's "Click to Start" help screen) has no
+                // registered control for the mouse-click handler to hit -
+                // advance it the same way a real click would, but only
+                // for a confirm key *press* (not held) and never for an
+                // arcade game window, whose own `CreateAPE2DControl`s
+                // already own click/key input through the handlers above.
+                if confirm_pressed_edge {
+                    confirm_pressed_edge = false;
+                    let eligible = session
+                        .as_ref()
+                        .is_some_and(|s| s.active.choices.is_empty() && !is_ape_game_window(&s.active));
+                    if eligible {
+                        if let Some(sess) = session.take() {
+                            let files = ape_file_set(None, &runtime);
+                            let (next, effects) = advance_ape_dialogue_multi(&files, sess, false, &mut ape_state);
+                            session = next;
+                            process_ape_effects(
+                                &effects,
+                                &mut runtime,
+                                &scene.bsp,
+                                &mut scene.doors,
+                                &mut scene.trains,
+                                &mut inventory,
+                                &catalog,
+                                &audio,
+                                &data_dir,
+                                None,
+                                &mut ape_state,
+                            );
+                        }
+                    }
                 }
 
                 let (w, h) = renderer.size();
