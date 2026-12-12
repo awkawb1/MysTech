@@ -374,9 +374,25 @@ entries once they're no longer relevant.
      paths 300/303/304 declare 0 with 1–3 nodes); the parser stores
      `declared_count` verbatim and reads all actual `node:` lines until the
      next `path:`/`block:`/EOF.
-  4. **Opaque fields**: exact bit meanings of `block.flags`, `path.flags`,
-     `node.flags`, and `Cubic3D`/`Scale3D`'s scalar `param` float are
-     preserved verbatim and not yet decoded into named bitflags.
+  4. **Flag fields & node `param` — now decoded** (full distributions in
+     `anox-script`'s module docs; gated in `examples/validate.rs`):
+     `block.flags` is always `0` (1,616/1,616) and `node.flags` always `0`
+     (211,722/211,722). `path.flags` takes only 10 distinct values:
+     bit 2 (`PATH_FLAG_GLOBAL`) is an exact biconditional for the trailing
+     global tracks (4,848/4,848, no actor path); bit 6
+     (`PATH_FLAG_ACTIVE`) marks active/enabled paths — 42,826/42,842
+     carrying it have nodes, while 9,882 non-empty paths lack it
+     (disabled tracks with stale keyframes; ambient scripts agree at
+     98.5%, Roll/battle paths least). Neither the crate evaluator nor the
+     `anox-game` director consults `path.flags`, so whether retail skipped
+     inactive paths is unestablished. Bits 3/4/5 are mutually exclusive
+     one-hot editor flags (227/149/364 paths; `0x20` concentrates on
+     `F`/`CAM n` focus paths with large `max_len`, `0x10` on `Cam1 Focus`,
+     `0x08` on ambient `Roll control`/`Entity commander`) with unpinned
+     semantics. Cubic3D `param` is a small-integer enum {0..7} stored as
+     `f32` (mostly constant along a path; no tangent-formula correlation —
+     zero/segment/Catmull-Rom/neighbor tangents all match at baseline
+     rates for every value; Scale3D `param` is always `0`).
 - **anox-gdb (`OBJECTS.dat` `.gdb` RPG database) full-corpus quirks
   (107/107 files, 904 objects, 5,745 fields)**:
   1. **Windows-1252 bytes (11 occurrences)**: `0xF1` (`ñ`, `"El Puño"`) in
