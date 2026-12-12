@@ -1111,12 +1111,24 @@ entries once they're no longer relevant.
   (literal `addnew_to_inventory`/`remove_from_inventory`/`add_money`/
   `remove_money` do - survey confirmed 0 of 207 executed
   `addnew_to_inventory` commands use `@var` indirection, so this is
-  theoretical only). Deferred with counted logs in
-  `ApeEffectRuntime::ignored_counts`: Miles `playmusicseg`/
-  `loadmusicseg`/`stopmusicseg`/`setmusicdir` (`.sgt` segments can't play
-  through the mp3/wav mixer), and console cvar/bind chatter (`bind`,
-  `gl_fog`, `fov`, ...). Mini-game 2D control rendering and per-member
-  weapon `equip_item` were resolved in Milestone 30 (see that entry
+   theoretical only). Legacy Miles/DirectMusic `playmusicseg`/
+   `loadmusicseg`/`stopmusicseg`/`setmusicdir` calls now play through the
+   best matching loose GOG `MUSIC/MP3` track. Full retail inspection found
+   four distinct segment names across the 175 APE files, but no `.sgt`,
+   `.sty`, `.dls`, `.mid`, `.xmi`, or `.mss` payloads in any `.dat` archive
+   or loose `anoxdata/` file. The bridge maps segment stems/directories to
+   GOG pre-rendered tracks (`Bricks Jazzy 1.0` -> `BricksJazzyFinal`,
+   `Bricks Combat 2.0` -> `bricks_combat_2_0`, `SS Normal 2.0` ->
+   `SSNormal3NOVoices`, `SS NormalUG 2.0` -> `SSUnderGroundNormal`); these
+   filename matches are compatibility choices, not verified audio-equivalent
+   replacements. Native DirectMusic pattern/tempo variation and DLS
+   instrument synthesis remain unsupported. The APE corpus uses `999` as
+   the second `playmusicseg` argument at every observed call site; the
+   compatibility path interprets it as a finite total-play count, a
+   reimplementation choice because the parameter's retail semantics are
+   undocumented here. Remaining deferred effects are console cvar/bind
+   chatter (`bind`, `gl_fog`, `fov`, ...). Mini-game 2D control rendering and
+   per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
   below); train player-carrying was resolved in a later follow-up (see
   "Known bugs fixed" below). The Tours validation seeds the
   `briefcase_follow_mode`/`handoff` game-engine preconditions for switch

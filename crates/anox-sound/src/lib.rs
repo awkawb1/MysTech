@@ -647,7 +647,9 @@ struct ActiveVoice {
     frame_pos: f64,
     volume: f32,
     pan: f32,
-    looping: bool,
+    /// `None` loops forever; `Some(n)` is the total number of plays remaining,
+    /// including the current pass.
+    plays_remaining: Option<u32>,
     /// Optional caller-chosen handle (APE `loopsound`/`stopsound` paths and
     /// ambient names), matched case-insensitively by
     /// [`AudioMixer::stop_sfx_named`].
@@ -693,7 +695,27 @@ impl AudioMixer {
             frame_pos: 0.0,
             volume: volume.clamp(0.0, 2.0),
             pan: 0.0,
-            looping,
+            plays_remaining: if looping { None } else { Some(1) },
+            name: None,
+        });
+    }
+
+    /// Starts a music clip for a finite number of complete plays. A count of
+    /// zero is treated as one play. This is used by legacy APE
+    /// `playmusicseg <segment> <repeat-count>` calls.
+    pub fn play_music_n_times(
+        &mut self,
+        clip: std::sync::Arc<AudioClip>,
+        volume: f32,
+        play_count: u32,
+    ) {
+        self.music_paused = false;
+        self.music = Some(ActiveVoice {
+            clip,
+            frame_pos: 0.0,
+            volume: volume.clamp(0.0, 2.0),
+            pan: 0.0,
+            plays_remaining: Some(play_count.max(1)),
             name: None,
         });
     }
@@ -727,7 +749,7 @@ impl AudioMixer {
             frame_pos: 0.0,
             volume: volume.clamp(0.0, 2.0),
             pan: pan.clamp(-1.0, 1.0),
-            looping: false,
+            plays_remaining: Some(1),
             name: None,
         });
     }
@@ -748,7 +770,7 @@ impl AudioMixer {
             frame_pos: 0.0,
             volume: volume.clamp(0.0, 2.0),
             pan: pan.clamp(-1.0, 1.0),
-            looping,
+            plays_remaining: if looping { None } else { Some(1) },
             name: Some(name.into()),
         });
     }
@@ -799,10 +821,13 @@ impl AudioMixer {
             let pan_r = ((1.0 + v.pan) * 0.5).sqrt() * v.volume;
             for f in 0..num_frames {
                 if v.frame_pos >= clip_frames as f64 {
-                    if v.looping {
-                        v.frame_pos %= clip_frames as f64;
-                    } else {
-                        return false;
+                    match &mut v.plays_remaining {
+                        None => v.frame_pos %= clip_frames as f64,
+                        Some(remaining) if *remaining > 1 => {
+                            *remaining -= 1;
+                            v.frame_pos %= clip_frames as f64;
+                        }
+                        Some(_) => return false,
                     }
                 }
                 let (l, r) = v.clip.sample_stereo_at(v.frame_pos);
@@ -810,7 +835,10 @@ impl AudioMixer {
                 dst[f * 2 + 1] += r * pan_r;
                 v.frame_pos += step;
             }
-            v.looping || v.frame_pos < clip_frames as f64
+            v.plays_remaining.is_none()
+                || v.plays_remaining.is_some_and(|remaining| {
+                    remaining > 1 || v.frame_pos < clip_frames as f64
+                })
         };
 
         if !self.music_paused {

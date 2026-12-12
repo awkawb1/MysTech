@@ -10,7 +10,8 @@ use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
     changelevel_volumes, classify_ape_effects, drop_to_floor, fire_train, load_game, load_map_npcs,
     parse_doors, party_member_spec, pick_waypoints, process_ape_effects, resolve_battlestart_bed,
-    save_game, shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels,
+    resolve_music_segment_clip, save_game, shop_buy_selected, shop_rows, shop_sell_selected,
+    solid_submodels,
     split_ape_command, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
     standing_on_train, swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
     sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
@@ -24,6 +25,33 @@ use glam::Vec3;
 
 fn zordos_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../anox-bsp/tests/fixtures/zordos.bsp")
+}
+
+fn synthetic_wav_16bit(frames: usize) -> Vec<u8> {
+    let pcm = vec![0x20u8; frames * 2];
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36u32 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&44_100u32.to_le_bytes());
+    wav.extend_from_slice(&88_200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    wav
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("anox-{label}-{}-{nonce}", std::process::id()))
 }
 
 #[test]
@@ -711,7 +739,8 @@ fn milestone29_classifies_camera_party_and_musicseg_verbs() {
         vars: vec!["@one$".to_string(), "@two$".to_string(), "@three$".to_string()]
     }));
     assert!(actions.contains(&ApeEngineAction::PlayMusicSeg {
-        segment: "SEG Bricks Jazzy 1.0.sgt".to_string()
+        segment: "SEG Bricks Jazzy 1.0.sgt".to_string(),
+        play_count: 999,
     }));
     assert!(actions.contains(&ApeEngineAction::LoadApe {
         name: "sendernet".to_string()
@@ -801,8 +830,124 @@ fn milestone29_process_executes_party_camera_and_queries() {
         .frame(Vec3::ZERO, Vec3::X, None, 0.016);
     assert_eq!(eye, Vec3::new(1.0, 2.0, 3.0));
     assert!(look.dot(Vec3::new(3.0, 3.0, 3.0).normalize()) > 0.99);
-    // Miles segments are explicitly counted, not silently dropped.
+    // Missing segment media is counted instead of silently dropped.
     assert_eq!(runtime.ignored_counts.get("playmusicseg"), Some(&1));
+}
+
+#[test]
+fn legacy_musicseg_commands_load_play_and_stop_gog_music_replacements() {
+    use anox_ape::ApeEffect;
+
+    let data_dir = unique_temp_dir("musicseg");
+    let bricks = data_dir.join("MUSIC/MP3/BRICKS");
+    let sender = data_dir.join("MUSIC/MP3/SENDER");
+    std::fs::create_dir_all(&bricks).unwrap();
+    std::fs::create_dir_all(&sender).unwrap();
+    std::fs::write(
+        bricks.join("bricks_combat_2_0.wav"),
+        synthetic_wav_16bit(44_100),
+    )
+    .unwrap();
+    std::fs::write(
+        bricks.join("BricksJazzyFinal.wav"),
+        synthetic_wav_16bit(22_050),
+    )
+    .unwrap();
+    std::fs::write(
+        sender.join("SSNormal3NOVoices.wav"),
+        synthetic_wav_16bit(33_075),
+    )
+    .unwrap();
+    std::fs::write(
+        sender.join("SSUnderGroundNormal.wav"),
+        synthetic_wav_16bit(55_125),
+    )
+    .unwrap();
+
+    let root = data_dir.to_string_lossy().to_string();
+    assert!(
+        (resolve_music_segment_clip(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt")
+            .unwrap()
+            .duration_sec()
+            - 0.5)
+            .abs()
+            < 0.01
+    );
+    assert!(
+        (resolve_music_segment_clip(&root, Some("Music/SenderStation"), "SEG SS Normal 2.0.sgt")
+            .unwrap()
+            .duration_sec()
+            - 0.75)
+            .abs()
+            < 0.01
+    );
+    assert!(
+        (resolve_music_segment_clip(&root, None, "SEG SS NormalUG 2.0.sgt")
+            .unwrap()
+            .duration_sec()
+            - 1.25)
+            .abs()
+            < 0.01
+    );
+
+    let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).unwrap()).unwrap();
+    let mut doors = parse_doors(&bsp);
+    let mut trains = Vec::new();
+    let mut inventory = PartyInventory::default();
+    let mut runtime = ApeEffectRuntime::default();
+    let audio = AudioOutput::start(false);
+    let state = HashMap::new();
+    let effects = [
+        ApeEffect::Extern("setmusicdir \"Music/Bricks\"".to_string()),
+        ApeEffect::Extern("loadmusicseg \"SEG Bricks Combat 2.0.sgt\"".to_string()),
+        ApeEffect::Extern("playmusicseg \"SEG Bricks Combat 2.0.sgt\" 999".to_string()),
+    ];
+    let mut ape_state = ApeState::new();
+    process_ape_effects(
+        &effects,
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &state,
+        &audio,
+        &root,
+        None,
+        &mut ape_state,
+    );
+
+    assert_eq!(runtime.music_dir.as_deref(), Some("Music/Bricks"));
+    assert_eq!(
+        runtime.loaded_music_segment.as_ref().map(|(name, _)| name.as_str()),
+        Some("SEG Bricks Combat 2.0.sgt")
+    );
+    assert_eq!(
+        runtime.playing_music_segment.as_deref(),
+        Some("SEG Bricks Combat 2.0.sgt")
+    );
+    assert_eq!(runtime.ignored_counts.get("loadmusicseg"), None);
+    assert_eq!(runtime.ignored_counts.get("playmusicseg"), None);
+    assert_eq!(audio.mixer().lock().unwrap().active_voice_count(), 1);
+    assert!((audio.mixer().lock().unwrap().music_duration_sec() - 1.0).abs() < 0.01);
+
+    process_ape_effects(
+        &[ApeEffect::Extern("stopmusicseg".to_string())],
+        &mut runtime,
+        &bsp,
+        &mut doors,
+        &mut trains,
+        &mut inventory,
+        &state,
+        &audio,
+        &root,
+        None,
+        &mut ape_state,
+    );
+    assert_eq!(runtime.playing_music_segment, None);
+    assert_eq!(audio.mixer().lock().unwrap().active_voice_count(), 0);
+
+    std::fs::remove_dir_all(data_dir).unwrap();
 }
 
 #[test]

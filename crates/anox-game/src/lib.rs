@@ -2856,6 +2856,10 @@ fn is_map_entry_effect(effect: &anox_ape::ApeEffect) -> bool {
                     | "playlevelmusic"
                     | "pauselevelmusic"
                     | "resumelevelmusic"
+                    | "playmusicseg"
+                    | "loadmusicseg"
+                    | "stopmusicseg"
+                    | "setmusicdir"
                     | "loopambient"
                     | "playambient"
                     | "stopambient"
@@ -2917,11 +2921,9 @@ pub fn collect_map_entry_effects(
 // routing, `SetFocus`/`cam_*` dialogue camera state, multi-party
 // `create_party`/`set_party_members`/`activate_party`/
 // `operate_on_party`/`move_party_to_point` scripting, and the
-// `check_party_size`/`get_party_order` query verbs. Still deferred with
-// counted log lines: Miles `playmusicseg` segments (`.sgt` cannot play
-// through the mp3/wav mixer), the mini-game files' 2D control rendering
-// (`createape2dcontrol` et al. - their windows/switches run, their
-// arcade screens do not draw), and per-member weapon `equip_item`.
+// `check_party_size`/`get_party_order` query verbs. Legacy Miles
+// `playmusicseg` calls are bridged to the GOG install's replacement MP3s;
+// this is not native DirectMusic `.sgt` playback.
 // ---------------------------------------------------------------------
 
 /// Splits an engine command string into its verb and arguments, honoring
@@ -3237,16 +3239,20 @@ pub enum ApeEngineAction {
     GetPartyOrder {
         vars: Vec<String>,
     },
-    /// Miles `playmusicseg`/`loadmusicseg`/`stopmusicseg`/`setmusicdir`:
-    /// `.sgt` sequenced segments the mp3/wav mixer cannot play - counted
-    /// and logged, not executed (documented scope limit).
+    /// Legacy Miles/DirectMusic `playmusicseg <segment.sgt> <count>` call.
+    /// Retail uses `999` at all observed call sites; the compatibility bridge
+    /// treats that value as a total play count (not independently confirmed).
     PlayMusicSeg {
         segment: String,
+        play_count: u32,
     },
+    /// Legacy Miles/DirectMusic `loadmusicseg <segment.sgt>` call.
     LoadMusicSeg {
         segment: String,
     },
+    /// Stops the music voice started by `playmusicseg`.
     StopMusicSeg,
+    /// Legacy `setmusicdir` prefix used to choose the GOG MP3 replacement.
     SetMusicDir {
         dir: String,
     },
@@ -3496,6 +3502,11 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
         "get_party_order" => vec![ApeEngineAction::GetPartyOrder { vars: args }],
         "playmusicseg" => vec![ApeEngineAction::PlayMusicSeg {
             segment: arg(&args, 0),
+            play_count: args
+                .get(1)
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(1)
+                .max(1),
         }],
         "loadmusicseg" => vec![ApeEngineAction::LoadMusicSeg {
             segment: arg(&args, 0),
@@ -4607,6 +4618,14 @@ pub struct ApeEffectRuntime {
     pub particle_emitters: Vec<AnchoredParticleEmitter>,
     pub particles_archive: Option<AdatArchive>,
     pub ignored_counts: BTreeMap<String, u64>,
+    /// Current legacy music directory from APE `setmusicdir` (e.g.
+    /// `Music/Bricks`), used to select the corresponding modern MP3 folder.
+    pub music_dir: Option<String>,
+    /// Last segment loaded by APE `loadmusicseg`, as its original name and
+    /// decoded MP3/WAV replacement.
+    pub loaded_music_segment: Option<(String, Arc<AudioClip>)>,
+    /// Segment name currently occupying the mixer's music channel.
+    pub playing_music_segment: Option<String>,
     /// `LoadApe`-loaded secondary APE files (Milestone 29), in load order,
     /// keyed by lowercase basename without `.ape` (`sendernet`, `pooper`,
     /// `countdownclock`, ...). Dialogue routing searches these most-
@@ -4726,6 +4745,129 @@ pub fn resolve_ape_sound_clip(data_dir: &str, path: &str) -> Option<Arc<AudioCli
         }
     }
     None
+}
+
+fn music_segment_candidates(segment: &str) -> Vec<String> {
+    let cleaned = segment.trim().trim_matches('"');
+    let basename = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+    let stem = basename.rsplit_once('.').map_or(basename, |(stem, _)| stem);
+    let stem = stem
+        .strip_prefix("SEG ")
+        .or_else(|| stem.strip_prefix("seg "))
+        .unwrap_or(stem);
+    let normalized: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let mut candidates = vec![normalized.clone()];
+    let aliases: &[&str] = match normalized.as_str() {
+        // The GOG build replaces the old DirectMusic segment with the
+        // pre-rendered retail MP3 under these names.
+        "bricksjazzy10" => &["bricksjazzyfinal"],
+        "ssnormal20" => &["ssnormal3novoices"],
+        "ssnormalug10" | "ssnormalug20" => &["ssundergroundnormal"],
+        _ => &[],
+    };
+    candidates.extend(aliases.iter().map(|s| (*s).to_string()));
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn collect_music_audio_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_music_audio_files(&path, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("wav"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Resolves an APE legacy `.sgt` segment to the closest matching pre-rendered
+/// track shipped by the GOG retail install. The current retail data contains no
+/// `.sgt`, `.sty`, `.dls`, `.mid`, `.xmi`, or `.mss` assets, so this is a
+/// compatibility bridge to `MUSIC/MP3`, not a DirectMusic segment decoder:
+/// the filename matches are not verified audio-equivalent replacements, and
+/// tempo/pattern variation and instrument-bank synthesis are not reproduced.
+///
+/// `music_dir` is the APE `setmusicdir` value (e.g. `Music/Bricks` or
+/// `Music/SenderStation`). It selects that folder when both a general and a
+/// directory-specific MP3 match exist; absent a match there, resolution falls
+/// back to the full `MUSIC/MP3` tree.
+pub fn resolve_music_segment_clip(
+    data_dir: &str,
+    music_dir: Option<&str>,
+    segment: &str,
+) -> Option<Arc<AudioClip>> {
+    let music_root = std::path::Path::new(data_dir).join("MUSIC/MP3");
+    let mut files = Vec::new();
+    collect_music_audio_files(&music_root, &mut files);
+    if files.is_empty() {
+        // Some installations place loose audio directly under MUSIC.
+        collect_music_audio_files(&std::path::Path::new(data_dir).join("MUSIC"), &mut files);
+    }
+    files.sort();
+
+    let preferred_folder = music_dir
+        .and_then(|dir| dir.trim().trim_matches('"').rsplit(['/', '\\']).next())
+        .map(|leaf| {
+            let normalized: String = leaf
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            match normalized.as_str() {
+                "senderstation" => "sender".to_string(),
+                _ => normalized,
+            }
+        })
+        .filter(|s| !s.is_empty());
+    let candidates = music_segment_candidates(segment);
+
+    let matches_candidate = |path: &&std::path::PathBuf, candidate: &str| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(char::to_lowercase)
+                    .collect::<String>()
+                    == candidate
+            })
+            .unwrap_or(false)
+    };
+    let matches_folder = |path: &&std::path::PathBuf, folder: &str| {
+        path.ancestors().any(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(folder))
+        })
+    };
+
+    let path = candidates.iter().find_map(|candidate| {
+        preferred_folder
+            .as_deref()
+            .and_then(|folder| {
+                files
+                    .iter()
+                    .find(|path| {
+                        matches_candidate(path, candidate) && matches_folder(path, folder)
+                    })
+            })
+            .or_else(|| files.iter().find(|path| matches_candidate(path, candidate)))
+    })?;
+    let rel = path.strip_prefix(data_dir).ok()?.to_string_lossy();
+    load_loose_audio(data_dir, &rel)
 }
 
 fn load_apd_effect(data_dir: &str, apd_path: &str) -> Option<ApdFile> {
@@ -5401,23 +5543,61 @@ pub fn process_ape_effects(
                     inventory.active_party
                 );
             }
-            ApeEngineAction::PlayMusicSeg { segment } => {
-                println!("ape-effect: playmusicseg {segment:?} (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
-                runtime.ignore("playmusicseg");
+            ApeEngineAction::PlayMusicSeg {
+                segment,
+                play_count,
+            } => {
+                let clip = runtime
+                    .loaded_music_segment
+                    .as_ref()
+                    .filter(|(loaded, _)| loaded.eq_ignore_ascii_case(segment))
+                    .map(|(_, clip)| Arc::clone(clip))
+                    .or_else(|| {
+                        resolve_music_segment_clip(data_dir, runtime.music_dir.as_deref(), segment)
+                    });
+                if let Some(clip) = clip {
+                    audio
+                        .mixer()
+                        .lock()
+                        .unwrap()
+                        .play_music_n_times(clip, 0.45, *play_count);
+                    runtime.playing_music_segment = Some(segment.clone());
+                    println!(
+                        "ape-effect: playmusicseg {segment:?} ({play_count} plays via retail \
+                         music replacement)"
+                    );
+                } else {
+                    println!(
+                        "ape-effect: playmusicseg {segment:?} (no matching retail MP3/WAV, \
+                         skipped)"
+                    );
+                    runtime.ignore("playmusicseg");
+                }
             }
             ApeEngineAction::LoadMusicSeg { segment } => {
-                println!("ape-effect: loadmusicseg {segment:?} (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
-                runtime.ignore("loadmusicseg");
+                if let Some(clip) =
+                    resolve_music_segment_clip(data_dir, runtime.music_dir.as_deref(), segment)
+                {
+                    runtime.loaded_music_segment = Some((segment.clone(), clip));
+                    println!(
+                        "ape-effect: loadmusicseg {segment:?} (retail music replacement decoded)"
+                    );
+                } else {
+                    println!(
+                        "ape-effect: loadmusicseg {segment:?} (no matching retail MP3/WAV, \
+                         skipped)"
+                    );
+                    runtime.ignore("loadmusicseg");
+                }
             }
             ApeEngineAction::StopMusicSeg => {
-                println!("ape-effect: stopmusicseg (Miles .sgt segments not playable by the mp3/wav mixer, skipped)");
-                runtime.ignore("stopmusicseg");
+                audio.mixer().lock().unwrap().stop_music();
+                runtime.playing_music_segment = None;
+                println!("ape-effect: stopmusicseg");
             }
             ApeEngineAction::SetMusicDir { dir } => {
-                println!(
-                    "ape-effect: setmusicdir {dir} (Miles music directory not modeled, skipped)"
-                );
-                runtime.ignore("setmusicdir");
+                runtime.music_dir = Some(dir.clone());
+                println!("ape-effect: setmusicdir {dir}");
             }
             ApeEngineAction::Create2DControl { control } => {
                 let control: &Ape2DControl = control;

@@ -181,3 +181,26 @@ fn named_looping_sfx_stops_by_name_and_music_pauses() {
     let _ = mixer.mix_into(&mut buf);
     assert!(mixer.music_position_sec() > held, "resumed music must advance again");
 }
+
+#[test]
+fn finite_music_play_count_repeats_exactly_the_requested_number_of_times() {
+    use std::sync::Arc;
+    use anox_sound::{AudioClip, AudioMixer};
+
+    let clip = Arc::new(AudioClip {
+        channels: 1,
+        sample_rate: 44_100,
+        samples: vec![0.25; 4],
+    });
+    let mut mixer = AudioMixer::default();
+    mixer.play_music_n_times(Arc::clone(&clip), 1.0, 2);
+
+    let mut one_pass = vec![0.0; 4 * 2];
+    let _ = mixer.mix_into(&mut one_pass);
+    assert_eq!(mixer.active_voice_count(), 1);
+    assert!(one_pass.iter().any(|sample| *sample != 0.0));
+
+    let _ = mixer.mix_into(&mut one_pass);
+    assert_eq!(mixer.active_voice_count(), 0);
+    assert!(one_pass.iter().any(|sample| *sample != 0.0));
+}
