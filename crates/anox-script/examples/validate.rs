@@ -9,7 +9,7 @@ use std::env;
 use std::process;
 
 use anox_adat::AdatArchive;
-use anox_script::{PathKind, ScriptFile};
+use anox_script::{NodeData, PATH_FLAG_ACTIVE, PATH_FLAG_GLOBAL, PathKind, ScriptFile};
 
 fn main() {
     let path = env::args().nth(1).unwrap_or_else(|| {
@@ -40,6 +40,12 @@ fn main() {
     let mut cineid_count = 0usize;
     let mut versions: BTreeMap<u32, usize> = BTreeMap::new();
     let mut node_kinds: BTreeMap<u32, usize> = BTreeMap::new();
+    // Flag-field checks (see anox-script module docs)
+    let mut flag_block_nonzero = 0usize;
+    let mut flag_node_nonzero = 0usize;
+    let mut flag_bit2_violations = 0usize;
+    let mut flag_param_violations = 0usize;
+    let mut flag_bit6_empty = 0usize;
 
     for name in &names {
         let bytes = archive.extract(name).unwrap_or_else(|e| {
@@ -65,6 +71,9 @@ fn main() {
                 );
                 for block in &script.blocks {
                     total_blocks += 1;
+                    if block.flags != 0 {
+                        flag_block_nonzero += 1;
+                    }
                     // Verify trailing 3 global tracks match expected kinds.
                     assert_eq!(
                         block.global_cmd().map(|p| p.kind),
@@ -82,14 +91,37 @@ fn main() {
                         "{name}: expected Director (type 6)"
                     );
 
-                    for p in &block.paths {
+                    for (pi, p) in block.paths.iter().enumerate() {
                         total_paths += 1;
                         if p.declared_count != p.nodes.len() {
                             count_mismatches += 1;
                         }
+                        // PATH_FLAG_GLOBAL (bit 2) must be set exactly on
+                        // the block's three trailing global paths.
+                        let is_global = block.paths.len() - pi <= 3;
+                        if (p.flags & PATH_FLAG_GLOBAL != 0) != is_global {
+                            flag_bit2_violations += 1;
+                        }
+                        if p.flags & PATH_FLAG_ACTIVE != 0 && p.nodes.is_empty() {
+                            flag_bit6_empty += 1;
+                        }
                         for n in &p.nodes {
                             total_nodes += 1;
                             *node_kinds.entry(n.data.kind().as_u32()).or_default() += 1;
+                            if n.flags != 0 {
+                                flag_node_nonzero += 1;
+                            }
+                            match &n.data {
+                                NodeData::Cubic3D { param, .. } => {
+                                    if param.fract() != 0.0 || !(0.0..=7.0).contains(param) {
+                                        flag_param_violations += 1;
+                                    }
+                                }
+                                NodeData::Scale3D { param, .. } if *param != 0.0 => {
+                                    flag_param_violations += 1;
+                                }
+                                _ => {}
+                            }
                         }
                         // Exercise spline/focus sampling on every non-empty track.
                         if !p.nodes.is_empty() {
@@ -142,6 +174,21 @@ fn main() {
     println!("Nodes by type:");
     for (k, c) in &node_kinds {
         println!("  type {k}: {c}");
+    }
+    println!(
+        "Flag fields: block.flags nonzero={flag_block_nonzero} (expect 0), node.flags nonzero={flag_node_nonzero} (expect 0), \
+         PATH_FLAG_GLOBAL biconditional violations={flag_bit2_violations} (expect 0), \
+         Cubic3D param enum / Scale3D zero-param violations={flag_param_violations} (expect 0), \
+         PATH_FLAG_ACTIVE on empty paths={flag_bit6_empty} (expect 16)"
+    );
+    if flag_block_nonzero > 0
+        || flag_node_nonzero > 0
+        || flag_bit2_violations > 0
+        || flag_param_violations > 0
+        || flag_bit6_empty != 16
+    {
+        eprintln!("FAIL: flag-field invariants violated (see counts above)");
+        failures += 1;
     }
 
     if failures > 0 {

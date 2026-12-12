@@ -75,10 +75,40 @@
 //! - **Node labels**: `"#"` denotes an unnamed node (mapped to `None`); any
 //!   other non-empty trailing string (such as `"START"`, `"END"`,
 //!   `"spikehere"`, or `"0"` on `Scale3D` nodes) is preserved in `Some(...)`.
-//! - **Opaque fields**: exact bit meanings of `block.flags`, `path.flags`
-//!   (commonly `0x00000040` on active paths), `node.flags`, and the scalar
-//!   `param` float on `Cubic3D`/`Scale3D` nodes (almost always `0`) are
-//!   preserved verbatim and not yet mapped to named bitflags.
+//! - **Flag fields & node `param` (decoded across all 1,617 files)**:
+//!   - **`block.flags` is always `0`** (1,616/1,616 blocks) and
+//!     **`node.flags` is always `0`** (211,722/211,722 nodes) — both
+//!     reserved/unused in the retail corpus.
+//! - **`path.flags`** takes only 10 distinct values corpus-wide
+//!   (`0x00`, `0x04`, `0x08`, `0x10`, `0x20`, `0x40`, `0x44`, `0x48`,
+//!   `0x50`, `0x60`):
+//!   - bit 2 (`0x04`, [`PATH_FLAG_GLOBAL`]) is an exact global-track
+//!     marker: set on all 4,848 trailing global paths, on no actor path.
+//!   - bit 6 (`0x40`, [`PATH_FLAG_ACTIVE`]) marks active/enabled paths:
+//!     42,826/42,842 paths carrying it have nodes; 9,882 non-empty paths
+//!     lack it (disabled tracks retaining stale keyframes — Roll tracks
+//!     in battle/other scripts most often, while ambient scripts agree
+//!     at 98.5%). It is per-path, not group-uniform (18,271 mixed
+//!     groups). The evaluator does not consult it (see
+//!     [`CinePath::is_active`]).
+//!   - bits 3/4/5 (`0x08`/`0x10`/`0x20`) are mutually exclusive one-hot
+//!     editor flags on 227/149/364 paths, never combined with each
+//!     other. They concentrate on specific authored paths (`0x20`:
+//!     `F` focus and `CAM n` paths, `max_len > 0` on 351/352 non-empty
+//!     paths with median 61.9 vs 57.8% for normal non-empty paths;
+//!     `0x10`: `Cam1 Focus` ×128; `0x08`: ambient `Roll control` /
+//!     `Entity commander` paths). Exact semantics unpinned — preserved
+//!     verbatim in `flags`.
+//! - **Cubic3D `param`** is a small-integer enum stored as `f32`: values
+//!   are exactly `{0,1,2,3,4,5,6,7}` (60,521 / 3,822 / 6,185 / 788 / 56 /
+//!   11,967 / 8,464 / 833 nodes), mostly constant along a path
+//!   (same-as-previous rate 76–100% by value). No tangent formula
+//!   correlates with it (zero / segment-velocity / Catmull-Rom /
+//!   neighbor tangents all match at baseline rates for every value),
+//!   and next-value equality ("hold" keyframes) is only weakly elevated
+//!   (24–30% vs 16.6% for `param=0`). **Scale3D `param` is always `0`**
+//!   (10,790/10,790). The enum's editor meaning is unpinned; the
+//!   evaluator ignores it and uses stored tangents as written.
 
 use std::fmt;
 
@@ -148,6 +178,7 @@ pub struct CineScript {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CineBlock {
     pub name: String,
+    /// Always `0` across all 1,616 retail blocks (reserved/unused).
     pub flags: u32,
     pub paths: Vec<CinePath>,
 }
@@ -197,12 +228,29 @@ impl PathKind {
     }
 }
 
+/// `path.flags` bit 2: this path is one of the block's three trailing
+/// global tracks (`Global Cmd` / `FOV` / `Director`). Confirmed as an
+/// exact biconditional across all 566,558 retail paths: set on all
+/// 4,848 global paths, on no actor path.
+pub const PATH_FLAG_GLOBAL: u32 = 0x04;
+
+/// `path.flags` bit 6: path is active/enabled (editor toggle). 42,826
+/// of the 42,842 paths carrying it have nodes (99.96%), while 9,882
+/// non-empty paths lack it (stale content on disabled tracks; Roll
+/// tracks and battle scripts show the highest rates, ambient scripts
+/// agree at 98.5%). See [`CinePath::is_active`].
+pub const PATH_FLAG_ACTIVE: u32 = 0x40;
+
 /// One `path:...` track inside a [`CineBlock`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CinePath {
     pub order: u32,
     pub name: String,
     pub kind: PathKind,
+    /// Track flags: bit 2 = global track ([`PATH_FLAG_GLOBAL`]), bit 6 =
+    /// active/enabled ([`PATH_FLAG_ACTIVE`]); bits 3/4/5 are rare
+    /// mutually-exclusive editor flags with unpinned semantics. See the
+    /// module docs for the full distribution.
     pub flags: u32,
     pub time_offset: f32,
     pub max_len: f32,
@@ -217,6 +265,7 @@ pub struct CinePath {
 /// One `node:...` keyframe on a [`CinePath`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CineNode {
+    /// Always `0` across all 211,722 retail nodes (reserved/unused).
     pub flags: u32,
     /// Delta time in seconds from the preceding node on this path.
     pub time_len: f32,
@@ -230,6 +279,9 @@ pub enum NodeData {
     Cubic3D {
         value: [f32; 3],
         tangent: [f32; 3],
+        /// Small-integer editor enum stored as `f32` (exactly
+        /// `0.0..=7.0` across the corpus); semantics unpinned and
+        /// ignored by the evaluator. See module docs.
         param: f32,
         label: Option<String>,
     },
@@ -256,6 +308,8 @@ pub enum NodeData {
     Scale3D {
         value: [f32; 3],
         tangent: [f32; 3],
+        /// Always `0.0` across all 10,790 retail Scale3D nodes (the
+        /// field position Cubic3D uses for its enum; unused here).
         param: f32,
         label: Option<String>,
     },
@@ -722,6 +776,26 @@ fn hermite_f32(p0: f32, m0: f32, p1: f32, m1: f32, dt: f32, u: f32) -> f32 {
 }
 
 impl CinePath {
+    /// True if this is one of the block's trailing global tracks
+    /// (`PATH_FLAG_GLOBAL`, `path.flags` bit 2) — confirmed exact
+    /// across all 566,558 retail paths.
+    pub fn is_global(&self) -> bool {
+        self.flags & PATH_FLAG_GLOBAL != 0
+    }
+
+    /// True if this path is marked active/enabled (`PATH_FLAG_ACTIVE`,
+    /// `path.flags` bit 6). Correlation with having nodes is strong but
+    /// not exact: 42,826/42,842 active paths have nodes, while 9,882
+    /// non-empty paths are inactive (disabled tracks retaining stale
+    /// keyframes; highest rates on Roll tracks in battle/other scripts,
+    /// 98.5% agreement in ambient scripts). Note the evaluator in this
+    /// crate (and the `anox-game` director) does not consult this flag —
+    /// it samples every path with nodes; whether the retail runtime
+    /// skipped inactive paths is not established by the data alone.
+    pub fn is_active(&self) -> bool {
+        self.flags & PATH_FLAG_ACTIVE != 0
+    }
+
     /// Total duration of all nodes on this path (sum of `node.time_len`).
     pub fn duration(&self) -> f32 {
         self.nodes.iter().map(|n| n.time_len).sum()
