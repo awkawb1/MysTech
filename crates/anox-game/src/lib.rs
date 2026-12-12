@@ -400,17 +400,17 @@ pub fn solid_submodels(bsp: &BspFile) -> Vec<SolidSubmodel> {
         .collect()
 }
 
-/// A `trigger_changelevel` volume: tested as a simple world-space AABB
-/// containment check against the trigger's own brush model bounds
-/// (`Model::mins`/`maxs`, already in world space since real `MAPS.dat`
-/// `trigger_changelevel` entities carry no `"origin"` key - confirmed by
-/// hand-inspecting several real maps' `ENTITIES` text), NOT exact
-/// brush-polytope containment via a real trace/point-classify against the
-/// trigger's own tiny sub-tree. An honest simplification, not a limitation
-/// hit by accident - see `MEMORY.md` for what a more precise version would
-/// need.
+/// A `trigger_changelevel` volume: tested with exact brush
+/// containment (`BspFile::point_in_model` against the trigger's own
+/// submodel tree, in world space — real `MAPS.dat` trigger entities
+/// carry no `"origin"` key and all their models have
+/// `Model::origin == 0`, confirmed corpus-wide in `anox-bsp`'s
+/// validator). `mins`/`maxs` (the model's AABB) are retained for
+/// diagnostics only; the crossing test itself is the exact one.
 #[derive(Debug, Clone)]
 pub struct ChangeLevel {
+    /// Index into `bsp.models` of the trigger's brush submodel.
+    pub model_idx: usize,
     pub mins: Vec3,
     pub maxs: Vec3,
     /// `MAPS.dat` entry base name (no extension) to load, from the
@@ -433,6 +433,7 @@ pub fn changelevel_volumes(bsp: &BspFile) -> Vec<ChangeLevel> {
             let model_idx: usize = rest.parse().ok()?;
             let model = bsp.models.get(model_idx)?;
             Some(ChangeLevel {
+                model_idx,
                 mins: Vec3::new(model.mins.x, model.mins.y, model.mins.z),
                 maxs: Vec3::new(model.maxs.x, model.maxs.y, model.maxs.z),
                 target_map: ent.get("map")?.clone(),
@@ -461,8 +462,9 @@ pub struct Trace {
 
 /// Traces against the static world, every static [`SolidSubmodel`], AND every
 /// currently-solid [`DoorState`] (sliding doors at their live animated offset;
-/// rotating doors while less than 45% open), taking whichever hit blocks
-/// earliest (the smallest `fraction`).
+/// rotating doors via an exact oriented trace in the door's local frame
+/// at its live hinge angle), taking whichever hit blocks earliest (the
+/// smallest `fraction`).
 pub fn trace_combined(
     bsp: &BspFile,
     solids: &[SolidSubmodel],
@@ -494,6 +496,28 @@ pub fn trace_combined(
     }
 
     for d in doors {
+        if matches!(d.kind, DoorKind::Rotate { .. }) {
+            // Exact oriented trace in the door's rotated local frame at
+            // its live angle (replaces the old <45%-open passability
+            // hack): fractions are rotation-invariant; the hit normal
+            // is rotated back to world space.
+            let Some(local) = d.local_trace(start, end, PLAYER_MINS, PLAYER_MAXS) else {
+                continue;
+            };
+            let corners = local.corners.map(to_bsp_vec);
+            let t = bsp.trace_box_oriented(
+                d.head_node,
+                to_bsp_vec(local.start),
+                to_bsp_vec(local.end),
+                corners,
+            );
+            any_start_solid |= t.start_solid;
+            if t.fraction < best_fraction {
+                best_fraction = t.fraction;
+                best_normal = t.normal.map(|n| local.to_world_dir(from_bsp_vec(n)));
+            }
+            continue;
+        }
         let Some(offset) = d.current_collision_offset() else {
             continue;
         };
@@ -7211,7 +7235,7 @@ fn run_flythrough(
 
                 // Map-transition check, same as interactive walking mode.
                 for cl in &scene.changelevels {
-                    if point_in_aabb(eye, cl.mins, cl.maxs) {
+                    if scene.bsp.point_in_model(cl.model_idx, to_bsp_vec(eye)) {
                         let map_file = format!("{}.bsp", cl.target_map);
                         println!("flythrough: crossed trigger_changelevel -> {map_file} (target {:?})", cl.target_name);
                         let new_scene = load_scene(&data_dir, &map_file, populate);
@@ -8795,7 +8819,7 @@ fn run_walking(
                     vertical_vel = new_vz;
 
                     for cl in &scene.changelevels {
-                        if point_in_aabb(eye, cl.mins, cl.maxs) {
+                        if scene.bsp.point_in_model(cl.model_idx, to_bsp_vec(eye)) {
                             let map_file = format!("{}.bsp", cl.target_map);
                             let spawn_target = cl.target_name.clone();
                             println!("crossed trigger_changelevel -> {map_file} (target {spawn_target:?})");

@@ -608,7 +608,7 @@ fn standing_on_train_carries_the_player_with_its_live_offset() {
     let airborne_eye = Vec3::new(
         grounded_eye.x,
         grounded_eye.y,
-        bsp.models[0].maxs.z as f32 + 1000.0,
+        bsp.models[0].maxs.z + 1000.0,
     );
 
     let mut train = TrainState {
@@ -1266,4 +1266,93 @@ fn milestone30_equip_item_records_per_member_weapon_and_persists() {
     save_game(path.to_str().unwrap(), &save).expect("save");
     let loaded = load_game(path.to_str().unwrap()).expect("load");
     assert_eq!(loaded.inventory.equipped_gear, inventory.equipped_gear);
+}
+
+/// The `anox-game` swaps: `trace_combined` must trace rotating doors
+/// through `DoorState::local_trace` + `trace_box_oriented` (matching a
+/// direct oriented computation, normals rotated back to world), and
+/// `trigger_changelevel` centers must classify exact-inside via the new
+/// `ChangeLevel::model_idx` + `point_in_model` wiring.
+#[test]
+fn rotating_door_and_changelevel_swaps_are_wired() {
+    let Ok(raw) = std::fs::read(zordos_fixture()) else {
+        eprintln!("skipping: zordos.bsp fixture not present");
+        return;
+    };
+    let bsp = BspFile::parse(&raw).expect("parse zordos.bsp");
+    let conv = |v: Vec3| anox_bsp::Vec3 { x: v.x, y: v.y, z: v.z };
+
+    // ChangeLevel centers: exact-inside through the new model_idx.
+    let changelevels = changelevel_volumes(&bsp);
+    assert!(!changelevels.is_empty(), "zordos.bsp should have trigger_changelevel volumes");
+    for cl in &changelevels {
+        let center = (cl.mins + cl.maxs) / 2.0;
+        assert!(
+            bsp.point_in_model(cl.model_idx, conv(center)),
+            "changelevel model {} center must be exact-inside",
+            cl.model_idx
+        );
+    }
+
+    // Rotating door: combined trace must match the direct oriented
+    // trace at closed / mid-swing / open angles. Try the remaining
+    // fixtures too (zordos ships only sliding doors).
+    let fixture_dir = zordos_fixture().parent().expect("fixture dir").to_path_buf();
+    let mut bsp = bsp;
+    let mut doors = parse_doors(&bsp);
+    let mut door_idx = doors.iter().position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. }));
+    if door_idx.is_none() {
+        for extra in ["tubbys.bsp", "mburger.bsp"] {
+            let Ok(raw) = std::fs::read(fixture_dir.join(extra)) else {
+                continue;
+            };
+            let Ok(candidate) = BspFile::parse(&raw) else {
+                continue;
+            };
+            let candidate_doors = parse_doors(&candidate);
+            if let Some(idx) = candidate_doors.iter().position(|d| matches!(d.kind, anox_game::DoorKind::Rotate { .. })) {
+                bsp = candidate;
+                doors = candidate_doors;
+                door_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let Some(door_idx) = door_idx else {
+        eprintln!("skipping rotating-door check: no func_door_rotating in any fixture map");
+        return;
+    };
+    let solids = solid_submodels(&bsp);
+    let center = (doors[door_idx].closed_mins + doors[door_idx].closed_maxs) / 2.0;
+    let size = doors[door_idx].closed_maxs - doors[door_idx].closed_mins;
+    let dir = if size.x <= size.y && size.x <= size.z {
+        Vec3::X
+    } else if size.y <= size.z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let start = center - dir * 250.0;
+    let end = center + dir * 250.0;
+    for frac in [0.0f32, 0.5, 1.0] {
+        doors[door_idx].open_fraction = frac;
+        let door = doors[door_idx].clone();
+        let local = door.local_trace(start, end, PLAYER_MINS, PLAYER_MAXS).expect("rotating door local trace");
+        let corners = local.corners.map(conv);
+        let direct = bsp.trace_box_oriented(door.head_node, conv(local.start), conv(local.end), corners);
+        let combined = anox_game::trace_combined(&bsp, &solids, &doors, start, end);
+        assert!(
+            combined.fraction <= direct.fraction + 1e-6,
+            "frac={frac}: combined {} must not pass the door's direct oriented hit {}",
+            combined.fraction,
+            direct.fraction
+        );
+        if direct.fraction < 1.0 && (combined.fraction - direct.fraction).abs() < 1e-6 {
+            let expected_normal = direct.normal.map(|n| local.to_world_dir(Vec3::new(n.x, n.y, n.z)));
+            assert_eq!(
+                combined.normal, expected_normal,
+                "frac={frac}: combined normal must be the door normal rotated back to world"
+            );
+        }
+    }
 }
