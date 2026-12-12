@@ -24,7 +24,10 @@ fn parses_standard_short_and_quirky_rows() {
     assert_eq!(zordo.solid_flag, Some(1));
 
     let hmi = table.get("npc_hmi").expect("npc_hmi");
-    assert_eq!(hmi.model_and_profile(), ("models/newface/hma/hma.mda", Some("HMII")));
+    assert_eq!(
+        hmi.model_and_profile(),
+        ("models/newface/hma/hma.mda", Some("HMII"))
+    );
     assert_eq!(hmi.archive_model_path(), r"newface\hma\hma.mda");
 
     let flash = table.get("dettagoon_flash").expect("dettagoon_flash");
@@ -50,7 +53,11 @@ fn parses_non_utf8_latin1_description() {
 
     let table = EntityTable::parse(&raw).expect("parse non-utf8 description");
     assert_eq!(table.len(), 1);
-    assert!(table.get("ob_heph_lead").unwrap().description.contains("Lead Heph"));
+    assert!(table
+        .get("ob_heph_lead")
+        .unwrap()
+        .description
+        .contains("Lead Heph"));
 }
 
 #[test]
@@ -61,6 +68,12 @@ fn optional_retail_entity_dat_fixture() {
     };
     let table = EntityTable::parse(&bytes).expect("parse retail entity.dat fixture");
     assert_eq!(table.len(), 2089);
-    assert_eq!(table.get("ob_zgun1").unwrap().archive_model_path(), r"objects\zgun1.md2");
-    assert_eq!(table.get("npc_zordo").unwrap().archive_model_path(), r"npcs\zordo.md2");
+    assert_eq!(
+        table.get("ob_zgun1").unwrap().archive_model_path(),
+        r"objects\zgun1.md2"
+    );
+    assert_eq!(
+        table.get("npc_zordo").unwrap().archive_model_path(),
+        r"npcs\zordo.md2"
+    );
 }

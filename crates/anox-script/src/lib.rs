@@ -125,7 +125,8 @@ pub enum ScriptFile {
 impl ScriptFile {
     /// Parses raw bytes of any `.s` file from `SCRIPTS.dat`.
     pub fn parse(bytes: &[u8]) -> Result<Self, ScriptError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| ScriptError::InvalidUtf8(e.to_string()))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| ScriptError::InvalidUtf8(e.to_string()))?;
         Self::parse_str(text)
     }
 
@@ -294,10 +295,7 @@ pub enum NodeData {
     /// Type `4`: raw semicolon-separated Cinemachronox command string.
     Command(String),
     /// Type `6`: integer target/director group index.
-    Focus {
-        target: i32,
-        label: Option<String>,
-    },
+    Focus { target: i32, label: Option<String> },
     /// Type `7`: 1D camera FOV (degrees) + velocity tangent (deg/sec).
     Fov {
         value: f32,
@@ -368,8 +366,15 @@ impl<'a> ActorGroup<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptError {
     InvalidUtf8(String),
-    MalformedLine { line: usize, detail: String },
-    InvalidNumber { line: usize, field: &'static str, value: String },
+    MalformedLine {
+        line: usize,
+        detail: String,
+    },
+    InvalidNumber {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
     MissingHeader,
 }
 
@@ -389,19 +394,23 @@ impl fmt::Display for ScriptError {
 impl std::error::Error for ScriptError {}
 
 fn parse_u32(line: usize, field: &'static str, s: &str) -> Result<u32, ScriptError> {
-    s.trim().parse::<u32>().map_err(|_| ScriptError::InvalidNumber {
-        line,
-        field,
-        value: s.to_string(),
-    })
+    s.trim()
+        .parse::<u32>()
+        .map_err(|_| ScriptError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })
 }
 
 fn parse_i32(line: usize, field: &'static str, s: &str) -> Result<i32, ScriptError> {
-    s.trim().parse::<i32>().map_err(|_| ScriptError::InvalidNumber {
-        line,
-        field,
-        value: s.to_string(),
-    })
+    s.trim()
+        .parse::<i32>()
+        .map_err(|_| ScriptError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })
 }
 
 fn parse_hex_u32(line: usize, field: &'static str, s: &str) -> Result<u32, ScriptError> {
@@ -413,11 +422,14 @@ fn parse_hex_u32(line: usize, field: &'static str, s: &str) -> Result<u32, Scrip
 }
 
 fn parse_f32(line: usize, field: &'static str, s: &str) -> Result<f32, ScriptError> {
-    let v = s.trim().parse::<f32>().map_err(|_| ScriptError::InvalidNumber {
-        line,
-        field,
-        value: s.to_string(),
-    })?;
+    let v = s
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| ScriptError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })?;
     if !v.is_finite() {
         return Err(ScriptError::InvalidNumber {
             line,
@@ -430,17 +442,27 @@ fn parse_f32(line: usize, field: &'static str, s: &str) -> Result<f32, ScriptErr
 
 fn parse_vec3(line: usize, field: &'static str, s: &str) -> Result<[f32; 3], ScriptError> {
     let mut parts = s.split_whitespace();
-    let x = parts
-        .next()
-        .ok_or_else(|| ScriptError::InvalidNumber { line, field, value: s.to_string() })?;
-    let y = parts
-        .next()
-        .ok_or_else(|| ScriptError::InvalidNumber { line, field, value: s.to_string() })?;
-    let z = parts
-        .next()
-        .ok_or_else(|| ScriptError::InvalidNumber { line, field, value: s.to_string() })?;
+    let x = parts.next().ok_or_else(|| ScriptError::InvalidNumber {
+        line,
+        field,
+        value: s.to_string(),
+    })?;
+    let y = parts.next().ok_or_else(|| ScriptError::InvalidNumber {
+        line,
+        field,
+        value: s.to_string(),
+    })?;
+    let z = parts.next().ok_or_else(|| ScriptError::InvalidNumber {
+        line,
+        field,
+        value: s.to_string(),
+    })?;
     if parts.next().is_some() {
-        return Err(ScriptError::InvalidNumber { line, field, value: s.to_string() });
+        return Err(ScriptError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        });
     }
     Ok([
         parse_f32(line, field, x)?,
@@ -461,7 +483,8 @@ fn parse_label(s: &str) -> Option<String> {
 impl CineScript {
     /// Parses a Cinemachronox Version 3 script from raw ASCII/UTF-8 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, ScriptError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| ScriptError::InvalidUtf8(e.to_string()))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| ScriptError::InvalidUtf8(e.to_string()))?;
         Self::parse_str(text)
     }
 
@@ -497,12 +520,12 @@ impl CineScript {
                 "script" => {
                     // Format: script:<name>:<version>:<blockcount>
                     // Parse from the right so colons inside <name> would remain intact.
-                    let (before_blocks, blocks_str) = rest.rsplit_once(':').ok_or_else(|| {
-                        ScriptError::MalformedLine {
-                            line: line_no,
-                            detail: format!("malformed script header `{trimmed}`"),
-                        }
-                    })?;
+                    let (before_blocks, blocks_str) =
+                        rest.rsplit_once(':')
+                            .ok_or_else(|| ScriptError::MalformedLine {
+                                line: line_no,
+                                detail: format!("malformed script header `{trimmed}`"),
+                            })?;
                     let (name, ver_str) = before_blocks.rsplit_once(':').ok_or_else(|| {
                         ScriptError::MalformedLine {
                             line: line_no,
@@ -510,16 +533,17 @@ impl CineScript {
                         }
                     })?;
                     let version = parse_u32(line_no, "script.version", ver_str)?;
-                    let declared_blocks = parse_u32(line_no, "script.blockcount", blocks_str)? as usize;
+                    let declared_blocks =
+                        parse_u32(line_no, "script.blockcount", blocks_str)? as usize;
                     script_header = Some((name.to_string(), version, declared_blocks));
                 }
                 "block" => {
-                    let (name, flags_str) = rest.rsplit_once(':').ok_or_else(|| {
-                        ScriptError::MalformedLine {
-                            line: line_no,
-                            detail: format!("malformed block header `{trimmed}`"),
-                        }
-                    })?;
+                    let (name, flags_str) =
+                        rest.rsplit_once(':')
+                            .ok_or_else(|| ScriptError::MalformedLine {
+                                line: line_no,
+                                detail: format!("malformed block header `{trimmed}`"),
+                            })?;
                     let flags = parse_hex_u32(line_no, "block.flags", flags_str)?;
                     blocks.push(CineBlock {
                         name: name.to_string(),
@@ -528,16 +552,21 @@ impl CineScript {
                     });
                 }
                 "path" => {
-                    let block = blocks.last_mut().ok_or_else(|| ScriptError::MalformedLine {
-                        line: line_no,
-                        detail: "path encountered before any block header".to_string(),
-                    })?;
+                    let block = blocks
+                        .last_mut()
+                        .ok_or_else(|| ScriptError::MalformedLine {
+                            line: line_no,
+                            detail: "path encountered before any block header".to_string(),
+                        })?;
                     // order : name : type : flags : timeofs : maxlen : color : count
                     let parts: Vec<&str> = rest.split(':').collect();
                     if parts.len() != 8 {
                         return Err(ScriptError::MalformedLine {
                             line: line_no,
-                            detail: format!("expected 8 colon-separated path fields, got {}", parts.len()),
+                            detail: format!(
+                                "expected 8 colon-separated path fields, got {}",
+                                parts.len()
+                            ),
                         });
                     }
                     let order = parse_u32(line_no, "path.order", parts[0])?;
@@ -599,20 +628,28 @@ impl CineScript {
 }
 
 fn parse_node(line_no: usize, rest: &str) -> Result<CineNode, ScriptError> {
-    let (ty_str, after_ty) = rest.split_once(':').ok_or_else(|| ScriptError::MalformedLine {
-        line: line_no,
-        detail: format!("malformed node `{rest}`"),
-    })?;
+    let (ty_str, after_ty) = rest
+        .split_once(':')
+        .ok_or_else(|| ScriptError::MalformedLine {
+            line: line_no,
+            detail: format!("malformed node `{rest}`"),
+        })?;
     let ty = parse_u32(line_no, "node.type", ty_str)?;
-    let (flags_str, after_flags) = after_ty.split_once(':').ok_or_else(|| ScriptError::MalformedLine {
-        line: line_no,
-        detail: format!("malformed node flags `{rest}`"),
-    })?;
+    let (flags_str, after_flags) =
+        after_ty
+            .split_once(':')
+            .ok_or_else(|| ScriptError::MalformedLine {
+                line: line_no,
+                detail: format!("malformed node flags `{rest}`"),
+            })?;
     let flags = parse_hex_u32(line_no, "node.flags", flags_str)?;
-    let (time_str, payload) = after_flags.split_once(':').ok_or_else(|| ScriptError::MalformedLine {
-        line: line_no,
-        detail: format!("malformed node timelen `{rest}`"),
-    })?;
+    let (time_str, payload) =
+        after_flags
+            .split_once(':')
+            .ok_or_else(|| ScriptError::MalformedLine {
+                line: line_no,
+                detail: format!("malformed node timelen `{rest}`"),
+            })?;
     let time_len = parse_f32(line_no, "node.timelen", time_str)?;
 
     let data = match ty {
@@ -640,9 +677,19 @@ fn parse_node(line_no: usize, rest: &str) -> Result<CineNode, ScriptError> {
             let param = parse_f32(line_no, "node.param", p_str)?;
             let label = parse_label(lbl_str);
             if ty == 2 {
-                NodeData::Cubic3D { value, tangent, param, label }
+                NodeData::Cubic3D {
+                    value,
+                    tangent,
+                    param,
+                    label,
+                }
             } else {
-                NodeData::Scale3D { value, tangent, param, label }
+                NodeData::Scale3D {
+                    value,
+                    tangent,
+                    param,
+                    label,
+                }
             }
         }
         3 | 7 => {
@@ -663,16 +710,27 @@ fn parse_node(line_no: usize, rest: &str) -> Result<CineNode, ScriptError> {
             let tangent = parse_f32(line_no, "node.tangent", t_str)?;
             let label = parse_label(lbl_str);
             if ty == 3 {
-                NodeData::Roll { value, tangent, label }
+                NodeData::Roll {
+                    value,
+                    tangent,
+                    label,
+                }
             } else {
-                NodeData::Fov { value, tangent, label }
+                NodeData::Fov {
+                    value,
+                    tangent,
+                    label,
+                }
             }
         }
         6 => {
-            let (target_str, lbl_str) = payload.split_once(':').ok_or_else(|| ScriptError::MalformedLine {
-                line: line_no,
-                detail: "missing focus target/label".to_string(),
-            })?;
+            let (target_str, lbl_str) =
+                payload
+                    .split_once(':')
+                    .ok_or_else(|| ScriptError::MalformedLine {
+                        line: line_no,
+                        detail: "missing focus target/label".to_string(),
+                    })?;
             let target = parse_i32(line_no, "node.focus", target_str)?;
             let label = parse_label(lbl_str);
             NodeData::Focus { target, label }
@@ -685,7 +743,11 @@ fn parse_node(line_no: usize, rest: &str) -> Result<CineNode, ScriptError> {
         }
     };
 
-    Ok(CineNode { flags, time_len, data })
+    Ok(CineNode {
+        flags,
+        time_len,
+        data,
+    })
 }
 
 impl CineBlock {
@@ -724,7 +786,11 @@ impl CineBlock {
             roll: &self.paths[base + 1],
             focus: &self.paths[base + 2],
             cmd: &self.paths[base + 3],
-            scale: if ppg == 5 { Some(&self.paths[base + 4]) } else { None },
+            scale: if ppg == 5 {
+                Some(&self.paths[base + 4])
+            } else {
+                None
+            },
         })
     }
 

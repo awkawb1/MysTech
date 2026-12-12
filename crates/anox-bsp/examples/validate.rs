@@ -69,7 +69,10 @@ fn main() -> ExitCode {
         // docs). If a future/modded map ever has real content here, that's
         // worth knowing about, not silently ignoring.
         if bsp.pop.len() != 256 || bsp.pop.iter().any(|&b| b != 0) {
-            println!("{name}: POP lump is not the expected all-zero 256 bytes (len={})", bsp.pop.len());
+            println!(
+                "{name}: POP lump is not the expected all-zero 256 bytes (len={})",
+                bsp.pop.len()
+            );
             problems += 1;
         }
 
@@ -78,12 +81,20 @@ fn main() -> ExitCode {
         let mut lm_max_end = 0usize;
         for (fi, face) in bsp.faces.iter().enumerate() {
             if face.plane_num as usize >= bsp.planes.len() {
-                println!("{name}: face plane_num {} out of range ({} planes)", face.plane_num, bsp.planes.len());
+                println!(
+                    "{name}: face plane_num {} out of range ({} planes)",
+                    face.plane_num,
+                    bsp.planes.len()
+                );
                 problems += 1;
                 break;
             }
             if face.texinfo >= 0 && face.texinfo as usize >= bsp.texinfo.len() {
-                println!("{name}: face texinfo {} out of range ({} texinfos)", face.texinfo, bsp.texinfo.len());
+                println!(
+                    "{name}: face texinfo {} out of range ({} texinfos)",
+                    face.texinfo,
+                    bsp.texinfo.len()
+                );
                 problems += 1;
                 break;
             }
@@ -108,7 +119,10 @@ fn main() -> ExitCode {
         }
 
         if lm_max_end != bsp.lighting.len() {
-            println!("{name}: lightmap max end {lm_max_end} != lighting lump len {}", bsp.lighting.len());
+            println!(
+                "{name}: lightmap max end {lm_max_end} != lighting lump len {}",
+                bsp.lighting.len()
+            );
             problems += 1;
         }
 
@@ -118,7 +132,9 @@ fn main() -> ExitCode {
             Some(pvs) => {
                 for cluster in 0..pvs.num_clusters() as i16 {
                     if !pvs.visible(cluster, cluster) {
-                        println!("{name}: cluster {cluster} does not see itself in its own PVS row");
+                        println!(
+                            "{name}: cluster {cluster} does not see itself in its own PVS row"
+                        );
                         problems += 1;
                     }
                 }
@@ -142,23 +158,46 @@ fn main() -> ExitCode {
         // normal, and no NaN/out-of-[0,1] fraction - across every real map,
         // not just the 3 kept as fixtures.
         let head = bsp.models[0].head_node;
-        let mins = anox_bsp::Vec3 { x: -16.0, y: -16.0, z: -40.0 };
-        let maxs = anox_bsp::Vec3 { x: 16.0, y: 16.0, z: 16.0 };
+        let mins = anox_bsp::Vec3 {
+            x: -16.0,
+            y: -16.0,
+            z: -40.0,
+        };
+        let maxs = anox_bsp::Vec3 {
+            x: 16.0,
+            y: 16.0,
+            z: 16.0,
+        };
         for ent in anox_bsp::parse_entities(&bsp.entities) {
             if ent.get("classname").map(String::as_str) != Some("info_player_start") {
                 continue;
             }
             let Some(origin) = ent.get("origin").and_then(|s| {
                 let mut p = s.split_whitespace().map(str::parse::<f32>);
-                Some(anox_bsp::Vec3 { x: p.next()?.ok()?, y: p.next()?.ok()?, z: p.next()?.ok()? })
+                Some(anox_bsp::Vec3 {
+                    x: p.next()?.ok()?,
+                    y: p.next()?.ok()?,
+                    z: p.next()?.ok()?,
+                })
             }) else {
                 continue;
             };
-            let eye = anox_bsp::Vec3 { x: origin.x, y: origin.y, z: origin.z + 40.0 };
-            let down = anox_bsp::Vec3 { x: eye.x, y: eye.y, z: eye.z - 200.0 };
+            let eye = anox_bsp::Vec3 {
+                x: origin.x,
+                y: origin.y,
+                z: origin.z + 40.0,
+            };
+            let down = anox_bsp::Vec3 {
+                x: eye.x,
+                y: eye.y,
+                z: eye.z - 200.0,
+            };
             let t = bsp.trace_box(head, eye, down, mins, maxs);
             if !(0.0..=1.0).contains(&t.fraction) || !t.fraction.is_finite() {
-                println!("{name}: info_player_start trace fraction out of range: {}", t.fraction);
+                println!(
+                    "{name}: info_player_start trace fraction out of range: {}",
+                    t.fraction
+                );
                 problems += 1;
             }
             if t.fraction < 1.0 {
@@ -191,12 +230,17 @@ fn main() -> ExitCode {
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|&k| k > 0 && k < bsp.models.len());
             let Some(model_idx) = model_idx else {
-                println!("{name}: trigger_changelevel with unresolvable model field {:?}", ent.get("model"));
+                println!(
+                    "{name}: trigger_changelevel with unresolvable model field {:?}",
+                    ent.get("model")
+                );
                 problems += 1;
                 continue;
             };
             let model = &bsp.models[model_idx];
-            if ent.contains_key("origin") || (model.origin.x != 0.0 || model.origin.y != 0.0 || model.origin.z != 0.0) {
+            if ent.contains_key("origin")
+                || (model.origin.x != 0.0 || model.origin.y != 0.0 || model.origin.z != 0.0)
+            {
                 trig_origin_nonzero += 1;
                 println!("{name}: trigger model {model_idx} has an origin offset (entity origin key present: {})", ent.contains_key("origin"));
                 problems += 1;
@@ -253,14 +297,46 @@ fn main() -> ExitCode {
             let wmins = bsp.models[0].mins;
             let wmaxs = bsp.models[0].maxs;
             let corners = [
-                anox_bsp::Vec3 { x: mins.x, y: mins.y, z: mins.z },
-                anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: mins.z },
-                anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: mins.z },
-                anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
-                anox_bsp::Vec3 { x: mins.x, y: mins.y, z: maxs.z },
-                anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
-                anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
-                anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
+                anox_bsp::Vec3 {
+                    x: mins.x,
+                    y: mins.y,
+                    z: mins.z,
+                },
+                anox_bsp::Vec3 {
+                    x: maxs.x,
+                    y: mins.y,
+                    z: mins.z,
+                },
+                anox_bsp::Vec3 {
+                    x: mins.x,
+                    y: maxs.y,
+                    z: mins.z,
+                },
+                anox_bsp::Vec3 {
+                    x: maxs.x,
+                    y: maxs.y,
+                    z: mins.z,
+                },
+                anox_bsp::Vec3 {
+                    x: mins.x,
+                    y: mins.y,
+                    z: maxs.z,
+                },
+                anox_bsp::Vec3 {
+                    x: maxs.x,
+                    y: mins.y,
+                    z: maxs.z,
+                },
+                anox_bsp::Vec3 {
+                    x: mins.x,
+                    y: maxs.y,
+                    z: maxs.z,
+                },
+                anox_bsp::Vec3 {
+                    x: maxs.x,
+                    y: maxs.y,
+                    z: maxs.z,
+                },
             ];
             for _ in 0..50 {
                 let start = anox_bsp::Vec3 {
@@ -308,7 +384,10 @@ fn main() -> ExitCode {
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|&k| k > 0 && k < bsp.models.len())
             else {
-                println!("{name}: func_door_rotating with unresolvable model field {:?}", ent.get("model"));
+                println!(
+                    "{name}: func_door_rotating with unresolvable model field {:?}",
+                    ent.get("model")
+                );
                 problems += 1;
                 continue;
             };
@@ -317,36 +396,86 @@ fn main() -> ExitCode {
                 .get("origin")
                 .and_then(|s| {
                     let mut p = s.split_whitespace().map(str::parse::<f32>);
-                    Some(anox_bsp::Vec3 { x: p.next()?.ok()?, y: p.next()?.ok()?, z: p.next()?.ok()? })
+                    Some(anox_bsp::Vec3 {
+                        x: p.next()?.ok()?,
+                        y: p.next()?.ok()?,
+                        z: p.next()?.ok()?,
+                    })
                 })
-                .unwrap_or(anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
-            let spawnflags: u32 = ent.get("spawnflags").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                .unwrap_or(anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                });
+            let spawnflags: u32 = ent
+                .get("spawnflags")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
             let axis = if spawnflags & 64 != 0 {
-                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                anox_bsp::Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                }
             } else if spawnflags & 128 != 0 {
-                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                }
             } else {
-                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                }
             };
-            let mut distance: f32 = ent.get("distance").and_then(|s| s.trim().parse().ok()).unwrap_or(90.0);
+            let mut distance: f32 = ent
+                .get("distance")
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(90.0);
             if spawnflags & 2 != 0 {
                 distance = -distance;
             }
-            let cmins = anox_bsp::Vec3 { x: model.mins.x + base.x, y: model.mins.y + base.y, z: model.mins.z + base.z };
-            let cmaxs = anox_bsp::Vec3 { x: model.maxs.x + base.x, y: model.maxs.y + base.y, z: model.maxs.z + base.z };
+            let cmins = anox_bsp::Vec3 {
+                x: model.mins.x + base.x,
+                y: model.mins.y + base.y,
+                z: model.mins.z + base.z,
+            };
+            let cmaxs = anox_bsp::Vec3 {
+                x: model.maxs.x + base.x,
+                y: model.maxs.y + base.y,
+                z: model.maxs.z + base.z,
+            };
             let center = anox_bsp::Vec3 {
                 x: (cmins.x + cmaxs.x) / 2.0,
                 y: (cmins.y + cmaxs.y) / 2.0,
                 z: (cmins.z + cmaxs.z) / 2.0,
             };
-            let size = anox_bsp::Vec3 { x: cmaxs.x - cmins.x, y: cmaxs.y - cmins.y, z: cmaxs.z - cmins.z };
+            let size = anox_bsp::Vec3 {
+                x: cmaxs.x - cmins.x,
+                y: cmaxs.y - cmins.y,
+                z: cmaxs.z - cmins.z,
+            };
             // thinnest axis = panel normal (horizontal for Z-axis doors)
             let dir = if size.x <= size.y && size.x <= size.z {
-                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+                anox_bsp::Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                }
             } else if size.y <= size.z {
-                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                }
             } else {
-                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                }
             };
             // Rodrigues rotation of a vector around a cardinal axis
             let rot = |v: anox_bsp::Vec3, ang: f32| {
@@ -370,43 +499,124 @@ fn main() -> ExitCode {
                     if is_dir {
                         rot(w, ang)
                     } else {
-                        rot(anox_bsp::Vec3 { x: w.x - base.x, y: w.y - base.y, z: w.z - base.z }, ang)
+                        rot(
+                            anox_bsp::Vec3 {
+                                x: w.x - base.x,
+                                y: w.y - base.y,
+                                z: w.z - base.z,
+                            },
+                            ang,
+                        )
                     }
                 };
                 let corner_offsets = [
-                    anox_bsp::Vec3 { x: mins.x, y: mins.y, z: mins.z },
-                    anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: mins.z },
-                    anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: mins.z },
-                    anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
-                    anox_bsp::Vec3 { x: mins.x, y: mins.y, z: maxs.z },
-                    anox_bsp::Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
-                    anox_bsp::Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
-                    anox_bsp::Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
+                    anox_bsp::Vec3 {
+                        x: mins.x,
+                        y: mins.y,
+                        z: mins.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: maxs.x,
+                        y: mins.y,
+                        z: mins.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: mins.x,
+                        y: maxs.y,
+                        z: mins.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: maxs.x,
+                        y: maxs.y,
+                        z: mins.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: mins.x,
+                        y: mins.y,
+                        z: maxs.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: maxs.x,
+                        y: mins.y,
+                        z: maxs.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: mins.x,
+                        y: maxs.y,
+                        z: maxs.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: maxs.x,
+                        y: maxs.y,
+                        z: maxs.z,
+                    },
                 ];
                 let corners = corner_offsets.map(|c| to_local(c, true));
-                let s_w = anox_bsp::Vec3 { x: center.x - dir.x * 250.0, y: center.y - dir.y * 250.0, z: center.z - dir.z * 250.0 };
-                let e_w = anox_bsp::Vec3 { x: center.x + dir.x * 250.0, y: center.y + dir.y * 250.0, z: center.z + dir.z * 250.0 };
-                bsp.trace_box_oriented(model.head_node, to_local(s_w, false), to_local(e_w, false), corners)
+                let s_w = anox_bsp::Vec3 {
+                    x: center.x - dir.x * 250.0,
+                    y: center.y - dir.y * 250.0,
+                    z: center.z - dir.z * 250.0,
+                };
+                let e_w = anox_bsp::Vec3 {
+                    x: center.x + dir.x * 250.0,
+                    y: center.y + dir.y * 250.0,
+                    z: center.z + dir.z * 250.0,
+                };
+                bsp.trace_box_oriented(
+                    model.head_node,
+                    to_local(s_w, false),
+                    to_local(e_w, false),
+                    corners,
+                )
             };
             // Identity at 0 degrees: oriented trace must exactly match
             // the plain axis-aligned local trace_box on all three axes.
             for dir in [
-                anox_bsp::Vec3 { x: 1.0, y: 0.0, z: 0.0 },
-                anox_bsp::Vec3 { x: 0.0, y: 1.0, z: 0.0 },
-                anox_bsp::Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+                anox_bsp::Vec3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                anox_bsp::Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
             ] {
                 let oriented = trace_at(0.0, dir);
-                let s_w = anox_bsp::Vec3 { x: center.x - dir.x * 250.0, y: center.y - dir.y * 250.0, z: center.z - dir.z * 250.0 };
-                let e_w = anox_bsp::Vec3 { x: center.x + dir.x * 250.0, y: center.y + dir.y * 250.0, z: center.z + dir.z * 250.0 };
+                let s_w = anox_bsp::Vec3 {
+                    x: center.x - dir.x * 250.0,
+                    y: center.y - dir.y * 250.0,
+                    z: center.z - dir.z * 250.0,
+                };
+                let e_w = anox_bsp::Vec3 {
+                    x: center.x + dir.x * 250.0,
+                    y: center.y + dir.y * 250.0,
+                    z: center.z + dir.z * 250.0,
+                };
                 let plain = bsp.trace_box(
                     model.head_node,
-                    anox_bsp::Vec3 { x: s_w.x - base.x, y: s_w.y - base.y, z: s_w.z - base.z },
-                    anox_bsp::Vec3 { x: e_w.x - base.x, y: e_w.y - base.y, z: e_w.z - base.z },
+                    anox_bsp::Vec3 {
+                        x: s_w.x - base.x,
+                        y: s_w.y - base.y,
+                        z: s_w.z - base.z,
+                    },
+                    anox_bsp::Vec3 {
+                        x: e_w.x - base.x,
+                        y: e_w.y - base.y,
+                        z: e_w.z - base.z,
+                    },
                     mins,
                     maxs,
                 );
                 rot_identity_checked += 1;
-                if oriented.fraction != plain.fraction || oriented.start_solid != plain.start_solid {
+                if oriented.fraction != plain.fraction || oriented.start_solid != plain.start_solid
+                {
                     rot_identity_mismatch += 1;
                     if rot_identity_mismatch <= 3 {
                         println!(

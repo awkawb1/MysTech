@@ -66,8 +66,8 @@
 use std::collections::HashMap;
 
 use crate::dmusic::{
-    BandInstrument, ChordItem, CommandItem, DlsFile, DmReference, SegmentFile, StyleFile, StylePattern,
-    SubChord, TempoItem, TimeSignature,
+    BandInstrument, ChordItem, CommandItem, DlsFile, DmReference, SegmentFile, StyleFile,
+    StylePattern, SubChord, TempoItem, TimeSignature,
 };
 use crate::{AudioClip, SoundError};
 
@@ -93,7 +93,12 @@ pub struct RenderOptions {
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { sample_rate: crate::MIXER_SAMPLE_RATE, seed: 0xD15E_5EED, max_duration_sec: 1200.0, max_voices: 48 }
+        Self {
+            sample_rate: crate::MIXER_SAMPLE_RATE,
+            seed: 0xD15E_5EED,
+            max_duration_sec: 1200.0,
+            max_voices: 48,
+        }
     }
 }
 
@@ -119,16 +124,21 @@ impl<'a> SegmentSources<'a> {
             let want = norm(file);
             let base = want.rsplit('/').next().unwrap_or(&want).to_string();
             if let Some(s) = self.styles.iter().find(|s| {
-                s.info.name.as_ref().is_some_and(|n| norm(n) == want || norm(n) == base)
+                s.info
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| norm(n) == want || norm(n) == base)
             }) {
                 return Some(s);
             }
         }
         if let Some(name) = &reference.name {
             let want = norm(name);
-            if let Some(s) = self.styles.iter().find(|s| {
-                s.info.name.as_ref().is_some_and(|n| norm(n) == want)
-            }) {
+            if let Some(s) = self
+                .styles
+                .iter()
+                .find(|s| s.info.name.as_ref().is_some_and(|n| norm(n) == want))
+            {
                 return Some(s);
             }
         }
@@ -145,7 +155,11 @@ impl<'a> SegmentSources<'a> {
 
     /// First DLS instrument matching bank/patch across the supplied banks
     /// (later banks win on ties, mirroring "last definition overrides").
-    fn find_instrument(&self, bank: u32, patch: u32) -> Option<(&'a DlsFile, &'a crate::dmusic::DlsInstrument)> {
+    fn find_instrument(
+        &self,
+        bank: u32,
+        patch: u32,
+    ) -> Option<(&'a DlsFile, &'a crate::dmusic::DlsInstrument)> {
         for &dls in self.dls.iter().rev() {
             if let Some(inst) = dls.instrument(bank, patch) {
                 return Some((dls, inst));
@@ -232,7 +246,12 @@ impl TempoMap {
         if tick >= 0 {
             let mut cursor = 0i64;
             let mut tempo = self.tempo_at(0);
-            let mut segs: Vec<(i64, f64)> = self.points.iter().copied().filter(|p| p.0 > 0 && p.0 < tick).collect();
+            let mut segs: Vec<(i64, f64)> = self
+                .points
+                .iter()
+                .copied()
+                .filter(|p| p.0 > 0 && p.0 < tick)
+                .collect();
             segs.sort_by_key(|p| p.0);
             for (t, tp) in segs {
                 sec += (t - cursor) as f64 * 60.0 / (tempo * PPQ as f64);
@@ -298,10 +317,20 @@ struct Event {
 
 impl Event {
     fn note_on(tick: i64, channel: u32, note: u8, velocity: u8) -> Self {
-        Self { tick, channel, kind: EventKind::NoteOn { note, velocity }, order: 2 }
+        Self {
+            tick,
+            channel,
+            kind: EventKind::NoteOn { note, velocity },
+            order: 2,
+        }
     }
     fn note_off(tick: i64, channel: u32, note: u8) -> Self {
-        Self { tick, channel, kind: EventKind::NoteOff { note }, order: 0 }
+        Self {
+            tick,
+            channel,
+            kind: EventKind::NoteOff { note },
+            order: 0,
+        }
     }
 }
 
@@ -344,13 +373,18 @@ fn expand_curve(
             3 => events.push(Event {
                 tick,
                 channel,
-                kind: EventKind::Bend { value: value.round().clamp(-8192.0, 8192.0) as i16 },
+                kind: EventKind::Bend {
+                    value: value.round().clamp(-8192.0, 8192.0) as i16,
+                },
                 order: 1,
             }),
             4 => events.push(Event {
                 tick,
                 channel,
-                kind: EventKind::Control { cc: cc_data, value: value.round().clamp(0.0, 127.0) as u8 },
+                kind: EventKind::Control {
+                    cc: cc_data,
+                    value: value.round().clamp(0.0, 127.0) as u8,
+                },
                 order: 1,
             }),
             _ => {}
@@ -363,13 +397,18 @@ fn expand_curve(
             3 => events.push(Event {
                 tick,
                 channel,
-                kind: EventKind::Bend { value: reset_value.clamp(-8192, 8192) },
+                kind: EventKind::Bend {
+                    value: reset_value.clamp(-8192, 8192),
+                },
                 order: 1,
             }),
             4 => events.push(Event {
                 tick,
                 channel,
-                kind: EventKind::Control { cc: cc_data, value: reset_value.clamp(0, 127) as u8 },
+                kind: EventKind::Control {
+                    cc: cc_data,
+                    value: reset_value.clamp(0, 127) as u8,
+                },
                 order: 1,
             }),
             _ => {}
@@ -382,8 +421,8 @@ fn expand_curve(
 // ---------------------------------------------------------------------------
 
 const FALLBACK_SCALES: [u32; 12] = [
-    0xab5ab5, 0x6ad6ad, 0x5ab5ab, 0xad5ad5, 0x6b56b5, 0x5ad5ad, 0x56b56b, 0xd5ad5a, 0xb56b56, 0xd6ad6a, 0xb5ab5a,
-    0xad6ad6,
+    0xab5ab5, 0x6ad6ad, 0x5ab5ab, 0xad5ad5, 0x6b56b5, 0x5ad5ad, 0x56b56b, 0xd5ad5a, 0xb56b56,
+    0xd6ad6a, 0xb5ab5a, 0xad6ad6,
 ];
 
 fn bit_count(mut v: u32) -> u32 {
@@ -439,11 +478,19 @@ fn music_value_to_midi(chord: &SubChord, mode: u8, value_in: u16) -> i32 {
     if mode & 1 != 0 {
         return -1; // KEY_ROOT: no key context in an offline render.
     }
-    let root: i32 = if mode & 2 != 0 { chord.chord_root as i32 } else { 0 };
+    let root: i32 = if mode & 2 != 0 {
+        chord.chord_root as i32
+    } else {
+        0
+    };
     if mode & (4 | 8) == 0 {
         return -1;
     }
-    let mut scale_pattern = if chord.scale_pattern != 0 { chord.scale_pattern } else { 0xab5ab5 };
+    let mut scale_pattern = if chord.scale_pattern != 0 {
+        chord.scale_pattern
+    } else {
+        0xab5ab5
+    };
     scale_pattern = fixup_scale(scale_pattern, chord.scale_root);
     let mut chord_pattern = chord.chord_pattern;
     if chord_pattern == 0 {
@@ -561,9 +608,21 @@ impl InstrumentSpec {
         Self {
             bank: inst.bank() as u32,
             patch: inst.program() as u32,
-            transpose: if inst.flags & 0x0080 != 0 { inst.transpose } else { 0 },
-            pan: if has_pan { (inst.pan as f32 - 64.0) / 64.0 } else { 0.0 },
-            volume: if has_volume { inst.volume as f32 / 127.0 } else { 1.0 },
+            transpose: if inst.flags & 0x0080 != 0 {
+                inst.transpose
+            } else {
+                0
+            },
+            pan: if has_pan {
+                (inst.pan as f32 - 64.0) / 64.0
+            } else {
+                0.0
+            },
+            volume: if has_volume {
+                inst.volume as f32 / 127.0
+            } else {
+                1.0
+            },
             pitch_bend_range: if inst.flags & 0x2000 != 0 && inst.pitch_bend_range != 0 {
                 inst.pitch_bend_range
             } else {
@@ -604,16 +663,17 @@ impl Conductor {
             };
             // Variation selection (documented modes; random-start and
             // no-repeat simplified as in the reference implementation).
-            let picked = if pref.variation_lock_id == 0 || !lockmap.contains_key(&pref.variation_lock_id) {
-                let v = match pref.random_variation {
-                    1 | 3 | 4 => self.rng.next_u64() as i64,
-                    _ => seq,
+            let picked =
+                if pref.variation_lock_id == 0 || !lockmap.contains_key(&pref.variation_lock_id) {
+                    let v = match pref.random_variation {
+                        1 | 3 | 4 => self.rng.next_u64() as i64,
+                        _ => seq,
+                    };
+                    lockmap.insert(pref.variation_lock_id, v);
+                    v
+                } else {
+                    lockmap[&pref.variation_lock_id]
                 };
-                lockmap.insert(pref.variation_lock_id, v);
-                v
-            } else {
-                lockmap[&pref.variation_lock_id]
-            };
             let valid = part.valid_variation_count().max(1) as i64;
             let variation_bit: u32 = 1u32.wrapping_shl(((picked % valid) as u32) & 31);
             // Sub-chord by level bit, else first, else default.
@@ -629,7 +689,11 @@ impl Conductor {
                 if note.variation != 0 && note.variation & variation_bit == 0 {
                     continue;
                 }
-                let flags = if note.play_mode_flags == 16 { part.play_mode_flags } else { note.play_mode_flags };
+                let flags = if note.play_mode_flags == 16 {
+                    part.play_mode_flags
+                } else {
+                    note.play_mode_flags
+                };
                 let midi: i32 = if flags == 0 {
                     note.music_value as i32
                 } else {
@@ -638,22 +702,31 @@ impl Conductor {
                 if !(0..=127).contains(&midi) {
                     continue;
                 }
-                let mut start = pattern_time + part.time_signature.grid_to_time(note.grid_start, note.time_offset);
+                let mut start = pattern_time
+                    + part
+                        .time_signature
+                        .grid_to_time(note.grid_start, note.time_offset);
                 start += self.rng.jitter(note.time_range);
                 let mut duration = note.duration as i64 + self.rng.jitter(note.duration_range);
                 if duration <= 0 {
                     duration = 1;
                 }
-                let mut velocity = note.velocity as i64 + self.rng.jitter(note.velocity_range as u32);
+                let mut velocity =
+                    note.velocity as i64 + self.rng.jitter(note.velocity_range as u32);
                 velocity = velocity.clamp(1, 127);
-                self.events.push(Event::note_on(start, channel, midi as u8, velocity as u8));
-                self.events.push(Event::note_off(start + duration, channel, midi as u8));
+                self.events
+                    .push(Event::note_on(start, channel, midi as u8, velocity as u8));
+                self.events
+                    .push(Event::note_off(start + duration, channel, midi as u8));
             }
             for curve in &part.curves {
                 if curve.variation != 0 && curve.variation & variation_bit == 0 {
                     continue;
                 }
-                let start = pattern_time + part.time_signature.grid_to_time(curve.grid_start, curve.time_offset);
+                let start = pattern_time
+                    + part
+                        .time_signature
+                        .grid_to_time(curve.grid_start, curve.time_offset);
                 expand_curve(
                     &mut self.events,
                     start,
@@ -687,7 +760,12 @@ struct Envelope {
 
 impl Default for Envelope {
     fn default() -> Self {
-        Self { attack: 0.002, decay: 0.0, sustain: 1.0, release: 0.05 }
+        Self {
+            attack: 0.002,
+            decay: 0.0,
+            sustain: 1.0,
+            release: 0.05,
+        }
     }
 }
 
@@ -823,21 +901,21 @@ fn osc_harmonics(program: u8, drums: bool) -> (OscKind, Vec<f32>) {
         return (OscKind::Noise, vec![1.0]);
     }
     match program {
-        0..=7 => (OscKind::Tone, vec![1.0, 0.5, 0.25, 0.12]),              // piano-ish
-        8..=15 => (OscKind::Tone, vec![1.0, 0.8, 0.5, 0.3]),               // pitched percussion / organ-ish
-        16..=23 => (OscKind::Tone, vec![1.0, 0.6, 0.3, 0.15]),              // organ
-        24..=31 => (OscKind::Tone, vec![1.0, 0.4, 0.2]),                    // guitar
-        32..=39 => (OscKind::Tone, vec![1.0, 0.9, 0.4, 0.2]),               // bass
-        40..=47 => (OscKind::Tone, vec![1.0, 0.7, 0.35, 0.2, 0.1]),         // strings
-        48..=55 => (OscKind::Tone, vec![1.0, 0.6, 0.2]),                    // ensemble
-        56..=63 => (OscKind::Saw, vec![1.0, 0.5, 0.33, 0.25, 0.2]),        // brass-ish saw
-        64..=71 => (OscKind::Saw, vec![1.0, 0.5, 0.33, 0.25]),              // reed
-        72..=79 => (OscKind::Tone, vec![1.0, 0.5, 0.25, 0.12, 0.06]),      // pipe
-        80..=87 => (OscKind::Square, vec![1.0, 0.0, 0.33, 0.0, 0.2]),      // synth lead
-        88..=95 => (OscKind::Saw, vec![1.0, 0.6, 0.4, 0.3, 0.2, 0.15]),    // synth pad
-        96..=103 => (OscKind::Square, vec![1.0, 0.0, 0.3, 0.0, 0.14]),     // synth effects
-        104..=111 => (OscKind::Noise, vec![1.0]),                          // ethnic (noise-ish fallback)
-        _ => (OscKind::Tone, vec![1.0, 0.5, 0.25]),                        // percussive/misc
+        0..=7 => (OscKind::Tone, vec![1.0, 0.5, 0.25, 0.12]), // piano-ish
+        8..=15 => (OscKind::Tone, vec![1.0, 0.8, 0.5, 0.3]),  // pitched percussion / organ-ish
+        16..=23 => (OscKind::Tone, vec![1.0, 0.6, 0.3, 0.15]), // organ
+        24..=31 => (OscKind::Tone, vec![1.0, 0.4, 0.2]),      // guitar
+        32..=39 => (OscKind::Tone, vec![1.0, 0.9, 0.4, 0.2]), // bass
+        40..=47 => (OscKind::Tone, vec![1.0, 0.7, 0.35, 0.2, 0.1]), // strings
+        48..=55 => (OscKind::Tone, vec![1.0, 0.6, 0.2]),      // ensemble
+        56..=63 => (OscKind::Saw, vec![1.0, 0.5, 0.33, 0.25, 0.2]), // brass-ish saw
+        64..=71 => (OscKind::Saw, vec![1.0, 0.5, 0.33, 0.25]), // reed
+        72..=79 => (OscKind::Tone, vec![1.0, 0.5, 0.25, 0.12, 0.06]), // pipe
+        80..=87 => (OscKind::Square, vec![1.0, 0.0, 0.33, 0.0, 0.2]), // synth lead
+        88..=95 => (OscKind::Saw, vec![1.0, 0.6, 0.4, 0.3, 0.2, 0.15]), // synth pad
+        96..=103 => (OscKind::Square, vec![1.0, 0.0, 0.3, 0.0, 0.14]), // synth effects
+        104..=111 => (OscKind::Noise, vec![1.0]),             // ethnic (noise-ish fallback)
+        _ => (OscKind::Tone, vec![1.0, 0.5, 0.25]),           // percussive/misc
     }
 }
 
@@ -855,9 +933,15 @@ pub fn render_segment(
     let seg_length = segment.effective_length() as i64;
     let play_start = segment.header.play_start as i64;
     if seg_length <= play_start {
-        return Err(SoundError::InvalidDmusic(".sgt: segment length does not exceed play start".into()));
+        return Err(SoundError::InvalidDmusic(
+            ".sgt: segment length does not exceed play start".into(),
+        ));
     }
-    let mut conductor = Conductor { events: Vec::new(), assignments: Vec::new(), rng: Rng(options.seed) };
+    let mut conductor = Conductor {
+        events: Vec::new(),
+        assignments: Vec::new(),
+        rng: Rng(options.seed),
+    };
 
     // -- Default tempo: first tempo item, else style tempo (filled in
     //    after style resolution below), else 120.
@@ -881,7 +965,10 @@ pub fn render_segment(
         for r in &style_refs {
             if let Some(style) = sources.resolve_style(&r.reference) {
                 if style.tempo > 0.0 {
-                    effective_tempos.push(TempoItem { time: r.time, tempo: style.tempo });
+                    effective_tempos.push(TempoItem {
+                        time: r.time,
+                        tempo: style.tempo,
+                    });
                 }
             }
         }
@@ -899,33 +986,53 @@ pub fn render_segment(
         let note = (item.byte1 as i32 + item.offset as i32).clamp(0, 127) as u8;
         match item.status & 0xF0 {
             0x90 if item.byte2 > 0 => {
-                conductor.events.push(Event::note_on(tick, item.pchannel, note, item.byte2));
-                let off = if item.duration > 0 { tick + item.duration as i64 } else { seg_length };
-                conductor.events.push(Event::note_off(off.min(seg_length), item.pchannel, note));
+                conductor
+                    .events
+                    .push(Event::note_on(tick, item.pchannel, note, item.byte2));
+                let off = if item.duration > 0 {
+                    tick + item.duration as i64
+                } else {
+                    seg_length
+                };
+                conductor
+                    .events
+                    .push(Event::note_off(off.min(seg_length), item.pchannel, note));
             }
-            0x80 | 0x90 => conductor.events.push(Event::note_off(tick, item.pchannel, note)),
+            0x80 | 0x90 => conductor
+                .events
+                .push(Event::note_off(tick, item.pchannel, note)),
             0xC0 => conductor.events.push(Event {
                 tick,
                 channel: item.pchannel,
-                kind: EventKind::Program { program: item.byte1 },
+                kind: EventKind::Program {
+                    program: item.byte1,
+                },
                 order: 1,
             }),
             0xB0 => conductor.events.push(Event {
                 tick,
                 channel: item.pchannel,
-                kind: EventKind::Control { cc: item.byte1, value: item.byte2 },
+                kind: EventKind::Control {
+                    cc: item.byte1,
+                    value: item.byte2,
+                },
                 order: 1,
             }),
             0xE0 => conductor.events.push(Event {
                 tick,
                 channel: item.pchannel,
-                kind: EventKind::Bend { value: (((item.byte2 as i16) << 7) | item.byte1 as i16) - 8192 },
+                kind: EventKind::Bend {
+                    value: (((item.byte2 as i16) << 7) | item.byte1 as i16) - 8192,
+                },
                 order: 1,
             }),
             0xD0 => conductor.events.push(Event {
                 tick,
                 channel: item.pchannel,
-                kind: EventKind::Control { cc: 0xD0, value: item.byte1 },
+                kind: EventKind::Control {
+                    cc: 0xD0,
+                    value: item.byte1,
+                },
                 order: 1,
             }),
             _ => {}
@@ -957,9 +1064,11 @@ pub fn render_segment(
     let band_items = segment.band_items();
     for item in &band_items {
         for inst in &item.band.instruments {
-            conductor
-                .assignments
-                .push((item.time as i64, inst.pchannel, InstrumentSpec::from_band(inst)));
+            conductor.assignments.push((
+                item.time as i64,
+                inst.pchannel,
+                InstrumentSpec::from_band(inst),
+            ));
         }
     }
     // Style bands become defaults at each style-ref time.
@@ -967,9 +1076,11 @@ pub fn render_segment(
         if let Some(style) = sources.resolve_style(&r.reference) {
             for band in &style.bands {
                 for inst in &band.instruments {
-                    conductor
-                        .assignments
-                        .push((r.time as i64, inst.pchannel, InstrumentSpec::from_band(inst)));
+                    conductor.assignments.push((
+                        r.time as i64,
+                        inst.pchannel,
+                        InstrumentSpec::from_band(inst),
+                    ));
                 }
             }
         }
@@ -995,7 +1106,8 @@ pub fn render_segment(
 
     // -- Synth ------------------------------------------------------------
     let sr = options.sample_rate.max(8000) as f64;
-    let total_sec = (tempo_map.seconds_at(seg_length) - tempo_map.seconds_at(play_start) + RELEASE_TAIL_SEC)
+    let total_sec = (tempo_map.seconds_at(seg_length) - tempo_map.seconds_at(play_start)
+        + RELEASE_TAIL_SEC)
         .min(options.max_duration_sec)
         .max(0.05);
     let total_frames = (total_sec * sr).ceil() as usize;
@@ -1013,10 +1125,19 @@ pub fn render_segment(
         let t_sec = (tempo_map.seconds_at(tick) - tempo_map.seconds_at(play_start)).max(0.0);
         let target_frame = ((t_sec * sr).round() as usize).min(total_frames);
         if target_frame > frame_cursor {
-            render_voices_into(&mut voices, &channels, frame_cursor, target_frame, sr, &mut buffer);
+            render_voices_into(
+                &mut voices,
+                &channels,
+                frame_cursor,
+                target_frame,
+                sr,
+                &mut buffer,
+            );
             frame_cursor = target_frame;
         }
-        while assign_idx < conductor.assignments.len() && conductor.assignments[assign_idx].0 <= tick {
+        while assign_idx < conductor.assignments.len()
+            && conductor.assignments[assign_idx].0 <= tick
+        {
             let (_, ach, spec) = &conductor.assignments[assign_idx];
             channels.entry(*ach).or_default().instrument = Some(spec.clone());
             assign_idx += 1;
@@ -1040,7 +1161,9 @@ pub fn render_segment(
                     );
                 }
                 EventKind::NoteOff { note } => {
-                    for v in voices.iter_mut().filter(|v| v.channel == ev.channel && v.note == note && v.off_sec.is_none()) {
+                    for v in voices.iter_mut().filter(|v| {
+                        v.channel == ev.channel && v.note == note && v.off_sec.is_none()
+                    }) {
                         if ch.sustain {
                             v.pedal_held = true;
                         } else {
@@ -1084,7 +1207,10 @@ pub fn render_segment(
                     64 => {
                         ch.sustain = value >= 64;
                         if !ch.sustain {
-                            for v in voices.iter_mut().filter(|v| v.channel == ev.channel && v.pedal_held) {
+                            for v in voices
+                                .iter_mut()
+                                .filter(|v| v.channel == ev.channel && v.pedal_held)
+                            {
                                 v.off_sec = Some(t_sec);
                                 v.pedal_held = false;
                             }
@@ -1101,7 +1227,14 @@ pub fn render_segment(
         voices.retain(|v| !v.finished(t_sec) && !v.dead);
     }
     if frame_cursor < total_frames {
-        render_voices_into(&mut voices, &channels, frame_cursor, total_frames, sr, &mut buffer);
+        render_voices_into(
+            &mut voices,
+            &channels,
+            frame_cursor,
+            total_frames,
+            sr,
+            &mut buffer,
+        );
     }
 
     // Peak-normalize to the renderer's headroom (mixer soft-limits too).
@@ -1113,11 +1246,31 @@ pub fn render_segment(
         }
     }
 
-    let loop_start_frame = resolve_loop_frame(segment, seg_length, play_start, &tempo_map, sr, true, total_frames);
-    let loop_end_frame = resolve_loop_frame(segment, seg_length, play_start, &tempo_map, sr, false, total_frames);
+    let loop_start_frame = resolve_loop_frame(
+        segment,
+        seg_length,
+        play_start,
+        &tempo_map,
+        sr,
+        true,
+        total_frames,
+    );
+    let loop_end_frame = resolve_loop_frame(
+        segment,
+        seg_length,
+        play_start,
+        &tempo_map,
+        sr,
+        false,
+        total_frames,
+    );
 
     Ok(RenderedSegment {
-        clip: AudioClip { channels: 2, sample_rate: options.sample_rate, samples: buffer },
+        clip: AudioClip {
+            channels: 2,
+            sample_rate: options.sample_rate,
+            samples: buffer,
+        },
         loop_start_frame,
         loop_end_frame,
         length_ticks: seg_length as i32,
@@ -1182,7 +1335,11 @@ fn expand_styles(
     let mut cmd_idx = 0usize;
     let mut style_idx = 0usize;
     let mut active_timesig = segment_timesig
-        .map(|t| TimeSignature { beats_per_measure: t.beats_per_measure, beat: t.beat, grids_per_beat: t.grids_per_beat })
+        .map(|t| TimeSignature {
+            beats_per_measure: t.beats_per_measure,
+            beat: t.beat,
+            grids_per_beat: t.grids_per_beat,
+        })
         .unwrap_or_default();
 
     // Control boundaries: command times and style-ref times.
@@ -1196,7 +1353,9 @@ fn expand_styles(
     let mut boundary_idx = 0usize;
     while next_pattern_time < seg_length {
         // Apply any style changes at or before the cursor.
-        while style_idx < style_refs.len() && (style_refs[style_idx].time as i64) <= next_pattern_time {
+        while style_idx < style_refs.len()
+            && (style_refs[style_idx].time as i64) <= next_pattern_time
+        {
             let r = &style_refs[style_idx];
             if let Some(resolved) = sources.resolve_style(&r.reference) {
                 style = Some(resolved);
@@ -1233,7 +1392,12 @@ fn expand_styles(
 
         let Some(style) = style else {
             // No active style: jump to the next boundary.
-            next_pattern_time = next_boundary(&boundaries, &mut boundary_idx, next_pattern_time, seg_length);
+            next_pattern_time = next_boundary(
+                &boundaries,
+                &mut boundary_idx,
+                next_pattern_time,
+                seg_length,
+            );
             if style.is_none() && style_idx >= style_refs.len() {
                 break;
             }
@@ -1242,7 +1406,8 @@ fn expand_styles(
 
         // Groove randomization per pattern selection.
         let groove = if groove_range > 0 {
-            let jitter = conductor.rng.below(groove_range as u64 + 1) as i64 - (groove_range / 2) as i64;
+            let jitter =
+                conductor.rng.below(groove_range as u64 + 1) as i64 - (groove_range / 2) as i64;
             (groove_level as i64 + jitter).clamp(0, 100) as u8
         } else {
             groove_level
@@ -1268,7 +1433,12 @@ fn expand_styles(
                 .patterns
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| groove >= p.groove_bottom && groove <= p.groove_top && p.embellishment == 0 && p.length_measures > 0)
+                .filter(|(_, p)| {
+                    groove >= p.groove_bottom
+                        && groove <= p.groove_top
+                        && p.embellishment == 0
+                        && p.length_measures > 0
+                })
                 .map(|(i, _)| i)
                 .collect();
         }
@@ -1278,7 +1448,9 @@ fn expand_styles(
             continue;
         }
         let chosen_global_idx = match repeat_mode {
-            1 => last_pattern_idx.filter(|i| candidates.contains(i)).unwrap_or(candidates[0]),
+            1 => last_pattern_idx
+                .filter(|i| candidates.contains(i))
+                .unwrap_or(candidates[0]),
             2 => candidates[(pattern_seq as usize) % candidates.len()],
             4 => {
                 if candidates.len() == 1 {
@@ -1311,7 +1483,14 @@ fn expand_styles(
                 subchords: vec![DEFAULT_SUBCHORD],
             });
         let mut lockmap: HashMap<u8, i64> = HashMap::new();
-        conductor.expand_pattern(pattern, style, next_pattern_time, pattern_seq, &chord, &mut lockmap);
+        conductor.expand_pattern(
+            pattern,
+            style,
+            next_pattern_time,
+            pattern_seq,
+            &chord,
+            &mut lockmap,
+        );
         pattern_seq += 1;
         let pat_timesig = if pattern.time_signature.beats_per_measure == 0 {
             active_timesig
@@ -1351,7 +1530,11 @@ fn spawn_voices<'s>(
         if let Some(oldest) = voices
             .iter()
             .enumerate()
-            .min_by(|a, b| a.1.start_sec.partial_cmp(&b.1.start_sec).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                a.1.start_sec
+                    .partial_cmp(&b.1.start_sec)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .map(|(i, _)| i)
         {
             voices.remove(oldest);
@@ -1367,7 +1550,9 @@ fn spawn_voices<'s>(
     });
     let drums = spec.is_drums() || channel == 9;
     let eff_note = (note as i32 + spec.transpose as i32).clamp(0, 127) as u8;
-    let vel_gain = ((velocity as f32 / 127.0).powf(1.5)) * (chan.volume as f32 / 127.0) * (chan.expression as f32 / 127.0);
+    let vel_gain = ((velocity as f32 / 127.0).powf(1.5))
+        * (chan.volume as f32 / 127.0)
+        * (chan.expression as f32 / 127.0);
     let pan = (spec.pan + (chan.pan_cc as f32 - 64.0) / 64.0).clamp(-1.0, 1.0);
     let pan_l = ((1.0 - pan) * 0.5).sqrt();
     let pan_r = ((1.0 + pan) * 0.5).sqrt();
@@ -1391,25 +1576,39 @@ fn spawn_voices<'s>(
                 continue;
             }
             let wsmp = region.sample.as_ref().unwrap_or(&wave.sample);
-            let connections: Vec<crate::dmusic::ArticulationConnection> = merged_connections(&inst.connections, &region.connections);
+            let connections: Vec<crate::dmusic::ArticulationConnection> =
+                merged_connections(&inst.connections, &region.connections);
             let env = envelope_from_connections(&connections);
             let mut gain = vel_gain * spec.volume * gain_to_linear_db(wsmp.attenuation);
             for conn in &connections {
-                if conn.source == 0 && conn.control == 0 && conn.destination == 0x0001 && conn.scale != i32::MIN {
+                if conn.source == 0
+                    && conn.control == 0
+                    && conn.destination == 0x0001
+                    && conn.scale != i32::MIN
+                {
                     gain *= gain_to_linear_db(conn.scale);
                 }
             }
             let pitch_cents = wsmp.fine_tune_cents as f64
                 + connections
                     .iter()
-                    .filter(|c| c.source == 0 && c.control == 0 && c.destination == 0x0003 && c.scale != i32::MIN)
+                    .filter(|c| {
+                        c.source == 0
+                            && c.control == 0
+                            && c.destination == 0x0003
+                            && c.scale != i32::MIN
+                    })
                     .map(|c| c.scale as f64 / 65536.0)
                     .sum::<f64>();
             let semitones = (eff_note as i32 - wsmp.unity_note as i32) as f64 + pitch_cents / 100.0;
             let base_ratio = 2f64.powf(semitones / 12.0);
             let (loop_start, loop_len, loop_type) = if let Some(first) = wsmp.loops.first() {
                 if first.length > 0 {
-                    (Some(first.start as usize), first.length as usize, first.loop_type)
+                    (
+                        Some(first.start as usize),
+                        first.length as usize,
+                        first.loop_type,
+                    )
                 } else {
                     (None, 0, 0)
                 }
@@ -1460,9 +1659,19 @@ fn spawn_voices<'s>(
         kind
     };
     let env = if drums {
-        Envelope { attack: 0.001, decay: 0.12, sustain: 0.0, release: 0.03 }
+        Envelope {
+            attack: 0.001,
+            decay: 0.12,
+            sustain: 0.0,
+            release: 0.03,
+        }
     } else {
-        Envelope { attack: 0.005, decay: 0.3, sustain: 0.85, release: 0.08 }
+        Envelope {
+            attack: 0.005,
+            decay: 0.3,
+            sustain: 0.85,
+            release: 0.08,
+        }
     };
     voices.push(Voice {
         channel,
@@ -1479,7 +1688,8 @@ fn spawn_voices<'s>(
             harmonics,
             phase: 0.0,
             kind,
-            noise_seed: 0x2545_F491_4F6C_DD1D ^ ((*voice_counter).wrapping_mul(0x9E37_79B9) ^ (note as u64) << 8),
+            noise_seed: 0x2545_F491_4F6C_DD1D
+                ^ ((*voice_counter).wrapping_mul(0x9E37_79B9) ^ (note as u64) << 8),
         },
         pedal_held: false,
         dead: false,
@@ -1493,10 +1703,9 @@ fn merged_connections(
 ) -> Vec<crate::dmusic::ArticulationConnection> {
     let mut out: Vec<_> = instrument.to_vec();
     for rc in region {
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|c| c.source == rc.source && c.control == rc.control && c.destination == rc.destination)
-        {
+        if let Some(existing) = out.iter_mut().find(|c| {
+            c.source == rc.source && c.control == rc.control && c.destination == rc.destination
+        }) {
             *existing = *rc;
         } else {
             out.push(*rc);
@@ -1558,7 +1767,8 @@ fn render_voices_into(
                 continue;
             }
             let bend = channels.get(&voice.channel).map(|c| c.bend).unwrap_or(0);
-            let bend_factor = 2f64.powf((bend as f64 / 8192.0) * voice.pitch_bend_range_cents / 1200.0);
+            let bend_factor =
+                2f64.powf((bend as f64 / 8192.0) * voice.pitch_bend_range_cents / 1200.0);
             let level = voice.level(now);
             if level <= 0.0 && voice.off_sec.is_some() {
                 voice.dead = true;
@@ -1582,7 +1792,15 @@ impl<'a> Voice<'a> {
 
     fn next_sample(&mut self, bend_factor: f64, sr: f64, now: f64) -> f32 {
         match &mut self.source {
-            VoiceSource::Sample { samples, sample_rate, base_ratio, loop_start, loop_len, loop_type, pos } => {
+            VoiceSource::Sample {
+                samples,
+                sample_rate,
+                base_ratio,
+                loop_start,
+                loop_len,
+                loop_type,
+                pos,
+            } => {
                 let step = (*sample_rate / sr) * (*base_ratio) * bend_factor;
                 if step <= 0.0 || *pos >= samples.len() as f64 {
                     self.dead = true;
@@ -1599,7 +1817,10 @@ impl<'a> Voice<'a> {
                     // Forward loops (type 0) and any loop while held wrap;
                     // release loops (type 1) fall through to the end once
                     // released.
-                    if *pos >= loop_end as f64 && (*loop_type == 0 || self.off_sec.is_none()) && llen > 0 {
+                    if *pos >= loop_end as f64
+                        && (*loop_type == 0 || self.off_sec.is_none())
+                        && llen > 0
+                    {
                         *pos = ls as f64 + (*pos - loop_end as f64) % (llen as f64);
                     }
                 }
@@ -1609,7 +1830,13 @@ impl<'a> Voice<'a> {
                 let _ = now;
                 out
             }
-            VoiceSource::Osc { freq, harmonics, phase, kind, noise_seed } => {
+            VoiceSource::Osc {
+                freq,
+                harmonics,
+                phase,
+                kind,
+                noise_seed,
+            } => {
                 *phase += 2.0 * std::f64::consts::PI * (*freq) * bend_factor / sr;
                 let p = *phase % (2.0 * std::f64::consts::PI);
                 match kind {
@@ -1635,7 +1862,8 @@ impl<'a> Voice<'a> {
                     }
                     OscKind::Noise => {
                         // Deterministic xorshift noise.
-                        let mut x = *noise_seed ^ ((*phase * 1_000_000.0) as u64).wrapping_add(0x9E37_79B9);
+                        let mut x =
+                            *noise_seed ^ ((*phase * 1_000_000.0) as u64).wrapping_add(0x9E37_79B9);
                         x ^= x << 13;
                         x ^= x >> 7;
                         x ^= x << 17;

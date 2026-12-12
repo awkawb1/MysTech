@@ -18,7 +18,10 @@ fn whitenoise_minimal_properties() {
 fn interform_mother_father_properties() {
     let atd = AtdFile::parse(&fixture("anoxlogo_not.atd")).unwrap();
     assert_eq!(atd.get("type"), Some("interform"));
-    assert_eq!(atd.get("mother"), Some("graphics/procedural/AnoxLogoProc1.png"));
+    assert_eq!(
+        atd.get("mother"),
+        Some("graphics/procedural/AnoxLogoProc1.png")
+    );
     assert_eq!(atd.get("father_vx"), Some("0.80"));
     assert!(atd.sections.is_empty());
 }
@@ -41,7 +44,8 @@ fn animation_bitmap_and_frame_sections() {
 
 #[test]
 fn accepts_slash_slash_comments() {
-    let text = "ATD1\n# hash comment\n// frame index 16\ntype = whitenoise\nwidth = 32\nheight = 32\n";
+    let text =
+        "ATD1\n# hash comment\n// frame index 16\ntype = whitenoise\nwidth = 32\nheight = 32\n";
     let atd = AtdFile::parse(text).unwrap();
     assert_eq!(atd.get("type"), Some("whitenoise"));
     assert_eq!(atd.get("width"), Some("32"));

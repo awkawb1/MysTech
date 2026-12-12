@@ -9,7 +9,7 @@ use std::env;
 use std::process;
 
 use anox_adat::AdatArchive;
-use anox_script::{NodeData, PATH_FLAG_ACTIVE, PATH_FLAG_GLOBAL, PathKind, ScriptFile};
+use anox_script::{NodeData, PathKind, ScriptFile, PATH_FLAG_ACTIVE, PATH_FLAG_GLOBAL};
 
 fn main() {
     let path = env::args().nth(1).unwrap_or_else(|| {
@@ -129,14 +129,20 @@ fn main() {
                             match p.kind {
                                 PathKind::Cubic3D | PathKind::Scale3D => {
                                     let v = p.sample_vec3(mid).expect("vec3 sample");
-                                    assert!(v.iter().all(|c| c.is_finite()), "{name}: non-finite vec3 sample");
+                                    assert!(
+                                        v.iter().all(|c| c.is_finite()),
+                                        "{name}: non-finite vec3 sample"
+                                    );
                                 }
                                 PathKind::Roll | PathKind::Fov => {
                                     let v = p.sample_scalar(mid).expect("scalar sample");
                                     assert!(v.is_finite(), "{name}: non-finite scalar sample");
                                 }
                                 PathKind::Focus => {
-                                    assert!(p.sample_focus(mid).is_some(), "{name}: missing focus sample");
+                                    assert!(
+                                        p.sample_focus(mid).is_some(),
+                                        "{name}: missing focus sample"
+                                    );
                                 }
                                 _ => {}
                             }

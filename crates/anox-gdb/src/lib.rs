@@ -352,7 +352,11 @@ impl GdbObject {
             })
             .filter(|group| !group.is_empty())
             .collect();
-        Some(MystechHost { host_name, shape, functions })
+        Some(MystechHost {
+            host_name,
+            shape,
+            functions,
+        })
     }
 
     /// Decodes a Weapon Damage Balance object's `begin_N`/`end_N`
@@ -494,7 +498,11 @@ pub enum DropEntry {
     /// chance), or `ItemName=3` (guaranteed with an explicit quantity, the
     /// one observed case being the debug/test monster `TestJosh`'s
     /// `healgrease=1`). `chance_pct` is `None` for a guaranteed drop.
-    Item { name: String, chance_pct: Option<u8>, quantity: u32 },
+    Item {
+        name: String,
+        chance_pct: Option<u8>,
+        quantity: u32,
+    },
 }
 
 /// Parses a `#monster`'s raw `"battle_drop"` string (84/84 retail `#monster`
@@ -519,7 +527,11 @@ pub fn parse_battle_drop(raw: &str) -> Vec<DropEntry> {
     // `[30%HealGrease Plus;70%HealGrease Complete];money=225~250`), not
     // necessarily the whole thing, so strip `[`/`]` wherever they occur
     // rather than only at the start/end.
-    let inner: String = raw.trim().chars().filter(|&c| c != '[' && c != ']').collect();
+    let inner: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '[' && c != ']')
+        .collect();
     inner
         .split(';')
         .filter_map(|part| {
@@ -527,9 +539,15 @@ pub fn parse_battle_drop(raw: &str) -> Vec<DropEntry> {
             if part.is_empty() {
                 return None;
             }
-            if let Some(rest) = part.strip_prefix("money=").or_else(|| part.strip_prefix("Money=")) {
+            if let Some(rest) = part
+                .strip_prefix("money=")
+                .or_else(|| part.strip_prefix("Money="))
+            {
                 return if let Some((lo, hi)) = rest.split_once('~') {
-                    Some(DropEntry::Money { min: lo.trim().parse().ok()?, max: hi.trim().parse().ok()? })
+                    Some(DropEntry::Money {
+                        min: lo.trim().parse().ok()?,
+                        max: hi.trim().parse().ok()?,
+                    })
                 } else {
                     let v: u32 = rest.trim().parse().ok()?;
                     Some(DropEntry::Money { min: v, max: v })
@@ -538,10 +556,18 @@ pub fn parse_battle_drop(raw: &str) -> Vec<DropEntry> {
             if let Some(pct_idx) = part.find('%') {
                 let pct: u8 = part[..pct_idx].trim().parse().ok()?;
                 let (name, quantity) = split_drop_name_quantity(part[pct_idx + 1..].trim());
-                return Some(DropEntry::Item { name, chance_pct: Some(pct), quantity });
+                return Some(DropEntry::Item {
+                    name,
+                    chance_pct: Some(pct),
+                    quantity,
+                });
             }
             let (name, quantity) = split_drop_name_quantity(part);
-            Some(DropEntry::Item { name, chance_pct: None, quantity })
+            Some(DropEntry::Item {
+                name,
+                chance_pct: None,
+                quantity,
+            })
         })
         .collect()
 }
@@ -644,13 +670,37 @@ pub struct GdbFile {
 /// Errors returned while parsing a `.gdb` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GdbError {
-    UnexpectedToken { line: usize, detail: String },
-    UnclosedBlock { line: usize, name: String },
-    UnclosedComment { line: usize },
-    UnknownFieldType { line: usize, field: String, ty: String },
-    InvalidInt { line: usize, field: String, value: String },
-    InvalidFloat { line: usize, field: String, value: String },
-    InvalidString { line: usize, field: String, value: String },
+    UnexpectedToken {
+        line: usize,
+        detail: String,
+    },
+    UnclosedBlock {
+        line: usize,
+        name: String,
+    },
+    UnclosedComment {
+        line: usize,
+    },
+    UnknownFieldType {
+        line: usize,
+        field: String,
+        ty: String,
+    },
+    InvalidInt {
+        line: usize,
+        field: String,
+        value: String,
+    },
+    InvalidFloat {
+        line: usize,
+        field: String,
+        value: String,
+    },
+    InvalidString {
+        line: usize,
+        field: String,
+        value: String,
+    },
 }
 
 impl fmt::Display for GdbError {
@@ -666,16 +716,28 @@ impl fmt::Display for GdbError {
                 write!(f, "line {line}: unclosed /* ... */ block comment")
             }
             Self::UnknownFieldType { line, field, ty } => {
-                write!(f, "line {line}: unknown field type `{ty}` on field `{field}`")
+                write!(
+                    f,
+                    "line {line}: unknown field type `{ty}` on field `{field}`"
+                )
             }
             Self::InvalidInt { line, field, value } => {
-                write!(f, "line {line}: invalid int value `{value}` on field `{field}`")
+                write!(
+                    f,
+                    "line {line}: invalid int value `{value}` on field `{field}`"
+                )
             }
             Self::InvalidFloat { line, field, value } => {
-                write!(f, "line {line}: invalid float value `{value}` on field `{field}`")
+                write!(
+                    f,
+                    "line {line}: invalid float value `{value}` on field `{field}`"
+                )
             }
             Self::InvalidString { line, field, value } => {
-                write!(f, "line {line}: invalid quoted string `{value}` on field `{field}`")
+                write!(
+                    f,
+                    "line {line}: invalid quoted string `{value}` on field `{field}`"
+                )
             }
         }
     }
@@ -865,8 +927,15 @@ impl GdbFile {
 
         enum State {
             TopLevel,
-            ExpectOpenBrace { kind: GdbKind, name: String, header_line: usize },
-            InBlock { obj: GdbObject, open_line: usize },
+            ExpectOpenBrace {
+                kind: GdbKind,
+                name: String,
+                header_line: usize,
+            },
+            InBlock {
+                obj: GdbObject,
+                open_line: usize,
+            },
         }
 
         let mut state = State::TopLevel;
@@ -910,7 +979,11 @@ impl GdbFile {
                     }
                     if inline_open {
                         state = State::InBlock {
-                            obj: GdbObject { kind, name: name_part.to_string(), fields: Vec::new() },
+                            obj: GdbObject {
+                                kind,
+                                name: name_part.to_string(),
+                                fields: Vec::new(),
+                            },
                             open_line: line_no,
                         };
                     } else {
@@ -921,11 +994,19 @@ impl GdbFile {
                         };
                     }
                 }
-                State::ExpectOpenBrace { kind, name, header_line } => {
+                State::ExpectOpenBrace {
+                    kind,
+                    name,
+                    header_line,
+                } => {
                     let effective = strip_line_comment(trimmed).trim();
                     if effective == "{" {
                         state = State::InBlock {
-                            obj: GdbObject { kind, name, fields: Vec::new() },
+                            obj: GdbObject {
+                                kind,
+                                name,
+                                fields: Vec::new(),
+                            },
                             open_line: header_line,
                         };
                     } else {
@@ -957,7 +1038,9 @@ impl GdbFile {
                     };
 
                     let value = match field_type.to_ascii_lowercase().as_str() {
-                        "string" => GdbValue::String(parse_quoted_value(line_no, field_name, raw_val)?),
+                        "string" => {
+                            GdbValue::String(parse_quoted_value(line_no, field_name, raw_val)?)
+                        }
                         "file" => GdbValue::File(parse_quoted_value(line_no, field_name, raw_val)?),
                         "int" => {
                             let clean = strip_line_comment(raw_val).trim();
@@ -968,7 +1051,9 @@ impl GdbFile {
                             })?;
                             GdbValue::Int(v)
                         }
-                        "float" => GdbValue::Float(parse_float_value(line_no, field_name, raw_val)?),
+                        "float" => {
+                            GdbValue::Float(parse_float_value(line_no, field_name, raw_val)?)
+                        }
                         other => {
                             return Err(GdbError::UnknownFieldType {
                                 line: line_no,
@@ -978,7 +1063,10 @@ impl GdbFile {
                         }
                     };
 
-                    obj.fields.push(GdbField { name: field_name.to_string(), value });
+                    obj.fields.push(GdbField {
+                        name: field_name.to_string(),
+                        value,
+                    });
                     state = State::InBlock { obj, open_line };
                 }
             }
@@ -986,16 +1074,24 @@ impl GdbFile {
 
         match state {
             State::TopLevel => Ok(Self { objects }),
-            State::ExpectOpenBrace { name, header_line, .. }
-            | State::InBlock { obj: GdbObject { name, .. }, open_line: header_line } => {
-                Err(GdbError::UnclosedBlock { line: header_line, name })
+            State::ExpectOpenBrace {
+                name, header_line, ..
             }
+            | State::InBlock {
+                obj: GdbObject { name, .. },
+                open_line: header_line,
+            } => Err(GdbError::UnclosedBlock {
+                line: header_line,
+                name,
+            }),
         }
     }
 
     /// Finds an object by name (case-insensitive) within this file.
     pub fn get(&self, name: &str) -> Option<&GdbObject> {
-        self.objects.iter().find(|o| o.name.eq_ignore_ascii_case(name))
+        self.objects
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(name))
     }
 
     /// Iterates over all objects of a specific [`GdbKind`] in this file.
@@ -1032,13 +1128,20 @@ impl GdbDatabase {
         for object in file.objects {
             let idx = self.entries.len();
             self.by_name.insert(object.name.to_ascii_lowercase(), idx);
-            self.entries.push(GdbEntry { source: source.clone(), object });
+            self.entries.push(GdbEntry {
+                source: source.clone(),
+                object,
+            });
         }
     }
 
     /// Parses raw `.gdb` bytes and adds all parsed objects into the database,
     /// returning the number of objects added.
-    pub fn parse_and_add(&mut self, source: impl Into<String>, bytes: &[u8]) -> Result<usize, GdbError> {
+    pub fn parse_and_add(
+        &mut self,
+        source: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<usize, GdbError> {
         let file = GdbFile::parse(bytes)?;
         let count = file.objects.len();
         self.add_file(source, file);
@@ -1068,7 +1171,10 @@ impl GdbDatabase {
 
     /// Iterates over all objects matching `kind`.
     pub fn by_kind<'a>(&'a self, kind: &'a GdbKind) -> impl Iterator<Item = &'a GdbObject> + 'a {
-        self.entries.iter().map(|e| &e.object).filter(move |o| &o.kind == kind)
+        self.entries
+            .iter()
+            .map(|e| &e.object)
+            .filter(move |o| &o.kind == kind)
     }
 
     /// Iterates over all objects whose `"type"` string field matches `ty`

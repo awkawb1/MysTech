@@ -286,8 +286,17 @@ impl DoorState {
     /// (441/441); brushes whose `contents` lack the solid bit (small
     /// rotating props) remain pass-through at every angle, matching
     /// trace semantics everywhere else.
-    pub fn local_trace(&self, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> Option<DoorLocalTrace> {
-        let DoorKind::Rotate { axis, angle_deg, .. } = self.kind else {
+    pub fn local_trace(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+    ) -> Option<DoorLocalTrace> {
+        let DoorKind::Rotate {
+            axis, angle_deg, ..
+        } = self.kind
+        else {
             return None;
         };
         let angle = (angle_deg * self.open_fraction).to_radians();

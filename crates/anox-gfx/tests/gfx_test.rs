@@ -21,7 +21,7 @@ fn decodes_synthetic_8bit_and_24bit_pcx_and_color_key() {
     raw[10..12].copy_from_slice(&1u16.to_le_bytes()); // y_max = 1 -> height = 2
     raw[65] = 1; // 1 plane
     raw[66..68].copy_from_slice(&4u16.to_le_bytes()); // bytes_per_line = 4
-    // Row 0: [1, 1, 255, pad=0] using RLE 0xC2 0x01, 0xC1 0xFF, 0x00
+                                                      // Row 0: [1, 1, 255, pad=0] using RLE 0xC2 0x01, 0xC1 0xFF, 0x00
     raw.extend_from_slice(&[0xC2, 1, 0xC1, 255, 0]);
     // Row 1: [2, 2, 2, pad=0] using RLE 0xC3 0x02, 0x00
     raw.extend_from_slice(&[0xC3, 2, 0]);
@@ -84,7 +84,10 @@ fn parses_sp2_and_font_grid_uv() {
     assert!((uv_a[0] - 1.0 / 16.0).abs() < 1e-5);
     assert!((uv_a[1] - 4.0 / 16.0).abs() < 1e-5);
 
-    assert!(matches!(Sp2Sprite::parse(b"NOPE"), Err(GfxError::Truncated(_))));
+    assert!(matches!(
+        Sp2Sprite::parse(b"NOPE"),
+        Err(GfxError::Truncated(_))
+    ));
 }
 
 #[test]

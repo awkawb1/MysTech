@@ -2,7 +2,11 @@ use anox_ctc::{CtcError, CtcModel};
 use std::fs;
 
 fn fixture(name: &str) -> Vec<u8> {
-    fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    fs::read(format!(
+        "{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -50,7 +54,10 @@ fn rowdy_ctc_new_version_8_parses_byte_exact() {
     // `version == 11` file uses - this is the one confirmed structural
     // difference that makes v8 need its own header parse.
     assert_ne!(model.section_table[0], 144 + 64 * 4);
-    assert_eq!(model.section_table[0], 388, "skins table ends at byte 388, not 144+64*4");
+    assert_eq!(
+        model.section_table[0], 388,
+        "skins table ends at byte 388, not 144+64*4"
+    );
     assert_eq!(model.section_table[15] as usize, data.len());
 
     assert_eq!(model.num_triangles(), 608);
@@ -61,10 +68,21 @@ fn rowdy_ctc_new_version_8_parses_byte_exact() {
     assert_eq!(model.triangles().len(), 608);
     assert_eq!(model.sections.block_164.len(), 30, "30 skeleton bones");
     assert!(model.sections.stgw_chunk.starts_with(b"STGW"));
-    let weights = model.vertex_weights.as_ref().expect("v8 STGW chunk should decode");
+    let weights = model
+        .vertex_weights
+        .as_ref()
+        .expect("v8 STGW chunk should decode");
     assert_eq!(weights.len(), 316);
-    assert_eq!(model.sections.block_g.len(), 14, "14 named animation sequences");
-    assert_eq!(model.sections.bones.len(), 291, "291 secondary vertex-pair bone records");
+    assert_eq!(
+        model.sections.block_g.len(),
+        14,
+        "14 named animation sequences"
+    );
+    assert_eq!(
+        model.sections.bones.len(),
+        291,
+        "291 secondary vertex-pair bone records"
+    );
     assert_eq!(model.sections.frames.len(), 608);
     assert!(
         model.sections.frame_tail.is_empty(),
@@ -87,10 +105,7 @@ fn rowdy_ctc_new_version_8_parses_byte_exact() {
     // triangle count, with an empty (not fabricated) name per group.
     let groups = model.skin_groups();
     assert_eq!(groups.len(), 4);
-    assert_eq!(
-        groups.iter().map(|g| g.triangle_count).sum::<usize>(),
-        608
-    );
+    assert_eq!(groups.iter().map(|g| g.triangle_count).sum::<usize>(), 608);
     assert!(groups.iter().all(|g| g.name.is_empty()));
 
     // Every byte of the file is accounted for by the confirmed sections -
@@ -111,7 +126,12 @@ fn version_9_and_10_remain_unsupported() {
 
 #[test]
 fn every_fixture_payload_reaches_eof() {
-    for name in ["backdrop_a.ctc", "spiece3.ctc", "newsring.ctc", "sparks.ctc"] {
+    for name in [
+        "backdrop_a.ctc",
+        "spiece3.ctc",
+        "newsring.ctc",
+        "sparks.ctc",
+    ] {
         let data = fixture(name);
         let model = CtcModel::parse(&data).unwrap();
         let skins_end = 144 + 64 * model.header.num_skins as usize;
@@ -156,8 +176,16 @@ fn sparks_bone_vertex_indices_are_in_bounds() {
     assert_eq!(model.sections.bones.len(), 26);
     let va_len = model.sections.vertex_block_a.len() as u32;
     for bone in &model.sections.bones {
-        assert!(bone.vertex_a < va_len, "vertex_a {} >= {va_len}", bone.vertex_a);
-        assert!(bone.vertex_b < va_len, "vertex_b {} >= {va_len}", bone.vertex_b);
+        assert!(
+            bone.vertex_a < va_len,
+            "vertex_a {} >= {va_len}",
+            bone.vertex_a
+        );
+        assert!(
+            bone.vertex_b < va_len,
+            "vertex_b {} >= {va_len}",
+            bone.vertex_b
+        );
     }
 }
 
@@ -165,14 +193,19 @@ fn sparks_bone_vertex_indices_are_in_bounds() {
 fn stiletto_vertex_weights_sum_to_one() {
     let data = fixture("stiletto.ctc");
     let model = CtcModel::parse(&data).unwrap();
-    let weights = model.vertex_weights.expect("stiletto.ctc's stgw_chunk should parse");
+    let weights = model
+        .vertex_weights
+        .expect("stiletto.ctc's stgw_chunk should parse");
     assert_eq!(weights.len(), model.sections.vertex_block_a.len());
     assert_eq!(weights.len(), 364);
     for (i, w) in weights.iter().enumerate() {
         // Within f32 rounding error of 1.0, not exactly 1.0 - see module
         // docs (the real data's deviation is consistently ~1 f32 ULP).
         let sum: f64 = w.iter().map(|bw| bw.weight as f64).sum();
-        assert!((sum - 1.0).abs() < 1e-5, "vertex {i} weight sum = {sum}, expected ~1.0");
+        assert!(
+            (sum - 1.0).abs() < 1e-5,
+            "vertex {i} weight sum = {sum}, expected ~1.0"
+        );
         for bw in w {
             assert!((bw.bone_index as usize) < model.sections.vertex_block_a.len());
         }
@@ -200,22 +233,41 @@ fn backdrop_a_vertex_weights_parse_despite_zero_bones() {
     let data = fixture("backdrop_a.ctc");
     let model = CtcModel::parse(&data).unwrap();
     assert_eq!(model.sections.bones.len(), 0);
-    let weights = model.vertex_weights.expect("backdrop_a.ctc's stgw_chunk should parse");
+    let weights = model
+        .vertex_weights
+        .expect("backdrop_a.ctc's stgw_chunk should parse");
     assert_eq!(weights.len(), model.sections.vertex_block_a.len());
 }
 
 #[test]
 fn all_section_arrays_agree_with_their_header_counts() {
-    for name in ["backdrop_a.ctc", "spiece3.ctc", "newsring.ctc", "sparks.ctc"] {
+    for name in [
+        "backdrop_a.ctc",
+        "spiece3.ctc",
+        "newsring.ctc",
+        "sparks.ctc",
+    ] {
         let data = fixture(name);
         let model = CtcModel::parse(&data).unwrap();
         let raw = &model.header.raw;
-        assert_eq!(model.sections.vertex_block_a.len(), raw[5] as usize, "{name}");
-        assert_eq!(model.sections.vertex_block_b.len(), raw[5] as usize, "{name}");
+        assert_eq!(
+            model.sections.vertex_block_a.len(),
+            raw[5] as usize,
+            "{name}"
+        );
+        assert_eq!(
+            model.sections.vertex_block_b.len(),
+            raw[5] as usize,
+            "{name}"
+        );
         assert_eq!(model.sections.tri_block.len(), raw[6] as usize, "{name}");
         assert_eq!(model.sections.block_164.len(), raw[11] as usize, "{name}");
         assert_eq!(model.sections.block_g.len(), raw[10] as usize, "{name}");
-        assert_eq!(model.sections.per_skin_extra.len(), raw[4] as usize, "{name}");
+        assert_eq!(
+            model.sections.per_skin_extra.len(),
+            raw[4] as usize,
+            "{name}"
+        );
         assert_eq!(model.sections.bones.len(), raw[15] as usize, "{name}");
         assert_eq!(model.sections.frames.len(), raw[7] as usize, "{name}");
         assert_eq!(model.sections.frame_tail.len(), raw[17] as usize, "{name}");
@@ -232,7 +284,10 @@ fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
     for v in &verts {
         assert!(v.position.iter().all(|c| c.is_finite()));
         let nl = (v.normal[0].powi(2) + v.normal[1].powi(2) + v.normal[2].powi(2)).sqrt();
-        assert!((nl - 1.0).abs() < 1e-3, "expected unit normal, got len={nl}");
+        assert!(
+            (nl - 1.0).abs() < 1e-3,
+            "expected unit normal, got len={nl}"
+        );
     }
 
     let groups = model.skin_groups();
@@ -251,8 +306,14 @@ fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
     assert_eq!(tris[31].skin_index, 1);
     assert_eq!(tris[673].skin_index, 1);
     for t in &tris {
-        assert!(t.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len()));
-        assert!(t.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite()));
+        assert!(t
+            .vertex_indices
+            .iter()
+            .all(|&vi| (vi as usize) < verts.len()));
+        assert!(t
+            .uvs
+            .iter()
+            .all(|uv| uv[0].is_finite() && uv[1].is_finite()));
     }
 
     let skel = model.skeleton_bones();
@@ -260,7 +321,10 @@ fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
     assert_eq!(skel[0].parent, None);
     assert_eq!(skel[1].parent, Some(0));
     let weights = model.vertex_weights.as_ref().unwrap();
-    assert!(weights.iter().flatten().all(|bw| (bw.bone_index as usize) < skel.len()));
+    assert!(weights
+        .iter()
+        .flatten()
+        .all(|bw| (bw.bone_index as usize) < skel.len()));
 
     let anims = model.animations();
     assert_eq!(anims.len(), 36);
@@ -276,7 +340,10 @@ fn stiletto_decoded_geometry_skeleton_animations_and_morphs() {
     assert_eq!(morphs[0].name, "1_Mouth_A");
     assert_eq!(morphs[0].vertex_indices.len(), 45);
     assert_eq!(morphs[0].positions.len(), 45);
-    assert!(morphs[0].vertex_indices.iter().all(|&vi| (vi as usize) < verts.len()));
+    assert!(morphs[0]
+        .vertex_indices
+        .iter()
+        .all(|&vi| (vi as usize) < verts.len()));
     assert!(model.corner_colors().is_none());
 }
 
@@ -289,7 +356,9 @@ fn backdrop_a_decoded_triangles_and_corner_colors() {
     let groups = model.skin_groups();
     assert_eq!(groups.len(), 3);
     assert_eq!(groups.iter().map(|g| g.triangle_count).sum::<usize>(), 18);
-    let colors = model.corner_colors().expect("backdrop_a has per-corner colors");
+    let colors = model
+        .corner_colors()
+        .expect("backdrop_a has per-corner colors");
     assert_eq!(colors.len(), 54);
     assert!(model.morph_targets().is_empty());
 }
@@ -305,8 +374,14 @@ fn stiletto_skin_frame_produces_upright_finite_character_pose() {
         let mut min_z = f32::MAX;
         let mut max_z = f32::MIN;
         for v in &skinned {
-            assert!(v.position.iter().all(|c| c.is_finite()), "frame {frame} non-finite pos");
-            assert!(v.normal.iter().all(|c| c.is_finite()), "frame {frame} non-finite normal");
+            assert!(
+                v.position.iter().all(|c| c.is_finite()),
+                "frame {frame} non-finite pos"
+            );
+            assert!(
+                v.normal.iter().all(|c| c.is_finite()),
+                "frame {frame} non-finite normal"
+            );
             min_z = min_z.min(v.position[2]);
             max_z = max_z.max(v.position[2]);
         }

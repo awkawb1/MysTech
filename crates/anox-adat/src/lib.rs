@@ -125,7 +125,11 @@ pub enum AdatError {
     TruncatedDirectory,
     EntryNotFound(String),
     /// Inflated bytes didn't match the entry's declared `decompressed_size`.
-    SizeMismatch { name: String, expected: u32, actual: usize },
+    SizeMismatch {
+        name: String,
+        expected: u32,
+        actual: usize,
+    },
 }
 
 impl From<io::Error> for AdatError {
@@ -141,7 +145,11 @@ impl std::fmt::Display for AdatError {
             AdatError::BadMagic => write!(f, "not an ADAT archive (bad magic)"),
             AdatError::TruncatedDirectory => write!(f, "directory table is truncated"),
             AdatError::EntryNotFound(name) => write!(f, "entry not found: {name}"),
-            AdatError::SizeMismatch { name, expected, actual } => write!(
+            AdatError::SizeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
                 f,
                 "decompressed size mismatch for {name}: expected {expected}, got {actual}"
             ),

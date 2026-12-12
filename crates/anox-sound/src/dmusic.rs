@@ -119,7 +119,8 @@ pub fn riff_children<'a>(data: &'a [u8]) -> Vec<RiffChunk<'a>> {
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
         let id = [data[pos], data[pos + 1], data[pos + 2], data[pos + 3]];
-        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
         let body_start = pos + 8;
         let body_end = body_start.saturating_add(size).min(data.len());
         let body = &data[body_start..body_end];
@@ -130,7 +131,11 @@ pub fn riff_children<'a>(data: &'a [u8]) -> Vec<RiffChunk<'a>> {
                 data: &body[4..],
             });
         } else {
-            out.push(RiffChunk { id, typ: None, data: body });
+            out.push(RiffChunk {
+                id,
+                typ: None,
+                data: body,
+            });
         }
         // Chunks are word-aligned.
         pos = body_start.saturating_add(size + (size & 1));
@@ -160,7 +165,9 @@ impl<'a> RiffChunk<'a> {
 /// plus the bytes after the form FOURCC.
 fn riff_root<'a>(bytes: &'a [u8], what: &str) -> Result<([u8; 4], &'a [u8]), SoundError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" {
-        return Err(SoundError::InvalidDmusic(format!("{what}: missing RIFF header")));
+        return Err(SoundError::InvalidDmusic(format!(
+            "{what}: missing RIFF header"
+        )));
     }
     let form = [bytes[8], bytes[9], bytes[10], bytes[11]];
     Ok((form, &bytes[12..]))
@@ -191,7 +198,11 @@ impl<'a> Reader<'a> {
 
     pub fn bytes(&mut self, n: usize) -> &'a [u8] {
         let end = (self.pos + n).min(self.data.len());
-        let out = if self.pos < end { &self.data[self.pos..end] } else { &[] };
+        let out = if self.pos < end {
+            &self.data[self.pos..end]
+        } else {
+            &[]
+        };
         self.pos += n;
         out
     }
@@ -245,7 +256,10 @@ impl<'a> Reader<'a> {
 pub type Guid = [u8; 16];
 
 pub fn guid_string(g: &Guid) -> String {
-    g.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+    g.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 /// Decodes a NUL-terminated UTF-16LE string (UNFO payloads). Trailing odd
@@ -339,7 +353,10 @@ pub struct DmVersion {
 
 fn parse_version(chunk: &RiffChunk) -> DmVersion {
     let mut r = Reader::new(chunk.data);
-    DmVersion { ms: r.u32(), ls: r.u32() }
+    DmVersion {
+        ms: r.u32(),
+        ls: r.u32(),
+    }
 }
 
 fn read_guid(r: &mut Reader) -> Guid {
@@ -660,7 +677,10 @@ pub struct MarkerItem {
 /// a retail file is silently dropped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrackData {
-    Sequence { items: Vec<SeqItem>, curves: Vec<CurveItem> },
+    Sequence {
+        items: Vec<SeqItem>,
+        curves: Vec<CurveItem>,
+    },
     Tempo(Vec<TempoItem>),
     Command(Vec<CommandItem>),
     Chord(Vec<ChordItem>),
@@ -741,7 +761,10 @@ fn parse_tempo_track(chunk: &RiffChunk) -> TrackData {
     array_records(chunk.data, |mut r| {
         let time = r.i32();
         let _pad = r.u32();
-        items.push(TempoItem { time, tempo: r.f64() });
+        items.push(TempoItem {
+            time,
+            tempo: r.f64(),
+        });
     });
     TrackData::Tempo(items)
 }
@@ -785,7 +808,9 @@ fn parse_chord_track(list: &RiffChunk) -> TrackData {
         let item_size = r.u32() as usize;
         let chord_end = (r.pos + item_size).min(child.data.len());
         let name_units: Vec<u16> = (0..16).map(|_| r.u16()).collect();
-        let name = String::from_utf16_lossy(&name_units).trim_end_matches('\0').to_string();
+        let name = String::from_utf16_lossy(&name_units)
+            .trim_end_matches('\0')
+            .to_string();
         let time = r.i32();
         let measure = r.u16();
         let beat = r.u8();
@@ -811,7 +836,14 @@ fn parse_chord_track(list: &RiffChunk) -> TrackData {
                 }
             }
         }
-        items.push(ChordItem { name, time, measure, beat, silent, subchords });
+        items.push(ChordItem {
+            name,
+            time,
+            measure,
+            beat,
+            silent,
+            subchords,
+        });
     }
     TrackData::Chord(items)
 }
@@ -922,7 +954,11 @@ fn parse_sysex_track(chunk: &RiffChunk) -> TrackData {
         let pchannel = r.u32();
         let len = r.u32() as usize;
         let data = r.bytes(len).to_vec();
-        items.push(SysExItem { time, pchannel, data });
+        items.push(SysExItem {
+            time,
+            pchannel,
+            data,
+        });
         if len == 0 && r.remaining() == 0 {
             break;
         }
@@ -934,9 +970,15 @@ fn parse_marker_track(list: &RiffChunk) -> TrackData {
     let mut items = Vec::new();
     for child in list.children() {
         if child.is("vals", None) {
-            items.push(MarkerItem { time: Reader::new(child.data).i32(), is_play: false });
+            items.push(MarkerItem {
+                time: Reader::new(child.data).i32(),
+                is_play: false,
+            });
         } else if child.is("play", None) {
-            items.push(MarkerItem { time: Reader::new(child.data).i32(), is_play: true });
+            items.push(MarkerItem {
+                time: Reader::new(child.data).i32(),
+                is_play: true,
+            });
         }
     }
     TrackData::Markers(items)
@@ -1186,14 +1228,24 @@ pub struct TimeSignature {
 
 impl Default for TimeSignature {
     fn default() -> Self {
-        Self { beats_per_measure: 4, beat: 4, grids_per_beat: 2 }
+        Self {
+            beats_per_measure: 4,
+            beat: 4,
+            grids_per_beat: 2,
+        }
     }
 }
 
 impl TimeSignature {
     /// Ticks per beat at the 768 PPQ performance grid (beat 0 = 256th).
     pub fn beat_ticks(&self) -> i64 {
-        crate::dmusic_render::PPQ * 4 / if self.beat == 0 { 256 } else { self.beat as i64 }.max(1)
+        crate::dmusic_render::PPQ * 4
+            / if self.beat == 0 {
+                256
+            } else {
+                self.beat as i64
+            }
+            .max(1)
     }
 
     pub fn measure_ticks(&self) -> i64 {
@@ -1604,7 +1656,9 @@ impl StyleFile {
                     if entry.is("LIST", Some("DMRF")) {
                         let reference = parse_reference(&entry);
                         let name = reference.name.clone().or_else(|| reference.file.clone());
-                        style.chordmap_refs.push(StyleChordmapRef { name, reference });
+                        style
+                            .chordmap_refs
+                            .push(StyleChordmapRef { name, reference });
                     }
                 }
             }
@@ -1898,7 +1952,13 @@ fn parse_dls_instrument(list: &RiffChunk) -> DlsInstrument {
 /// samples with the WAVEfmt coefficient pair (>>8), sample = clamp(pred +
 /// signed_code * delta). Coefficient pairs come from the fmt extra data
 /// (standard MS pairs when absent).
-fn decode_ms_adpcm(data: &[u8], channels: u16, block_align: usize, coeffs: &[(i16, i16); 7], blocks: usize) -> Vec<f32> {
+fn decode_ms_adpcm(
+    data: &[u8],
+    channels: u16,
+    block_align: usize,
+    coeffs: &[(i16, i16); 7],
+    blocks: usize,
+) -> Vec<f32> {
     let channels = channels.max(1) as usize;
     let mut out: Vec<f32> = Vec::new();
     let mut block_start = 0usize;
@@ -1915,7 +1975,11 @@ fn decode_ms_adpcm(data: &[u8], channels: u16, block_align: usize, coeffs: &[(i1
         for ch in 0..channels {
             let base = block_start + ch * 7;
             let predictor = data[base] as usize;
-            let pair = if predictor < 7 { coeffs[predictor] } else { coeffs[0] };
+            let pair = if predictor < 7 {
+                coeffs[predictor]
+            } else {
+                coeffs[0]
+            };
             c0[ch] = pair.0 as i32;
             c1[ch] = pair.1 as i32;
             delta[ch] = i16::from_le_bytes([data[base + 1], data[base + 2]]) as i32;
@@ -1968,7 +2032,15 @@ fn parse_dls_wave(list: &RiffChunk) -> DlsWave {
     };
     let mut pcm: &[u8] = &[];
     let mut block_align = 0usize;
-    let mut coeffs = [(256i16, 0i16), (512, -256), (0, 0), (192, 64), (240, 0), (460, -208), (392, -232)];
+    let mut coeffs = [
+        (256i16, 0i16),
+        (512, -256),
+        (0, 0),
+        (192, 64),
+        (240, 0),
+        (460, -208),
+        (392, -232),
+    ];
     for child in list.children() {
         if child.is("LIST", Some("INFO")) {
             wave.info = parse_info(&child);
@@ -2015,7 +2087,8 @@ fn parse_dls_wave(list: &RiffChunk) -> DlsWave {
                 for frame in pcm.chunks_exact(2 * ch) {
                     let mut mix = 0.0f32;
                     for c in 0..ch {
-                        mix += i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]) as f32 / 32768.0;
+                        mix +=
+                            i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]) as f32 / 32768.0;
                     }
                     frames.push(mix / ch as f32);
                 }

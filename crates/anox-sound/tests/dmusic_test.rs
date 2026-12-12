@@ -8,7 +8,9 @@
 //! DX8 28 B, wsmp 20 B, …).
 
 use anox_sound::dmusic::{DlsFile, SegmentFile, StyleFile};
-use anox_sound::{render_segment, AudioClip, AudioMixer, RenderOptions, SegmentSources, SoundError};
+use anox_sound::{
+    render_segment, AudioClip, AudioMixer, RenderOptions, SegmentSources, SoundError,
+};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -111,7 +113,10 @@ fn tempo_track(items: &[(i32, f64)]) -> Vec<u8> {
             r
         })
         .collect();
-    track_form(vec![trkh("tetr", "\0\0\0\0"), array_chunk("tetr", 16, &records)])
+    track_form(vec![
+        trkh("tetr", "\0\0\0\0"),
+        array_chunk("tetr", 16, &records),
+    ])
 }
 
 fn seq_item(time: i32, duration: i32, pchannel: u32, status: u8, byte1: u8, byte2: u8) -> Vec<u8> {
@@ -150,7 +155,13 @@ fn segment_bytes(length: i32, tracks: Vec<Vec<u8>>) -> Vec<u8> {
     segment_bytes_loop(length, 0, 0, 0, tracks)
 }
 
-fn segment_bytes_loop(length: i32, repeats: u32, loop_start: i32, loop_end: i32, tracks: Vec<Vec<u8>>) -> Vec<u8> {
+fn segment_bytes_loop(
+    length: i32,
+    repeats: u32,
+    loop_start: i32,
+    loop_end: i32,
+    tracks: Vec<Vec<u8>>,
+) -> Vec<u8> {
     let mut top: Vec<Vec<u8>> = vec![chunk("segh", &segh(length, repeats, loop_start, loop_end))];
     top.push(list("trkl", &tracks));
     riff("DMSG", &top)
@@ -202,7 +213,14 @@ fn wlnk_chunk(table_index: u32) -> Vec<u8> {
     chunk("wlnk", &b)
 }
 
-fn make_dls(wave_pcm: &[u8], wave_rate: u32, unity: u16, format: u16, block_align: u16, fmt_extra: &[u8]) -> Vec<u8> {
+fn make_dls(
+    wave_pcm: &[u8],
+    wave_rate: u32,
+    unity: u16,
+    format: u16,
+    block_align: u16,
+    fmt_extra: &[u8],
+) -> Vec<u8> {
     let mut fmt_payload = Vec::new();
     fmt_payload.extend_from_slice(&format.to_le_bytes());
     fmt_payload.extend_from_slice(&1u16.to_le_bytes()); // channels
@@ -215,13 +233,12 @@ fn make_dls(wave_pcm: &[u8], wave_rate: u32, unity: u16, format: u16, block_alig
 
     let wave_list = list(
         "wave",
-        &[
-            fmt,
-            wsmp_chunk(unity, 0, 0, &[]),
-            chunk("data", wave_pcm),
-        ],
+        &[fmt, wsmp_chunk(unity, 0, 0, &[]), chunk("data", wave_pcm)],
     );
-    let region = list("rgn ", &[rgnh_chunk(), wsmp_chunk(unity, 0, 0, &[]), wlnk_chunk(0)]);
+    let region = list(
+        "rgn ",
+        &[rgnh_chunk(), wsmp_chunk(unity, 0, 0, &[]), wlnk_chunk(0)],
+    );
     let lrgn = list("lrgn", &[region]);
     let mut insh = rec(12);
     put_u32(&mut insh, 0, 1); // region count
@@ -232,7 +249,10 @@ fn make_dls(wave_pcm: &[u8], wave_rate: u32, unity: u16, format: u16, block_alig
     let wvpl = list("wvpl", &[wave_list]);
     let mut colh = rec(4);
     put_u32(&mut colh, 0, 1);
-    riff("DLS ", &[chunk("vers", &rec(8)), chunk("colh", &colh), lins, wvpl])
+    riff(
+        "DLS ",
+        &[chunk("vers", &rec(8)), chunk("colh", &colh), lins, wvpl],
+    )
 }
 
 fn band_instrument_chunk(patch: u32, bank: u32, pan: u8, volume: u8, flags: u32) -> Vec<u8> {
@@ -350,7 +370,10 @@ fn style_track_and_command_track() -> Vec<Vec<u8>> {
     cmd[7] = 0; // command = GROOVE
     cmd[8] = 50; // groove level
     cmd[9] = 0; // groove range
-    let command_track = track_form(vec![trkh("cmnd", "\0\0\0\0"), array_chunk("cmnd", 12, &[cmd])]);
+    let command_track = track_form(vec![
+        trkh("cmnd", "\0\0\0\0"),
+        array_chunk("cmnd", 12, &[cmd]),
+    ]);
     vec![style_track, command_track]
 }
 
@@ -442,8 +465,15 @@ fn renders_sequence_note_with_fallback_synth() {
     let sources = SegmentSources::default();
     let rendered = render_segment(&seg, &sources, &RenderOptions::default()).expect("render");
     // 768 ticks at 120 BPM = 0.5 s, plus the 1.5 s release tail.
-    assert!((rendered.duration_sec() - 2.0).abs() < 0.02, "dur {}", rendered.duration_sec());
-    assert!(rms(&rendered.clip.samples, 44100, 0.05, 0.4) > 0.02, "note should sound");
+    assert!(
+        (rendered.duration_sec() - 2.0).abs() < 0.02,
+        "dur {}",
+        rendered.duration_sec()
+    );
+    assert!(
+        rms(&rendered.clip.samples, 44100, 0.05, 0.4) > 0.02,
+        "note should sound"
+    );
     let f = dominant_freq(&rendered.clip.samples, 44100, 0.05, 0.45);
     assert!((f - 440.0).abs() < 25.0, "expected ~440 Hz, got {f}");
     assert_eq!(rendered.loop_start_frame, None);
@@ -465,7 +495,12 @@ fn tempo_track_stretches_rendered_time() {
     };
     let fast = mk(120.0);
     let slow = mk(60.0);
-    assert!(slow.duration_sec() > fast.duration_sec() + 0.4, "60bpm must render longer: {} vs {}", slow.duration_sec(), fast.duration_sec());
+    assert!(
+        slow.duration_sec() > fast.duration_sec() + 0.4,
+        "60bpm must render longer: {} vs {}",
+        slow.duration_sec(),
+        fast.duration_sec()
+    );
 }
 
 #[test]
@@ -486,7 +521,10 @@ fn renders_dls_samples_at_pitched_rates() {
         1536,
         vec![
             tempo_track(&[(0, 120.0)]),
-            band_track(vec![(0, band_form(vec![band_instrument_chunk(0, 0, 64, 127, flags)]))]),
+            band_track(vec![(
+                0,
+                band_form(vec![band_instrument_chunk(0, 0, 64, 127, flags)]),
+            )]),
             seq_track(
                 vec![
                     seq_item(0, 768, 0, 0x90, 69, 127),
@@ -497,7 +535,10 @@ fn renders_dls_samples_at_pitched_rates() {
         ],
     );
     let seg = SegmentFile::parse(&segments).expect("parse .sgt");
-    let sources = SegmentSources { styles: vec![], dls: vec![&dls] };
+    let sources = SegmentSources {
+        styles: vec![],
+        dls: vec![&dls],
+    };
     let rendered = render_segment(&seg, &sources, &RenderOptions::default()).expect("render");
     let f1 = dominant_freq(&rendered.clip.samples, 44100, 0.05, 0.4);
     let f2 = dominant_freq(&rendered.clip.samples, 44100, 0.55, 0.85);
@@ -516,11 +557,19 @@ fn decodes_ms_adpcm_dls_wave() {
     data.extend_from_slice(&0i16.to_le_bytes()); // s1
     data.extend_from_slice(&0i16.to_le_bytes()); // s2
     data.extend_from_slice(&[0x12, 0x30, 0x00]); // nibbles 1,2,3,0,0,0
-    // fmt extra: bits u16, coef count u16 (7), samples/block u16, 7 pairs.
+                                                 // fmt extra: bits u16, coef count u16 (7), samples/block u16, 7 pairs.
     let mut extra = Vec::new();
     extra.extend_from_slice(&7u16.to_le_bytes());
     extra.extend_from_slice(&8u16.to_le_bytes());
-    let std_coeffs: [(i16, i16); 7] = [(256, 0), (512, -256), (0, 0), (192, 64), (240, 0), (460, -208), (392, -232)];
+    let std_coeffs: [(i16, i16); 7] = [
+        (256, 0),
+        (512, -256),
+        (0, 0),
+        (192, 64),
+        (240, 0),
+        (460, -208),
+        (392, -232),
+    ];
     for &(a, b) in &std_coeffs {
         extra.extend_from_slice(&a.to_le_bytes());
         extra.extend_from_slice(&b.to_le_bytes());
@@ -531,10 +580,18 @@ fn decodes_ms_adpcm_dls_wave() {
     // coef count, matching that layout.
     let dls = DlsFile::parse(&dls_bytes).expect("parse .dls");
     let samples = &dls.waves[0].samples;
-    assert_eq!(samples.len(), 8, "2 header + 6 coded samples, got {}", samples.len());
+    assert_eq!(
+        samples.len(),
+        8,
+        "2 header + 6 coded samples, got {}",
+        samples.len()
+    );
     let expect = [0.0, 0.0, 1000.0, 3000.0, 6000.0, 6000.0, 6000.0, 6000.0];
     for (got, want) in samples.iter().zip(expect.iter()) {
-        assert!((got * 32768.0 - want).abs() < 1.0, "adpcm sample {got} want {want}");
+        assert!(
+            (got * 32768.0 - want).abs() < 1.0,
+            "adpcm sample {got} want {want}"
+        );
     }
 }
 
@@ -555,16 +612,29 @@ fn parses_and_renders_style_segment() {
     let seg_bytes = segment_bytes(6144, tracks);
     let seg = SegmentFile::parse(&seg_bytes).expect("parse .sgt");
     assert_eq!(seg.style_refs().len(), 1);
-    let sources = SegmentSources { styles: vec![&sty], dls: vec![] };
+    let sources = SegmentSources {
+        styles: vec![&sty],
+        dls: vec![],
+    };
     let rendered = render_segment(&seg, &sources, &RenderOptions::default()).expect("render");
     // 6144 ticks @120bpm 4/4 = 4.0 s + tail.
-    assert!((rendered.duration_sec() - 5.5).abs() < 0.05, "dur {}", rendered.duration_sec());
+    assert!(
+        (rendered.duration_sec() - 5.5).abs() < 0.05,
+        "dur {}",
+        rendered.duration_sec()
+    );
     let m1 = rms(&rendered.clip.samples, 44100, 0.1, 0.4);
     let m2 = rms(&rendered.clip.samples, 44100, 2.1, 2.4);
     assert!(m1 > 0.02, "measure 1 should sound (rms {m1})");
-    assert!(m2 > 0.02, "measure 2 (pattern repeat) should sound (rms {m2})");
+    assert!(
+        m2 > 0.02,
+        "measure 2 (pattern repeat) should sound (rms {m2})"
+    );
     let f = dominant_freq(&rendered.clip.samples, 44100, 0.05, 0.45);
-    assert!((f - 440.0).abs() < 30.0, "style FIXED note 69 -> 440 Hz, got {f}");
+    assert!(
+        (f - 440.0).abs() < 30.0,
+        "style FIXED note 69 -> 440 Hz, got {f}"
+    );
 }
 
 #[test]
@@ -581,7 +651,8 @@ fn segment_loop_region_maps_to_clip_frames() {
         ],
     );
     let seg = SegmentFile::parse(&bytes).unwrap();
-    let rendered = render_segment(&seg, &SegmentSources::default(), &RenderOptions::default()).unwrap();
+    let rendered =
+        render_segment(&seg, &SegmentSources::default(), &RenderOptions::default()).unwrap();
     assert_eq!(rendered.loop_start_frame, Some(22050));
     assert_eq!(rendered.loop_end_frame, Some(44100));
 }
@@ -604,10 +675,17 @@ fn mixer_loops_region_and_counts_passes() {
     let mut out2 = vec![0.0f32; 3 * 2];
     let _ = mixer.mix_into(&mut out2);
     // After 6 audible frames (0,1,2,3,2,3) plays are exhausted.
-    assert_eq!(mixer.active_voice_count(), 0, "loop voice should be finished after 2 passes");
+    assert_eq!(
+        mixer.active_voice_count(),
+        0,
+        "loop voice should be finished after 2 passes"
+    );
     let mut out3 = vec![0.0f32; 4];
     let _ = mixer.mix_into(&mut out3);
-    assert!(out3.iter().all(|s| *s == 0.0), "silence after loop exhaustion");
+    assert!(
+        out3.iter().all(|s| *s == 0.0),
+        "silence after loop exhaustion"
+    );
 }
 
 #[test]
@@ -656,6 +734,7 @@ fn curve_items_parse_and_render() {
     assert_eq!(curves.len(), 1);
     assert_eq!(curves[0].event_type, 3);
     assert_eq!(curves[0].start_value, -8192);
-    let rendered = render_segment(&seg, &SegmentSources::default(), &RenderOptions::default()).expect("render");
+    let rendered = render_segment(&seg, &SegmentSources::default(), &RenderOptions::default())
+        .expect("render");
     assert!(rms(&rendered.clip.samples, 44100, 0.1, 0.9) > 0.01);
 }

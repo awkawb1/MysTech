@@ -237,7 +237,12 @@ impl TagFrame {
             (p0[1] + p1[1] + p2[1]) / 3.0,
             (p0[2] + p1[2] + p2[2]) / 3.0,
         ];
-        Some(Self { origin, x_axis, y_axis, z_axis })
+        Some(Self {
+            origin,
+            x_axis,
+            y_axis,
+            z_axis,
+        })
     }
 
     /// Returns a column-major 4×4 rigid transform matrix that places a child
@@ -316,19 +321,30 @@ pub struct Md2Model {
 #[derive(Debug)]
 pub enum Md2Error {
     BadMagic,
-    Truncated { what: &'static str, needed: usize, available: usize },
+    Truncated {
+        what: &'static str,
+        needed: usize,
+        available: usize,
+    },
     /// `(framesize - 40)` doesn't divide evenly by `num_xyz`, so the
     /// real per-vertex record size can't be derived. Every one of the
     /// 1,953 real retail `.md2` files divides evenly - this only fires
     /// on a file this parser hasn't seen a variant of yet.
-    IndivisibleVertexSize { framesize: i32, num_xyz: i32 },
+    IndivisibleVertexSize {
+        framesize: i32,
+        num_xyz: i32,
+    },
 }
 
 impl fmt::Display for Md2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Md2Error::BadMagic => write!(f, "not an MD2 model (bad magic)"),
-            Md2Error::Truncated { what, needed, available } => write!(
+            Md2Error::Truncated {
+                what,
+                needed,
+                available,
+            } => write!(
                 f,
                 "truncated while reading {what}: needed {needed} bytes, had {available}"
             ),
@@ -385,7 +401,12 @@ fn nul_trimmed(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn slice_at<'a>(data: &'a [u8], off: usize, len: usize, what: &'static str) -> Result<&'a [u8], Md2Error> {
+fn slice_at<'a>(
+    data: &'a [u8],
+    off: usize,
+    len: usize,
+    what: &'static str,
+) -> Result<&'a [u8], Md2Error> {
     data.get(off..off + len).ok_or(Md2Error::Truncated {
         what,
         needed: off + len,
@@ -450,7 +471,10 @@ impl Md2Model {
             .map(|i| {
                 let off = ofs_st + i * TEXCOORD_LEN;
                 slice_at(data, off, TEXCOORD_LEN, "texcoord")?;
-                Ok(TexCoord { s: read_i16(data, off), t: read_i16(data, off + 2) })
+                Ok(TexCoord {
+                    s: read_i16(data, off),
+                    t: read_i16(data, off + 2),
+                })
             })
             .collect::<Result<_, Md2Error>>()?;
 
@@ -491,9 +515,16 @@ impl Md2Model {
                 let frame_off = ofs_frames + i * header.framesize as usize;
                 let frame_bytes = slice_at(data, frame_off, header.framesize as usize, "frame")?;
 
-                let scale = [read_f32(frame_bytes, 0), read_f32(frame_bytes, 4), read_f32(frame_bytes, 8)];
-                let translate =
-                    [read_f32(frame_bytes, 12), read_f32(frame_bytes, 16), read_f32(frame_bytes, 20)];
+                let scale = [
+                    read_f32(frame_bytes, 0),
+                    read_f32(frame_bytes, 4),
+                    read_f32(frame_bytes, 8),
+                ];
+                let translate = [
+                    read_f32(frame_bytes, 12),
+                    read_f32(frame_bytes, 16),
+                    read_f32(frame_bytes, 20),
+                ];
                 let name = nul_trimmed(&frame_bytes[24..FRAME_HEADER_LEN]);
 
                 let vertices = (0..header.num_xyz as usize)
@@ -523,7 +554,10 @@ impl Md2Model {
                             scale[1] * qy + translate[1],
                             scale[2] * qz + translate[2],
                         ];
-                        Vertex { position, extra: raw[pos_bytes..].to_vec() }
+                        Vertex {
+                            position,
+                            extra: raw[pos_bytes..].to_vec(),
+                        }
                     })
                     .collect();
 
@@ -592,7 +626,9 @@ impl Md2Model {
             for (skin_index, &strip_count) in self.skin_strip_counts.iter().enumerate() {
                 let mut triangles = Vec::new();
                 for _ in 0..strip_count {
-                    let Some(&count) = self.glcmds.get(cursor) else { break };
+                    let Some(&count) = self.glcmds.get(cursor) else {
+                        break;
+                    };
                     cursor += 1;
                     if count == 0 {
                         break;
@@ -607,7 +643,10 @@ impl Md2Model {
                             let s = f32::from_bits(self.glcmds[cursor + k * 3] as u32);
                             let t = f32::from_bits(self.glcmds[cursor + k * 3 + 1] as u32);
                             let v = self.glcmds[cursor + k * 3 + 2] as u16;
-                            SurfaceCorner { vertex_index: v, uv: [s, t] }
+                            SurfaceCorner {
+                                vertex_index: v,
+                                uv: [s, t],
+                            }
                         })
                         .collect();
                     cursor += n * 3;
@@ -629,7 +668,11 @@ impl Md2Model {
                         }
                     }
                 }
-                groups.push(SurfaceGroup { skin_index, strip_count, triangles });
+                groups.push(SurfaceGroup {
+                    skin_index,
+                    strip_count,
+                    triangles,
+                });
             }
             return groups;
         }
@@ -650,7 +693,11 @@ impl Md2Model {
                 }),
             })
             .collect();
-        vec![SurfaceGroup { skin_index: 0, strip_count: 0, triangles }]
+        vec![SurfaceGroup {
+            skin_index: 0,
+            strip_count: 0,
+            triangles,
+        }]
     }
 
     /// Looks up a [`TaggedSurface`] by name (case-insensitive, since retail

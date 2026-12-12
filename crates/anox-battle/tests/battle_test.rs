@@ -99,7 +99,10 @@ default\r\n\
 
     let ai = AiScript::parse(&raw).expect("parse synthetic AI script");
     assert_eq!(ai.rules.len(), 2);
-    assert_eq!(ai.rules[0].conditions, vec!["gamevar:@stage = 2", "sl.hp < 50%"]);
+    assert_eq!(
+        ai.rules[0].conditions,
+        vec!["gamevar:@stage = 2", "sl.hp < 50%"]
+    );
     assert!(!ai.rules[0].is_default);
     assert_eq!(ai.rules[0].body.len(), 2);
     assert!(matches!(ai.rules[0].body[0], AiItem::Rule(_)));
@@ -108,7 +111,10 @@ default\r\n\
     let actions = ai.all_actions();
     assert_eq!(actions.len(), 5);
     assert_eq!(actions[0].verb, "spawn");
-    assert_eq!(actions[0].args, vec!["Krapotron Brutalbot", "160", "summon_left"]);
+    assert_eq!(
+        actions[0].args,
+        vec!["Krapotron Brutalbot", "160", "summon_left"]
+    );
     assert_eq!(actions[2].weight, Some(4));
     assert_eq!(actions[2].verb, "beat");
     assert_eq!(actions[3].weight, Some(1));

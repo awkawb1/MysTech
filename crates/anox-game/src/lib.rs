@@ -3813,14 +3813,24 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
                 name: arg(&args, 0),
                 value: arg(&args, 1),
             }),
-            "invoke" => out.push(ApeEngineAction::Invoke { flow: arg(&args, 0) }),
-            "loadgame" => out.push(ApeEngineAction::LoadGame { slot: arg(&args, 0) }),
-            "savegame" => out.push(ApeEngineAction::SaveGameSlot { slot: arg(&args, 0) }),
+            "invoke" => out.push(ApeEngineAction::Invoke {
+                flow: arg(&args, 0),
+            }),
+            "loadgame" => out.push(ApeEngineAction::LoadGame {
+                slot: arg(&args, 0),
+            }),
+            "savegame" => out.push(ApeEngineAction::SaveGameSlot {
+                slot: arg(&args, 0),
+            }),
             "quit" => out.push(ApeEngineAction::QuitConsole),
             "ui_closeallwindows" => out.push(ApeEngineAction::CloseAllWindows),
-            "ui_playscene" => out.push(ApeEngineAction::PlayCine { script: arg(&args, 0) }),
+            "ui_playscene" => out.push(ApeEngineAction::PlayCine {
+                script: arg(&args, 0),
+            }),
             "ui_chainscripts" => out.push(ApeEngineAction::ChainScripts { scripts: args }),
-            "a3_playambient" => out.push(ApeEngineAction::PlayAmbient { script: arg(&args, 0) }),
+            "a3_playambient" => out.push(ApeEngineAction::PlayAmbient {
+                script: arg(&args, 0),
+            }),
             _ if CONSOLE_VAR_NAMES.contains(&verb.as_str()) => {
                 out.push(ApeEngineAction::SetConsoleVar {
                     name: verb.clone(),
@@ -4965,11 +4975,41 @@ impl ApeEffectRuntime {
 /// Assignments to these classify as [`ApeEngineAction::SetConsoleVar`]
 /// instead of `Ignored`; genuinely unknown verbs stay `Ignored`.
 const CONSOLE_VAR_NAMES: &[&str] = &[
-    "+mlook", "-actiona", "bbox", "bedvoladj", "battlewin", "cam_anoxmariomode", "caminit", "camkill",
-    "cl_footsteps", "cl_forwardspeed", "cl_sidespeed", "cylcam_yawbounds", "firstperson_pitchbounds",
-    "firstperson_yawbounds", "forcecursormode", "fov", "gl_cleartoblack", "gl_cursortrail", "gl_fog",
-    "goto", "loadflo", "m_pitch", "m_yaw", "mainmenu", "mm_open", "noclip", "photo_toggle", "r_drawentities",
-    "r_mapsizewarning", "rca", "resetbattle", "return", "sensitivity", "showbattlegrid", "subtitles",
+    "+mlook",
+    "-actiona",
+    "bbox",
+    "bedvoladj",
+    "battlewin",
+    "cam_anoxmariomode",
+    "caminit",
+    "camkill",
+    "cl_footsteps",
+    "cl_forwardspeed",
+    "cl_sidespeed",
+    "cylcam_yawbounds",
+    "firstperson_pitchbounds",
+    "firstperson_yawbounds",
+    "forcecursormode",
+    "fov",
+    "gl_cleartoblack",
+    "gl_cursortrail",
+    "gl_fog",
+    "goto",
+    "loadflo",
+    "m_pitch",
+    "m_yaw",
+    "mainmenu",
+    "mm_open",
+    "noclip",
+    "photo_toggle",
+    "r_drawentities",
+    "r_mapsizewarning",
+    "rca",
+    "resetbattle",
+    "return",
+    "sensitivity",
+    "showbattlegrid",
+    "subtitles",
 ];
 
 /// First whitespace-separated console-var token parsed as `f32`.
@@ -5001,7 +5041,11 @@ pub fn console_walk_speed(runtime: &ApeEffectRuntime) -> f32 {
 /// Console `noclip on|1` toggle state.
 pub fn console_noclip(runtime: &ApeEffectRuntime) -> bool {
     matches!(
-        runtime.console_vars.get("noclip").map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        runtime
+            .console_vars
+            .get("noclip")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("on" | "1" | "true")
     )
 }
@@ -5038,7 +5082,13 @@ pub fn console_slot_save_path(slot: &str) -> String {
     let sanitized: String = slot
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if sanitized.is_empty() {
         "savegame.txt".to_string()
@@ -5052,7 +5102,11 @@ pub fn console_slot_save_path(slot: &str) -> String {
 /// execute, or `None` when the key is unbound. `+name` bodies fire their
 /// alias on press and the `-name` alias (or the literal `-name` verb)
 /// on release, matching the retail `alias +rage/-rage` pattern.
-pub fn resolve_bind_command(runtime: &ApeEffectRuntime, key: &str, pressed: bool) -> Option<String> {
+pub fn resolve_bind_command(
+    runtime: &ApeEffectRuntime,
+    key: &str,
+    pressed: bool,
+) -> Option<String> {
     let body = runtime.key_binds.get(&key.to_ascii_lowercase())?;
     let expand = |runtime: &ApeEffectRuntime, cmd: &str| -> String {
         let mut current = cmd.to_string();
@@ -5281,7 +5335,10 @@ fn collect_files_with_ext(dir: &std::path::Path, ext: &str, out: &mut Vec<std::p
         let path = entry.path();
         if path.is_dir() {
             collect_files_with_ext(&path, ext, out);
-        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
             out.push(path);
         }
     }
@@ -5318,7 +5375,11 @@ fn music_segment_search_dirs(
 /// Finds a real `.sgt` file for an APE segment name under the music
 /// directories (case-insensitive basename match; `.sgt` appended when the
 /// segment argument carries no extension).
-fn find_sgt_file(data_dir: &str, music_dir: Option<&str>, segment: &str) -> Option<std::path::PathBuf> {
+fn find_sgt_file(
+    data_dir: &str,
+    music_dir: Option<&str>,
+    segment: &str,
+) -> Option<std::path::PathBuf> {
     let cleaned = segment.trim().trim_matches('"');
     let basename = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
     let wanted = if basename.to_ascii_lowercase().ends_with(".sgt") {
@@ -6127,7 +6188,9 @@ pub fn process_ape_effects(
                             native_sgt: runtime.loaded_music_segment_native,
                         }
                     })
-                    .or_else(|| resolve_music_segment(data_dir, runtime.music_dir.as_deref(), segment));
+                    .or_else(|| {
+                        resolve_music_segment(data_dir, runtime.music_dir.as_deref(), segment)
+                    });
                 if let Some(resolved) = resolved {
                     audio.mixer().lock().unwrap().play_music_with_loop(
                         resolved.clip,
@@ -6160,7 +6223,8 @@ pub fn process_ape_effects(
                 if let Some(resolved) =
                     resolve_music_segment(data_dir, runtime.music_dir.as_deref(), segment)
                 {
-                    runtime.loaded_music_segment = Some((segment.clone(), Arc::clone(&resolved.clip)));
+                    runtime.loaded_music_segment =
+                        Some((segment.clone(), Arc::clone(&resolved.clip)));
                     runtime.loaded_music_segment_loop =
                         Some((resolved.loop_start_frame, resolved.loop_end_frame));
                     runtime.loaded_music_segment_native = resolved.native_sgt;
@@ -6357,7 +6421,9 @@ pub fn process_ape_effects(
                 println!("ape-effect: ape_arcade_returnfromgame (2D controls cleared)");
             }
             ApeEngineAction::Bind { key, command } => {
-                runtime.key_binds.insert(key.to_ascii_lowercase(), command.clone());
+                runtime
+                    .key_binds
+                    .insert(key.to_ascii_lowercase(), command.clone());
                 println!("ape-effect: bind {key} {command:?}");
             }
             ApeEngineAction::Unbind { key } => {
@@ -6376,7 +6442,9 @@ pub fn process_ape_effects(
                 }
             }
             ApeEngineAction::Alias { name, body } => {
-                runtime.aliases.insert(name.to_ascii_lowercase(), body.clone());
+                runtime
+                    .aliases
+                    .insert(name.to_ascii_lowercase(), body.clone());
                 println!("ape-effect: alias {name} {body:?}");
             }
             ApeEngineAction::SetGameVar { name, value } => {
@@ -6406,7 +6474,9 @@ pub fn process_ape_effects(
                 runtime.pending_close_dialogue = true;
             }
             ApeEngineAction::SetConsoleVar { name, value } => {
-                runtime.console_vars.insert(name.to_ascii_lowercase(), value.clone());
+                runtime
+                    .console_vars
+                    .insert(name.to_ascii_lowercase(), value.clone());
                 println!("ape-effect: console {name} {value}");
             }
             ApeEngineAction::Echo { text } => println!("ape-echo: {text}"),
@@ -6696,7 +6766,14 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
         let nodes = custom
             .nodes
             .iter()
-            .map(|n| format!("{}={}:{}", n.color.label(), mystech_beetle_name(n.beetle), n.count))
+            .map(|n| {
+                format!(
+                    "{}={}:{}",
+                    n.color.label(),
+                    mystech_beetle_name(n.beetle),
+                    n.count
+                )
+            })
             .collect::<Vec<_>>()
             .join(";");
         contents.push_str(&format!(
@@ -13777,7 +13854,10 @@ fn run_mystech_demo(
         .iter()
         .position(|e| e.title.eq_ignore_ascii_case("FreezeCubist"))
     {
-        menu_state.move_sel(idx as isize, mystech_tab_entries(&menu_data, &inventory).len());
+        menu_state.move_sel(
+            idx as isize,
+            mystech_tab_entries(&menu_data, &inventory).len(),
+        );
     }
 
     let default_party = PartyInventory::default().active_party;
@@ -14016,7 +14096,10 @@ fn run_hexcore_demo(
         .iter()
         .position(|entry| entry.title.eq_ignore_ascii_case("FreezeCubist"))
         .expect("FreezeCubist Fatima row");
-    menu_state.move_sel(recipe_row as isize, mystech_tab_entries(&menu_data, &inventory).len());
+    menu_state.move_sel(
+        recipe_row as isize,
+        mystech_tab_entries(&menu_data, &inventory).len(),
+    );
     assert!(
         mystech_recipe_missing_ingredients(recipe, &inventory).is_empty(),
         "the scripted inventory should satisfy the real recipe"
@@ -14178,12 +14261,13 @@ fn run_hexcore_demo(
                     // plus beetles, design Freeze+Poison with Green x7 +
                     // White x1 nodes (10 beetles -> tier 3), and show the
                     // CUSTOM DEVICE row's live plan detail.
-                    inventory.items.insert("Three-Three-Three Host".to_string(), 1);
+                    inventory
+                        .items
+                        .insert("Three-Three-Three Host".to_string(), 1);
                     inventory.items.insert("CyanBeetle".to_string(), 1);
                     inventory.items.insert("GreenBeetle".to_string(), 8);
                     inventory.items.insert("WhiteBeetle".to_string(), 1);
-                    inventory.active_elementor_host =
-                        Some("Three-Three-Three Host".to_string());
+                    inventory.active_elementor_host = Some("Three-Three-Three Host".to_string());
                     menu_state.custom_plan.functions = [
                         Some(anox_gdb::MystechElement::Freeze),
                         Some(anox_gdb::MystechElement::Poison),
@@ -14198,7 +14282,10 @@ fn run_hexcore_demo(
                         .iter()
                         .position(|entry| entry.title.eq_ignore_ascii_case("CUSTOM DEVICE"))
                         .expect("CUSTOM DEVICE plan row");
-                    menu_state.move_sel(custom_row as isize - menu_state.selected as isize, entries.len());
+                    menu_state.move_sel(
+                        custom_row as isize - menu_state.selected as isize,
+                        entries.len(),
+                    );
                     let ui = build_fatima_menu_ui(
                         &hud,
                         &menu_data,
@@ -14256,8 +14343,16 @@ fn run_hexcore_demo(
                     assert_eq!(equipped.element, anox_gdb::MystechElement::Freeze);
                     assert_eq!(equipped.tier, 3, "10 beetles derives tier 3");
                     assert_eq!(equipped.energy_cost(), 35, "tier 3 + one extra function");
-                    assert_eq!(equipped.damage(), 250, "tier 3 base 200 + 25% multi-function bonus");
-                    assert_eq!(inventory.items.get("Three-Three-Three Host"), Some(&1), "host is preserved");
+                    assert_eq!(
+                        equipped.damage(),
+                        250,
+                        "tier 3 base 200 + 25% multi-function bonus"
+                    );
+                    assert_eq!(
+                        inventory.items.get("Three-Three-Three Host"),
+                        Some(&1),
+                        "host is preserved"
+                    );
                     menu_state.notice = format!(
                         "Crafted {} from {} beetles; now equipped.",
                         custom.name,
@@ -15986,7 +16081,11 @@ impl CustomDevicePlan {
             .get((idx + dir).rem_euclid(options.len() as i32) as usize)
             .copied()
             .flatten()
-            .or(if self.focus == 0 { Some(current.unwrap_or(ALL_MYTECH_ELEMENTS[0])) } else { None });
+            .or(if self.focus == 0 {
+                Some(current.unwrap_or(ALL_MYTECH_ELEMENTS[0]))
+            } else {
+                None
+            });
         if self.focus < 3 {
             self.functions[self.focus] = next;
         } else {
@@ -16012,7 +16111,11 @@ impl CustomDevicePlan {
     /// Function beetles actually used for a host with `groups` function
     /// groups (unset trailing groups are skipped).
     pub fn present_functions(&self, groups: usize) -> Vec<anox_gdb::MystechElement> {
-        self.functions.iter().take(groups).filter_map(|f| *f).collect()
+        self.functions
+            .iter()
+            .take(groups)
+            .filter_map(|f| *f)
+            .collect()
     }
 
     pub fn node_reqs(&self) -> Vec<anox_gdb::HexNodeReq> {
@@ -16031,7 +16134,9 @@ impl CustomDevicePlan {
 
     /// True when a node has a count but no beetle chosen (craft error).
     pub fn has_invalid_node(&self) -> bool {
-        self.nodes.iter().any(|(_, beetle, count)| *count > 0 && beetle.is_none())
+        self.nodes
+            .iter()
+            .any(|(_, beetle, count)| *count > 0 && beetle.is_none())
     }
 
     pub fn total_beetles(&self, groups: usize) -> u32 {
@@ -16108,8 +16213,14 @@ pub fn craft_custom_mystech(
     let base_name = format!("Custom {elems} ({})", mystech_tier_word(tier));
     let mut name = base_name.clone();
     let mut suffix = 2u32;
-    while inventory.custom_mystech.iter().any(|c| c.name.eq_ignore_ascii_case(&name))
-        || inventory.items.keys().any(|k| k.eq_ignore_ascii_case(&name))
+    while inventory
+        .custom_mystech
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(&name))
+        || inventory
+            .items
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&name))
     {
         name = format!("{base_name} #{suffix}");
         suffix += 1;
@@ -16123,7 +16234,10 @@ pub fn craft_custom_mystech(
     };
     inventory.custom_mystech.push(custom.clone());
     inventory.active_elementor_host = Some(host.item_name.clone());
-    println!("mystech: crafted custom {name} on {} (consumed {consumed:?})", host.item_name);
+    println!(
+        "mystech: crafted custom {name} on {} (consumed {consumed:?})",
+        host.item_name
+    );
     let _ = consumed;
     Ok(custom)
 }
@@ -16343,7 +16457,8 @@ pub fn build_owned_items_tab(inventory: &PartyInventory) -> Vec<FatimaEntry> {
         return vec![FatimaEntry {
             title: "No items yet".to_string(),
             subtitle: format!("CREDITS: {}", inventory.credits),
-            body: "Items arrive through battle drops, shops, and APE inventory / beetle grants.".to_string(),
+            body: "Items arrive through battle drops, shops, and APE inventory / beetle grants."
+                .to_string(),
         }];
     }
     inventory
@@ -16383,7 +16498,10 @@ pub fn mystech_tab_entries(data: &FatimaMenuData, inventory: &PartyInventory) ->
     for custom in &inventory.custom_mystech {
         entries.push(FatimaEntry {
             title: custom.name.clone(),
-            subtitle: format!("CUSTOM DEVICE | TIER {} | {}", custom.tier, custom.host_item),
+            subtitle: format!(
+                "CUSTOM DEVICE | TIER {} | {}",
+                custom.tier, custom.host_item
+            ),
             body: custom.summary(),
         });
     }
@@ -16414,7 +16532,12 @@ fn mystech_detail_body(
             match custom_plan.functions[i] {
                 Some(beetle) => {
                     let name = mystech_beetle_name(beetle);
-                    text.push_str(&format!("\n{marker}FUNCTION {}: {} (owned {})", i + 1, name, inventory_item_count(inventory, name)));
+                    text.push_str(&format!(
+                        "\n{marker}FUNCTION {}: {} (owned {})",
+                        i + 1,
+                        name,
+                        inventory_item_count(inventory, name)
+                    ));
                 }
                 None => text.push_str(&format!("\n{marker}FUNCTION {}: - (empty)", i + 1)),
             }
@@ -16433,7 +16556,13 @@ fn mystech_detail_body(
             match beetle {
                 Some(b) => {
                     let name = mystech_beetle_name(*b);
-                    text.push_str(&format!("\n{marker}HEX {}: {} x{} (owned {})", color.label(), name, count, inventory_item_count(inventory, name)));
+                    text.push_str(&format!(
+                        "\n{marker}HEX {}: {} x{} (owned {})",
+                        color.label(),
+                        name,
+                        count,
+                        inventory_item_count(inventory, name)
+                    ));
                 }
                 None => text.push_str(&format!("\n{marker}HEX {}: - x{}", color.label(), count)),
             }
@@ -16457,7 +16586,11 @@ fn mystech_detail_body(
             } else {
                 format!(
                     "MISSING: {}",
-                    missing.iter().map(|i| format!("{} x{}", i.name, i.count)).collect::<Vec<_>>().join(", ")
+                    missing
+                        .iter()
+                        .map(|i| format!("{} x{}", i.name, i.count))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             }
         };
@@ -16479,7 +16612,12 @@ fn mystech_detail_body(
             "{}\nHOST: {} | FUNCTIONS: {}",
             custom.summary(),
             custom.host_item,
-            custom.functions.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join(", ")
+            custom
+                .functions
+                .iter()
+                .map(|e| format!("{e:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         for node in &custom.nodes {
             text.push_str(&format!(
@@ -16862,7 +17000,11 @@ pub fn build_fatima_menu_ui(
             "PARTY: {}   QUESTS: {}   MYSTECH: {}   ITEMS: {}   GLOSSARY: {}   CREDITS: {}",
             data.tabs[0].len(),
             data.tabs[1].len(),
-            if state.tab == 2 { mystech_entries.len() } else { data.tabs[2].len() },
+            if state.tab == 2 {
+                mystech_entries.len()
+            } else {
+                data.tabs[2].len()
+            },
             inventory.items.len(),
             data.tabs[4].len(),
             inventory.credits,
@@ -16953,7 +17095,11 @@ pub fn build_fatima_menu_ui(
                     String::new()
                 }
             } else if state.tab == 2 {
-                if inventory.custom_mystech.iter().any(|c| c.name.eq_ignore_ascii_case(&entry.title)) {
+                if inventory
+                    .custom_mystech
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&entry.title))
+                {
                     if inventory
                         .equipped_mystech
                         .as_deref()
@@ -17030,7 +17176,14 @@ pub fn build_fatima_menu_ui(
 
         if let Some(sel) = items.get(state.selected) {
             let detail_body = if state.tab == 2 {
-                mystech_detail_body(data, inventory, sel, elementor_active, &state.notice, &state.custom_plan)
+                mystech_detail_body(
+                    data,
+                    inventory,
+                    sel,
+                    elementor_active,
+                    &state.notice,
+                    &state.custom_plan,
+                )
             } else {
                 append_mystech_notice(sel.body.clone(), &state.notice)
             };

@@ -8,7 +8,10 @@ fn fixture(name: &str) -> String {
 #[test]
 fn simple_basemodel_and_headtri() {
     let mda = MdaFile::parse(&fixture("stiletto_dance.mda")).unwrap();
-    assert_eq!(mda.basemodel, Some("models/stiletto/stiletto_dance.md2".to_string()));
+    assert_eq!(
+        mda.basemodel,
+        Some("models/stiletto/stiletto_dance.md2".to_string())
+    );
     assert_eq!(mda.headtri, Some([633, 462, 482]));
     assert!(mda.encoded_blobs.is_empty());
 }
@@ -63,10 +66,18 @@ fn bone_blob_decodes_and_cross_checks_against_headtri() {
     assert_eq!(mda.headtri, Some([677, 623, 624]));
 
     assert_eq!(mda.encoded_blobs.len(), 3);
-    let markers: Vec<&str> = mda.encoded_blobs.iter().map(|b| b.marker.as_str()).collect();
+    let markers: Vec<&str> = mda
+        .encoded_blobs
+        .iter()
+        .map(|b| b.marker.as_str())
+        .collect();
     assert_eq!(markers, ["ANIP", "BONE", "MRPH"]);
 
-    let bone = mda.encoded_blobs.iter().find(|b| b.marker == "BONE").unwrap();
+    let bone = mda
+        .encoded_blobs
+        .iter()
+        .find(|b| b.marker == "BONE")
+        .unwrap();
     let bytes = bone.decode().expect("BONE blob should decode cleanly");
     assert_eq!(bytes.len(), bone.encoded_len as usize);
 
@@ -92,13 +103,18 @@ fn decodes_anip_bone_mrph_and_applies_facial_morph() {
     assert_eq!(bone.frames.len(), 935);
     assert_eq!(bone.md2_stamp, anip.md2_stamp);
     let orig = bone.frames[0].origin();
-    assert!((orig[2] - 68.5555).abs() < 0.01, "expected head origin Z ~68.56, got {orig:?}");
+    assert!(
+        (orig[2] - 68.5555).abs() < 0.01,
+        "expected head origin Z ~68.56, got {orig:?}"
+    );
 
     let morph = mda.decode_morph().unwrap().expect("expected $MRPH");
     assert_eq!(morph.tag, "HEAD");
     assert_eq!(morph.targets.len(), 19);
     assert_eq!(morph.md2_stamp, bone.md2_stamp);
-    let mp08 = morph.target("mp08").expect("expected mp08 wide-mouth morph");
+    let mp08 = morph
+        .target("mp08")
+        .expect("expected mp08 wide-mouth morph");
     assert_eq!(mp08.deltas.len(), 41);
 
     // Applying mp08 onto frame 0 should displace 41 facial vertices cleanly downward (jaw drop).
@@ -106,5 +122,8 @@ fn decodes_anip_bone_mrph_and_applies_facial_morph() {
     let touched = mda.apply_morph(0, "mp08", 1.0, &mut verts).unwrap();
     assert_eq!(touched, 41);
     let min_dz = verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
-    assert!(min_dz < -1.0, "expected mp08 jaw drop dz < -1.0, got {min_dz}");
+    assert!(
+        min_dz < -1.0,
+        "expected mp08 jaw drop dz < -1.0, got {min_dz}"
+    );
 }

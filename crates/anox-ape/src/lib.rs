@@ -1843,21 +1843,38 @@ impl ApeState {
             None => (rest, None),
         };
         let args: Vec<String> = arg_src
-            .map(|a| split_func_args(a).into_iter().map(|s| s.trim().to_string()).collect())
+            .map(|a| {
+                split_func_args(a)
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .collect()
+            })
             .unwrap_or_default();
         let num = |i: usize| -> f32 { args.get(i).map(|a| self.func_arg_float(a)).unwrap_or(0.0) };
-        let sarg = |i: usize| -> String { args.get(i).map(|a| self.func_arg_string(a)).unwrap_or_default() };
+        let sarg = |i: usize| -> String {
+            args.get(i)
+                .map(|a| self.func_arg_string(a))
+                .unwrap_or_default()
+        };
         Some(match name {
             "abs" => num(0).abs(),
             "ceil" => num(0).ceil(),
             "trunc" => num(0).trunc(),
             "div" => {
                 let d = num(1);
-                if d == 0.0 { 0.0 } else { num(0) / d }
+                if d == 0.0 {
+                    0.0
+                } else {
+                    num(0) / d
+                }
             }
             "mod" => {
                 let d = num(1);
-                if d == 0.0 { 0.0 } else { num(0) % d }
+                if d == 0.0 {
+                    0.0
+                } else {
+                    num(0) % d
+                }
             }
             "pow" => num(0).powf(num(1)),
             "sqrt" => num(0).max(0.0).sqrt(),

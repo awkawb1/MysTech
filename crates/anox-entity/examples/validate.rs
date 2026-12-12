@@ -27,7 +27,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let archive_names: HashSet<String> = archive.entries().iter().map(|e| e.name.to_lowercase()).collect();
+    let archive_names: HashSet<String> = archive
+        .entries()
+        .iter()
+        .map(|e| e.name.to_lowercase())
+        .collect();
     let mut resolved = 0usize;
     let mut missing = 0usize;
     for def in table.entries() {

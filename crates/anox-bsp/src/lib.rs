@@ -280,8 +280,10 @@ impl<'a> FaceLightmap<'a> {
     /// `[0.5 .. height - 0.5]`, matching id Tech 2's half-luxel offset so
     /// bilinear atlas sampling never bleeds across neighboring faces.
     pub fn texel_coords(&self, s: f32, t: f32) -> [f32; 2] {
-        let u = ((s - self.min_s as f32) / LIGHTMAP_LUXEL_SIZE + 0.5).clamp(0.5, self.width as f32 - 0.5);
-        let v = ((t - self.min_t as f32) / LIGHTMAP_LUXEL_SIZE + 0.5).clamp(0.5, self.height as f32 - 0.5);
+        let u = ((s - self.min_s as f32) / LIGHTMAP_LUXEL_SIZE + 0.5)
+            .clamp(0.5, self.width as f32 - 0.5);
+        let v = ((t - self.min_t as f32) / LIGHTMAP_LUXEL_SIZE + 0.5)
+            .clamp(0.5, self.height as f32 - 0.5);
         [u, v]
     }
 }
@@ -295,7 +297,9 @@ impl BspFile {
             return 0..0;
         };
         let start = (world.first_face.max(0) as usize).min(self.faces.len());
-        let end = start.saturating_add(world.num_faces.max(0) as usize).min(self.faces.len());
+        let end = start
+            .saturating_add(world.num_faces.max(0) as usize)
+            .min(self.faces.len());
         start..end
     }
 
@@ -342,7 +346,10 @@ impl BspFile {
         let height = (bmax_t - bmin_t + 1).max(1) as u32;
 
         let start = face.light_ofs as usize;
-        let byte_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?.checked_mul(num_styles)?;
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(3)?
+            .checked_mul(num_styles)?;
         let end = start.checked_add(byte_len)?;
         let rgb_styles = self.lighting.get(start..end)?;
 
@@ -383,8 +390,14 @@ impl BspFile {
             }
             let node = &self.nodes[index as usize];
             let plane = &self.planes[node.plane_num as usize];
-            let dist = point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z - plane.dist;
-            index = if dist >= 0.0 { node.children[0] } else { node.children[1] };
+            let dist =
+                point.x * plane.normal.x + point.y * plane.normal.y + point.z * plane.normal.z
+                    - plane.dist;
+            index = if dist >= 0.0 {
+                node.children[0]
+            } else {
+                node.children[1]
+            };
         }
     }
 
@@ -564,13 +577,25 @@ impl Vec3 {
         self.x * o.x + self.y * o.y + self.z * o.z
     }
     fn sub(self, o: Vec3) -> Vec3 {
-        Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+        Vec3 {
+            x: self.x - o.x,
+            y: self.y - o.y,
+            z: self.z - o.z,
+        }
     }
     fn add(self, o: Vec3) -> Vec3 {
-        Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+        Vec3 {
+            x: self.x + o.x,
+            y: self.y + o.y,
+            z: self.z + o.z,
+        }
     }
     fn scale(self, s: f32) -> Vec3 {
-        Vec3 { x: self.x * s, y: self.y * s, z: self.z * s }
+        Vec3 {
+            x: self.x * s,
+            y: self.y * s,
+            z: self.z * s,
+        }
     }
     fn lerp(self, o: Vec3, t: f32) -> Vec3 {
         self.add(o.sub(self).scale(t))
@@ -634,16 +659,55 @@ impl BspFile {
     /// into a wall returns a hit whose normal has a negative dot product
     /// with the trace direction (it opposes the motion, as a surface
     /// being walked into should).
-    pub fn trace_box(&self, head_node: i32, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3) -> TraceResult {
+    pub fn trace_box(
+        &self,
+        head_node: i32,
+        start: Vec3,
+        end: Vec3,
+        mins: Vec3,
+        maxs: Vec3,
+    ) -> TraceResult {
         let corners = [
-            Vec3 { x: mins.x, y: mins.y, z: mins.z },
-            Vec3 { x: maxs.x, y: mins.y, z: mins.z },
-            Vec3 { x: mins.x, y: maxs.y, z: mins.z },
-            Vec3 { x: maxs.x, y: maxs.y, z: mins.z },
-            Vec3 { x: mins.x, y: mins.y, z: maxs.z },
-            Vec3 { x: maxs.x, y: mins.y, z: maxs.z },
-            Vec3 { x: mins.x, y: maxs.y, z: maxs.z },
-            Vec3 { x: maxs.x, y: maxs.y, z: maxs.z },
+            Vec3 {
+                x: mins.x,
+                y: mins.y,
+                z: mins.z,
+            },
+            Vec3 {
+                x: maxs.x,
+                y: mins.y,
+                z: mins.z,
+            },
+            Vec3 {
+                x: mins.x,
+                y: maxs.y,
+                z: mins.z,
+            },
+            Vec3 {
+                x: maxs.x,
+                y: maxs.y,
+                z: mins.z,
+            },
+            Vec3 {
+                x: mins.x,
+                y: mins.y,
+                z: maxs.z,
+            },
+            Vec3 {
+                x: maxs.x,
+                y: mins.y,
+                z: maxs.z,
+            },
+            Vec3 {
+                x: mins.x,
+                y: maxs.y,
+                z: maxs.z,
+            },
+            Vec3 {
+                x: maxs.x,
+                y: maxs.y,
+                z: maxs.z,
+            },
         ];
         self.trace_box_oriented(head_node, start, end, corners)
     }
@@ -662,7 +726,13 @@ impl BspFile {
     /// box corners) into the submodel's local frame, tracing there,
     /// and rotating any hit normal back — fractions are invariant
     /// under the rigid transform.
-    pub fn trace_box_oriented(&self, head_node: i32, start: Vec3, end: Vec3, corners: [Vec3; 8]) -> TraceResult {
+    pub fn trace_box_oriented(
+        &self,
+        head_node: i32,
+        start: Vec3,
+        end: Vec3,
+        corners: [Vec3; 8],
+    ) -> TraceResult {
         let mut extents = [0.0f32; 3];
         for c in &corners {
             extents[0] = extents[0].max(c.x.abs());
@@ -683,7 +753,12 @@ impl BspFile {
         };
         recursive_hull_check(&mut ctx, head_node, 0.0, 1.0, start, end);
         let fraction = if ctx.all_solid { 0.0 } else { ctx.fraction };
-        TraceResult { fraction, end_pos: start.lerp(end, fraction), normal: ctx.normal, start_solid: ctx.start_solid }
+        TraceResult {
+            fraction,
+            end_pos: start.lerp(end, fraction),
+            normal: ctx.normal,
+            start_solid: ctx.start_solid,
+        }
     }
 }
 
@@ -800,7 +875,14 @@ fn clip_box_to_brush(ctx: &mut TraceCtx, brush: &Brush) {
     }
 }
 
-fn recursive_hull_check(ctx: &mut TraceCtx, node_index: i32, p1f: f32, p2f: f32, p1: Vec3, p2: Vec3) {
+fn recursive_hull_check(
+    ctx: &mut TraceCtx,
+    node_index: i32,
+    p1f: f32,
+    p2f: f32,
+    p1: Vec3,
+    p2: Vec3,
+) {
     if ctx.fraction <= p1f {
         return; // already hit something nearer
     }
@@ -815,12 +897,18 @@ fn recursive_hull_check(ctx: &mut TraceCtx, node_index: i32, p1f: f32, p2f: f32,
 
     let (t1, t2, offset) = if plane.plane_type < 3 {
         let axis = plane.plane_type as usize;
-        (p1.get(axis) - plane.dist, p2.get(axis) - plane.dist, ctx.extents[axis])
+        (
+            p1.get(axis) - plane.dist,
+            p2.get(axis) - plane.dist,
+            ctx.extents[axis],
+        )
     } else {
         let n = plane.normal;
         let t1 = p1.dot(n) - plane.dist;
         let t2 = p2.dot(n) - plane.dist;
-        let off = (ctx.extents[0] * n.x).abs() + (ctx.extents[1] * n.y).abs() + (ctx.extents[2] * n.z).abs();
+        let off = (ctx.extents[0] * n.x).abs()
+            + (ctx.extents[1] * n.y).abs()
+            + (ctx.extents[2] * n.z).abs();
         (t1, t2, off)
     };
 
@@ -835,10 +923,18 @@ fn recursive_hull_check(ctx: &mut TraceCtx, node_index: i32, p1f: f32, p2f: f32,
 
     let (side, frac, frac2) = if t1 < t2 {
         let idist = 1.0 / (t1 - t2);
-        (1usize, ((t1 - offset + DIST_EPSILON) * idist).clamp(0.0, 1.0), ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0))
+        (
+            1usize,
+            ((t1 - offset + DIST_EPSILON) * idist).clamp(0.0, 1.0),
+            ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0),
+        )
     } else if t1 > t2 {
         let idist = 1.0 / (t1 - t2);
-        (0usize, ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0), ((t1 - offset - DIST_EPSILON) * idist).clamp(0.0, 1.0))
+        (
+            0usize,
+            ((t1 + offset + DIST_EPSILON) * idist).clamp(0.0, 1.0),
+            ((t1 - offset - DIST_EPSILON) * idist).clamp(0.0, 1.0),
+        )
     } else {
         (0usize, 1.0, 0.0)
     };
@@ -862,9 +958,14 @@ pub enum BspError {
 impl std::fmt::Display for BspError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BspError::Truncated => write!(f, "file is too short to contain a valid header/lump directory"),
+            BspError::Truncated => write!(
+                f,
+                "file is too short to contain a valid header/lump directory"
+            ),
             BspError::BadMagic => write!(f, "not an IBSP file (bad magic)"),
-            BspError::UnsupportedVersion(v) => write!(f, "unsupported IBSP version: {v} (only 38 is known)"),
+            BspError::UnsupportedVersion(v) => {
+                write!(f, "unsupported IBSP version: {v} (only 38 is known)")
+            }
         }
     }
 }
@@ -908,7 +1009,11 @@ fn rf32(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 fn rvec3(b: &[u8], off: usize) -> Vec3 {
-    Vec3 { x: rf32(b, off), y: rf32(b, off + 4), z: rf32(b, off + 8) }
+    Vec3 {
+        x: rf32(b, off),
+        y: rf32(b, off + 4),
+        z: rf32(b, off + 8),
+    }
 }
 
 fn chunks<T>(lump: &[u8], rec_size: usize, read: impl FnMut(&[u8]) -> T) -> Vec<T> {
@@ -1006,7 +1111,9 @@ impl BspFile {
 
         let leaf_faces = chunks(lump(LUMP_LEAFFACES)?, 2, |r| ru16(r, 0));
         let leaf_brushes = chunks(lump(LUMP_LEAFBRUSHES)?, 2, |r| ru16(r, 0));
-        let edges = chunks(lump(LUMP_EDGES)?, 4, |r| Edge { v: [ru16(r, 0), ru16(r, 2)] });
+        let edges = chunks(lump(LUMP_EDGES)?, 4, |r| Edge {
+            v: [ru16(r, 0), ru16(r, 2)],
+        });
         let surf_edges = chunks(lump(LUMP_SURFEDGES)?, 4, |r| ri32(r, 0));
 
         let models = chunks(lump(LUMP_MODELS)?, 48, |r| Model {
@@ -1120,9 +1227,16 @@ pub fn parse_entities(text: &str) -> Vec<HashMap<String, String>> {
 /// its `origin` key is missing, or `origin` doesn't parse as exactly 3
 /// floats.
 pub fn find_entity_origin(entities: &[HashMap<String, String>], classname: &str) -> Option<Vec3> {
-    let origin = entities.iter().find(|e| e.get("classname").map(String::as_str) == Some(classname))?.get("origin")?;
+    let origin = entities
+        .iter()
+        .find(|e| e.get("classname").map(String::as_str) == Some(classname))?
+        .get("origin")?;
     let mut parts = origin.split_whitespace().map(str::parse::<f32>);
-    let (x, y, z) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    let (x, y, z) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
     if parts.next().is_some() {
         return None;
     }

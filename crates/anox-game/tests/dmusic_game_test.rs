@@ -98,7 +98,10 @@ fn synthetic_sgt() -> Vec<u8> {
 
     riff(
         "DMSG",
-        &[chunk("segh", &segh), list("trkl", &[tempo_track, seq_track])],
+        &[
+            chunk("segh", &segh),
+            list("trkl", &[tempo_track, seq_track]),
+        ],
     )
 }
 
@@ -111,14 +114,23 @@ fn native_sgt_loads_plays_with_loop_and_stops() {
     let root = data_dir.to_string_lossy().to_string();
 
     // Native resolver finds it (no MP3 exists in this tree at all).
-    let resolved = resolve_music_segment_native(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt")
-        .expect("native .sgt resolves");
+    let resolved =
+        resolve_music_segment_native(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt")
+            .expect("native .sgt resolves");
     assert!(resolved.native_sgt);
-    assert!(resolved.clip.duration_sec() > 1.9, "rendered length {}", resolved.clip.duration_sec());
+    assert!(
+        resolved.clip.duration_sec() > 1.9,
+        "rendered length {}",
+        resolved.clip.duration_sec()
+    );
     assert_eq!(resolved.loop_start_frame, Some(22050)); // 768 ticks @120bpm = 0.5 s
     assert_eq!(resolved.loop_end_frame, Some(44100)); // 1536 ticks = 1.0 s
-    // Unified resolver picks native first.
-    assert!(resolve_music_segment(&root, None, "SEG Bricks Jazzy 1.0.sgt").unwrap().native_sgt);
+                                                      // Unified resolver picks native first.
+    assert!(
+        resolve_music_segment(&root, None, "SEG Bricks Jazzy 1.0.sgt")
+            .unwrap()
+            .native_sgt
+    );
 
     let bsp = BspFile::parse(&std::fs::read(zordos_fixture()).unwrap()).unwrap();
     let mut doors = parse_doors(&bsp);
@@ -149,7 +161,10 @@ fn native_sgt_loads_plays_with_loop_and_stops() {
 
     assert_eq!(runtime.music_dir.as_deref(), Some("Music/Bricks"));
     assert_eq!(
-        runtime.loaded_music_segment.as_ref().map(|(n, _)| n.as_str()),
+        runtime
+            .loaded_music_segment
+            .as_ref()
+            .map(|(n, _)| n.as_str()),
         Some("SEG Bricks Jazzy 1.0.sgt")
     );
     assert_eq!(
@@ -157,11 +172,18 @@ fn native_sgt_loads_plays_with_loop_and_stops() {
         Some((Some(22050), Some(44100))),
         "native preload must retain the segment loop region"
     );
-    assert_eq!(runtime.playing_music_segment.as_deref(), Some("SEG Bricks Jazzy 1.0.sgt"));
+    assert_eq!(
+        runtime.playing_music_segment.as_deref(),
+        Some("SEG Bricks Jazzy 1.0.sgt")
+    );
     assert_eq!(runtime.ignored_counts.get("playmusicseg"), None);
     assert_eq!(runtime.ignored_counts.get("loadmusicseg"), None);
     let mixer = audio.mixer().lock().unwrap();
-    assert!(mixer.music_duration_sec() > 1.9, "mixer plays the native render, got {}", mixer.music_duration_sec());
+    assert!(
+        mixer.music_duration_sec() > 1.9,
+        "mixer plays the native render, got {}",
+        mixer.music_duration_sec()
+    );
 
     drop(mixer);
     process_ape_effects(
@@ -186,7 +208,12 @@ fn native_resolver_returns_none_without_sgt_file() {
     let data_dir = unique_temp_dir("sgt-absent");
     std::fs::create_dir_all(data_dir.join("MUSIC/Bricks")).unwrap();
     let root = data_dir.to_string_lossy().to_string();
-    assert!(resolve_music_segment_native(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt").is_none());
+    assert!(
+        resolve_music_segment_native(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt")
+            .is_none()
+    );
     // And the unified resolver falls through to the MP3 bridge (also absent here).
-    assert!(resolve_music_segment(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt").is_none());
+    assert!(
+        resolve_music_segment(&root, Some("Music/Bricks"), "SEG Bricks Jazzy 1.0.sgt").is_none()
+    );
 }

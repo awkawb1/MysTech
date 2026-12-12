@@ -138,7 +138,9 @@ impl MonsterSpawn {
                         return None;
                     }
                     match part.rsplit_once(',') {
-                        Some((name, w)) => Some((name.trim(), w.trim().parse::<u32>().unwrap_or(1))),
+                        Some((name, w)) => {
+                            Some((name.trim(), w.trim().parse::<u32>().unwrap_or(1)))
+                        }
                         None => Some((part, 1)),
                     }
                 })
@@ -165,9 +167,11 @@ impl BattleEncounter {
 
     /// Iterates over party starting positions (`message` starting with `"start"`).
     pub fn start_positions(&self) -> impl Iterator<Item = &BattlePosition> {
-        self.positions
-            .iter()
-            .filter(|p| p.message.as_deref().is_some_and(|m| m.to_ascii_lowercase().starts_with("start")))
+        self.positions.iter().filter(|p| {
+            p.message
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("start"))
+        })
     }
 
     /// Iterates over all outgoing tactical neighbors of `uid`.
@@ -294,7 +298,11 @@ fn decode_windows_1252(bytes: &[u8]) -> String {
 
 fn parse_vec3_opt(s: &str) -> [f32; 3] {
     let mut it = s.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
-    [it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0)]
+    [
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+    ]
 }
 
 fn parse_alisttext(line_no: usize, s: &str) -> Result<Vec<AdjacencyEdge>, BattleError> {
@@ -310,46 +318,61 @@ fn parse_alisttext(line_no: usize, s: &str) -> Result<Vec<AdjacencyEdge>, Battle
                 detail: format!("malformed alisttext edge `{seg}`"),
             });
         };
-        let target_uid = uid_s.trim().parse::<u32>().map_err(|_| BattleError::MalformedLine {
-            line: line_no,
-            detail: format!("invalid alisttext uid `{uid_s}`"),
-        })?;
+        let target_uid = uid_s
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| BattleError::MalformedLine {
+                line: line_no,
+                detail: format!("invalid alisttext uid `{uid_s}`"),
+            })?;
         let tag = tag.trim();
         let sequence = if tag.is_empty() || tag.eq_ignore_ascii_case("no") {
             None
         } else {
             Some(tag.to_string())
         };
-        out.push(AdjacencyEdge { target_uid, sequence });
+        out.push(AdjacencyEdge {
+            target_uid,
+            sequence,
+        });
     }
     Ok(out)
 }
 
 fn parse_quoted_kv(line_no: usize, s: &str) -> Result<(String, String), BattleError> {
-    let rest = s.strip_prefix('"').ok_or_else(|| BattleError::MalformedLine {
-        line: line_no,
-        detail: format!("expected quoted key in `{s}`"),
-    })?;
-    let (key, after_key) = rest.split_once('"').ok_or_else(|| BattleError::MalformedLine {
-        line: line_no,
-        detail: format!("unterminated key quote in `{s}`"),
-    })?;
+    let rest = s
+        .strip_prefix('"')
+        .ok_or_else(|| BattleError::MalformedLine {
+            line: line_no,
+            detail: format!("expected quoted key in `{s}`"),
+        })?;
+    let (key, after_key) = rest
+        .split_once('"')
+        .ok_or_else(|| BattleError::MalformedLine {
+            line: line_no,
+            detail: format!("unterminated key quote in `{s}`"),
+        })?;
     let after_key = after_key.trim();
-    let val_rest = after_key.strip_prefix('"').ok_or_else(|| BattleError::MalformedLine {
-        line: line_no,
-        detail: format!("expected quoted value in `{s}`"),
-    })?;
-    let val = val_rest.strip_suffix('"').ok_or_else(|| BattleError::MalformedLine {
-        line: line_no,
-        detail: format!("unterminated value quote in `{s}`"),
-    })?;
+    let val_rest = after_key
+        .strip_prefix('"')
+        .ok_or_else(|| BattleError::MalformedLine {
+            line: line_no,
+            detail: format!("expected quoted value in `{s}`"),
+        })?;
+    let val = val_rest
+        .strip_suffix('"')
+        .ok_or_else(|| BattleError::MalformedLine {
+            line: line_no,
+            detail: format!("unterminated value quote in `{s}`"),
+        })?;
     Ok((key.to_string(), val.to_string()))
 }
 
 impl BattleEncounter {
     /// Parses a `.bed` (or `.bed_old`) battle encounter file from raw bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, BattleError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| BattleError::InvalidUtf8(e.to_string()))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| BattleError::InvalidUtf8(e.to_string()))?;
         Self::parse_str(text)
     }
 
@@ -407,7 +430,11 @@ impl BattleEncounter {
                 let angles = find("angles").map(parse_vec3_opt).unwrap_or([0.0; 3]);
 
                 if classname.eq_ignore_ascii_case("info_battle_manager") {
-                    let f32_field = |k: &str| find(k).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(0.0);
+                    let f32_field = |k: &str| {
+                        find(k)
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                    };
                     manager = Some(BattleManager {
                         uid,
                         origin,
@@ -454,10 +481,16 @@ impl BattleEncounter {
         }
 
         if in_block {
-            return Err(BattleError::UnclosedBlock { line: block_start_line });
+            return Err(BattleError::UnclosedBlock {
+                line: block_start_line,
+            });
         }
 
-        Ok(Self { manager, positions, spawns })
+        Ok(Self {
+            manager,
+            positions,
+            spawns,
+        })
     }
 }
 
@@ -469,7 +502,10 @@ fn strip_ai_comment(line: &str) -> &str {
     while i < bytes.len() {
         if bytes[i] == b'"' {
             in_quotes = !in_quotes;
-        } else if !in_quotes && (bytes[i] == b'#' || (i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/')) {
+        } else if !in_quotes
+            && (bytes[i] == b'#'
+                || (i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/'))
+        {
             return line[..i].trim();
         }
         i += 1;
@@ -525,10 +561,13 @@ fn parse_ai_action(line_no: usize, line: &str) -> Result<AiAction, BattleError> 
         let weight = if prefix.is_empty() {
             None
         } else if let Some(num) = prefix.strip_suffix(':') {
-            let w = num.trim().parse::<u32>().map_err(|_| BattleError::MalformedLine {
-                line: line_no,
-                detail: format!("invalid action weight `{prefix}`"),
-            })?;
+            let w = num
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| BattleError::MalformedLine {
+                    line: line_no,
+                    detail: format!("invalid action weight `{prefix}`"),
+                })?;
             Some(w)
         } else {
             return Err(BattleError::MalformedLine {
@@ -559,7 +598,11 @@ fn parse_ai_action(line_no: usize, line: &str) -> Result<AiAction, BattleError> 
         });
     }
     let verb = tokens.remove(0);
-    Ok(AiAction { weight, verb, args: tokens })
+    Ok(AiAction {
+        weight,
+        verb,
+        args: tokens,
+    })
 }
 
 fn parse_condition_header(header: &str) -> (Vec<String>, bool) {
@@ -623,7 +666,11 @@ fn parse_ai_rule(lines: &[(usize, String)], pos: &mut usize) -> Result<AiRule, B
         let (line_no, text) = &lines[*pos];
         if text == "}" {
             *pos += 1;
-            return Ok(AiRule { conditions, is_default, body });
+            return Ok(AiRule {
+                conditions,
+                is_default,
+                body,
+            });
         }
         // Look ahead: if the next line is `{`, this line starts a nested sub-rule!
         if *pos + 1 < lines.len() && lines[*pos + 1].1 == "{" {

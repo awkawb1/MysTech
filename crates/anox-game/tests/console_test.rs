@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
-    classify_ape_effects, console_fov_deg, console_mouse_sens, console_noclip, console_slot_save_path,
-    console_walk_speed, parse_doors, process_ape_effects, resolve_bind_command, ApeEffectRuntime,
-    ApeEngineAction, PartyInventory, DEFAULT_MOUSE_SENS,
+    classify_ape_effects, console_fov_deg, console_mouse_sens, console_noclip,
+    console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
+    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory, DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
 
@@ -93,17 +93,33 @@ fn classify_covers_bind_gamevar_invoke_and_cvar_verbs() {
         ApeEffect::Console("a3_playambient automap_x".to_string()),
         ApeEffect::Console("nosuchverb_xyz 1".to_string()),
     ]);
-    assert!(matches!(&actions[0], ApeEngineAction::Bind { key, command } if key == "ESCAPE" && command == "invoke 83:1005"), "{actions:?}");
-    assert!(matches!(&actions[1], ApeEngineAction::SetGameVar { name, value } if name == "CURRENT_PLANET" && value == "1"));
+    assert!(
+        matches!(&actions[0], ApeEngineAction::Bind { key, command } if key == "ESCAPE" && command == "invoke 83:1005"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[1], ApeEngineAction::SetGameVar { name, value } if name == "CURRENT_PLANET" && value == "1")
+    );
     assert!(matches!(&actions[2], ApeEngineAction::Invoke { flow } if flow == "83:1005"));
-    assert!(matches!(&actions[3], ApeEngineAction::SetConsoleVar { name, value } if name == "fov" && value == "90"));
+    assert!(
+        matches!(&actions[3], ApeEngineAction::SetConsoleVar { name, value } if name == "fov" && value == "90")
+    );
     assert!(matches!(&actions[4], ApeEngineAction::SetConsoleVar { name, .. } if name == "gl_fog"));
-    assert!(matches!(&actions[5], ApeEngineAction::PlayCine { script } if script == "grumpos_scene4"));
-    assert!(matches!(&actions[6], ApeEngineAction::PlayAmbient { script } if script == "automap_x"));
+    assert!(
+        matches!(&actions[5], ApeEngineAction::PlayCine { script } if script == "grumpos_scene4")
+    );
+    assert!(
+        matches!(&actions[6], ApeEngineAction::PlayAmbient { script } if script == "automap_x")
+    );
     assert!(matches!(&actions[7], ApeEngineAction::Ignored { verb } if verb == "nosuchverb_xyz"));
     // Aliases from the retail ±cmd pattern.
-    let alias = classify_ape_effects(&[ApeEffect::Console("alias +rage \"gamevar @ControlRage 1\"".to_string())]);
-    assert!(matches!(&alias[0], ApeEngineAction::Alias { name, body } if name == "+rage" && body == "gamevar @ControlRage 1"), "{alias:?}");
+    let alias = classify_ape_effects(&[ApeEffect::Console(
+        "alias +rage \"gamevar @ControlRage 1\"".to_string(),
+    )]);
+    assert!(
+        matches!(&alias[0], ApeEngineAction::Alias { name, body } if name == "+rage" && body == "gamevar @ControlRage 1"),
+        "{alias:?}"
+    );
 }
 
 #[test]
@@ -114,14 +130,29 @@ fn bind_stack_alias_and_dispatch_execute() {
     h.console("alias +rage \"gamevar @ControlRage 1\"");
     h.console("alias -rage \"gamevar @ControlRage 0\"");
     h.console("bind mouse1 +rage");
-    assert_eq!(h.runtime.key_binds.get("escape").map(|s| s.as_str()), Some("invoke 83:1005"));
-    assert_eq!(h.runtime.key_binds.get("i").map(|s| s.as_str()), Some("invoke 666:48"));
+    assert_eq!(
+        h.runtime.key_binds.get("escape").map(|s| s.as_str()),
+        Some("invoke 83:1005")
+    );
+    assert_eq!(
+        h.runtime.key_binds.get("i").map(|s| s.as_str()),
+        Some("invoke 666:48")
+    );
 
     // Press expands the +rage alias; release expands -rage.
-    assert_eq!(resolve_bind_command(&h.runtime, "mouse1", true).as_deref(), Some("gamevar @ControlRage 1"));
-    assert_eq!(resolve_bind_command(&h.runtime, "mouse1", false).as_deref(), Some("gamevar @ControlRage 0"));
+    assert_eq!(
+        resolve_bind_command(&h.runtime, "mouse1", true).as_deref(),
+        Some("gamevar @ControlRage 1")
+    );
+    assert_eq!(
+        resolve_bind_command(&h.runtime, "mouse1", false).as_deref(),
+        Some("gamevar @ControlRage 0")
+    );
     // Plain binds fire on press only.
-    assert_eq!(resolve_bind_command(&h.runtime, "escape", true).as_deref(), Some("invoke 83:1005"));
+    assert_eq!(
+        resolve_bind_command(&h.runtime, "escape", true).as_deref(),
+        Some("invoke 83:1005")
+    );
     assert_eq!(resolve_bind_command(&h.runtime, "escape", false), None);
     assert_eq!(resolve_bind_command(&h.runtime, "f9", true), None);
 
@@ -130,7 +161,10 @@ fn bind_stack_alias_and_dispatch_execute() {
     h.console("unbind i");
     assert!(!h.runtime.key_binds.contains_key("i"));
     h.console("popbind");
-    assert_eq!(h.runtime.key_binds.get("i").map(|s| s.as_str()), Some("invoke 666:48"));
+    assert_eq!(
+        h.runtime.key_binds.get("i").map(|s| s.as_str()),
+        Some("invoke 666:48")
+    );
 
     // unbindall clears binds but not aliases.
     h.console("unbindall");
@@ -178,7 +212,10 @@ fn cvar_helpers_read_stored_values() {
     assert_eq!(console_fov_deg(&h.runtime), 75.0);
     assert_eq!(console_walk_speed(&h.runtime), anox_game::WALK_SPEED);
     assert!(!console_noclip(&h.runtime));
-    assert_eq!(console_mouse_sens(&h.runtime), (DEFAULT_MOUSE_SENS, DEFAULT_MOUSE_SENS));
+    assert_eq!(
+        console_mouse_sens(&h.runtime),
+        (DEFAULT_MOUSE_SENS, DEFAULT_MOUSE_SENS)
+    );
 
     h.console("cl_forwardspeed 80; cl_sidespeed 80; noclip on; fov 150");
     assert_eq!(console_walk_speed(&h.runtime), 80.0);
@@ -187,20 +224,35 @@ fn cvar_helpers_read_stored_values() {
 
     h.console("sensitivity 6");
     let (yaw, pitch) = console_mouse_sens(&h.runtime);
-    assert!((yaw - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9, "sensitivity 6 doubles: {yaw}");
+    assert!(
+        (yaw - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9,
+        "sensitivity 6 doubles: {yaw}"
+    );
     assert!((pitch - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9);
 
     h.console("m_yaw 0.022");
     let (yaw, pitch) = console_mouse_sens(&h.runtime);
-    assert!((yaw - 0.022).abs() < 1e-9, "m_yaw overrides yaw axis: {yaw}");
-    assert!((pitch - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9, "pitch keeps sensitivity scale: {pitch}");
+    assert!(
+        (yaw - 0.022).abs() < 1e-9,
+        "m_yaw overrides yaw axis: {yaw}"
+    );
+    assert!(
+        (pitch - DEFAULT_MOUSE_SENS * 2.0).abs() < 1e-9,
+        "pitch keeps sensitivity scale: {pitch}"
+    );
 
     // Stored-only cvars round-trip verbatim (gl_fog args preserved).
     h.console("gl_fog .0001 .3 1 .3");
-    assert_eq!(h.runtime.console_vars.get("gl_fog").map(|s| s.as_str()), Some(".0001 .3 1 .3"));
+    assert_eq!(
+        h.runtime.console_vars.get("gl_fog").map(|s| s.as_str()),
+        Some(".0001 .3 1 .3")
+    );
 
     // Slot paths are sanitized single filenames.
     assert_eq!(console_slot_save_path("8888"), "savegame-8888.txt");
-    assert_eq!(console_slot_save_path("../evil/x"), "savegame-___evil_x.txt");
+    assert_eq!(
+        console_slot_save_path("../evil/x"),
+        "savegame-___evil_x.txt"
+    );
     assert_eq!(console_slot_save_path(""), "savegame.txt");
 }

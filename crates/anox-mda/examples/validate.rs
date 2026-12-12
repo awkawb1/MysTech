@@ -9,7 +9,9 @@ use anox_adat::AdatArchive;
 use anox_mda::MdaFile;
 
 fn main() {
-    let path = env::args().nth(1).expect("usage: validate <path-to-MODELS.dat>");
+    let path = env::args()
+        .nth(1)
+        .expect("usage: validate <path-to-MODELS.dat>");
     let mut archive = AdatArchive::open(&path).expect("open MODELS.dat");
 
     let names: Vec<String> = archive
@@ -89,5 +91,8 @@ fn main() {
         names.len()
     );
     assert_eq!(failed, 0, "every real retail .mda should parse cleanly");
-    assert_eq!(payload_failed, 0, "every production $ANIP/$BONE/$MRPH blob should decode cleanly");
+    assert_eq!(
+        payload_failed, 0,
+        "every production $ANIP/$BONE/$MRPH blob should decode cleanly"
+    );
 }

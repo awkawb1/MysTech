@@ -32,7 +32,10 @@ fn main() {
     let names: Vec<String> = archive
         .entries()
         .iter()
-        .filter(|e| e.name.to_ascii_lowercase().ends_with(".apd") || e.name.eq_ignore_ascii_case("lee\\untitled1"))
+        .filter(|e| {
+            e.name.to_ascii_lowercase().ends_with(".apd")
+                || e.name.eq_ignore_ascii_case("lee\\untitled1")
+        })
         .map(|e| e.name.clone())
         .collect();
 
@@ -70,9 +73,15 @@ fn main() {
                 // Exercise deterministic particle simulation on every file.
                 let particles = apd.sample_particles([0.0, 0.0, 0.0], 0.5, 42);
                 for p in &particles {
-                    assert!(p.position.iter().all(|c| c.is_finite()), "{name}: non-finite pos");
+                    assert!(
+                        p.position.iter().all(|c| c.is_finite()),
+                        "{name}: non-finite pos"
+                    );
                     assert!(p.radius.is_finite() && p.radius > 0.0, "{name}: bad radius");
-                    assert!(p.color.iter().all(|c| c.is_finite()), "{name}: non-finite color");
+                    assert!(
+                        p.color.iter().all(|c| c.is_finite()),
+                        "{name}: non-finite color"
+                    );
                 }
                 total_sim_particles += particles.len();
             }

@@ -77,10 +77,16 @@ block:Main:00000000
 
     // Check command splitting preserves colons inside command args and skips `# none`.
     let cmds0: Vec<&str> = g0.cmd.nodes[0].data.commands().collect();
-    assert_eq!(cmds0, vec!["newent=ob_bird_small", "floor=0", "lighting=0=.5=1=.3"]);
+    assert_eq!(
+        cmds0,
+        vec!["newent=ob_bird_small", "floor=0", "lighting=0=.5=1=.3"]
+    );
     let cmds1: Vec<&str> = g0.cmd.nodes[1].data.commands().collect();
     assert!(cmds1.is_empty(), "comment command should be skipped");
-    let global_cmds: Vec<&str> = block.global_cmd().unwrap().nodes[0].data.commands().collect();
+    let global_cmds: Vec<&str> = block.global_cmd().unwrap().nodes[0]
+        .data
+        .commands()
+        .collect();
     assert_eq!(global_cmds, vec!["sequence=5001:1", "soundonce=test.wav"]);
 
     // Hermite spline checks:
@@ -148,7 +154,10 @@ fn optional_retail_fixtures_parse_cleanly() {
     if let Some(bytes) = fixture("ambi_onegate.s") {
         let script = CineScript::parse(&bytes).expect("parse ambi_onegate.s");
         assert!(script.interrupt, "ambi_onegate.s should be interruptible");
-        assert_eq!(script.primary_block().unwrap().fov().unwrap().kind, PathKind::Fov);
+        assert_eq!(
+            script.primary_block().unwrap().fov().unwrap().kind,
+            PathKind::Fov
+        );
     }
 
     if let Some(bytes) = fixture("intro_battle1.s") {

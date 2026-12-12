@@ -44,14 +44,15 @@ use anox_gfx::FontGrid;
 use anox_md2::Md2Model;
 use anox_mda::MdaFile;
 use anox_render::{
-    bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh, build_mesh,
-    build_model_mesh, build_model_meshes, build_model_meshes_with_mda_morphs, build_particle_batches,
-    build_text_quads, build_textured_mesh, camera_view_proj, decode_pcx_texture, decode_texture, entity_transform,
-    find_vantage, load_ctc_skins, load_map_entities, load_md2_skin, load_md2_skins, load_mda_skins,
-    load_skybox_for_bsp, load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
-    render_headless_models_with_sky, render_headless_models_with_sky_doors_particles_and_ui, render_headless_scene,
-    render_headless_textured, tag_attach_mat4, DrawGroup, LoadedTexture, ModelMesh, SceneModel, TexturedMesh, UiBatch,
-    UiQuad,
+    bounding_box, build_ctc_meshes_animated, build_ctc_meshes_at_frame, build_ctc_textured_mesh,
+    build_mesh, build_model_mesh, build_model_meshes, build_model_meshes_with_mda_morphs,
+    build_particle_batches, build_text_quads, build_textured_mesh, camera_view_proj,
+    decode_pcx_texture, decode_texture, entity_transform, find_vantage, load_ctc_skins,
+    load_map_entities, load_md2_skin, load_md2_skins, load_mda_skins, load_skybox_for_bsp,
+    load_textures_for_bsp, model_parts_bounds, place_on_floor, render_headless,
+    render_headless_models_with_sky, render_headless_models_with_sky_doors_particles_and_ui,
+    render_headless_scene, render_headless_textured, tag_attach_mat4, DrawGroup, LoadedTexture,
+    ModelMesh, SceneModel, TexturedMesh, UiBatch, UiQuad,
 };
 use glam::{Mat4, Vec3};
 
@@ -75,14 +76,26 @@ fn ctc_parts_for(
         return build_ctc_meshes_at_frame(model, frame_index);
     };
     let seqs = model.animations();
-    let seq = seqs.iter().find(|s| s.name.eq_ignore_ascii_case(anim_name)).unwrap_or_else(|| {
-        panic!("--anim {anim_name:?} not found; available: {:?}", seqs.iter().map(|s| &s.name).collect::<Vec<_>>())
-    });
+    let seq = seqs
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(anim_name))
+        .unwrap_or_else(|| {
+            panic!(
+                "--anim {anim_name:?} not found; available: {:?}",
+                seqs.iter().map(|s| &s.name).collect::<Vec<_>>()
+            )
+        });
     let morphs = model.morph_targets();
     let morph = morph_name.map(|name| {
-        morphs.iter().find(|m| m.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
-            panic!("--morph {name:?} not found; available: {:?}", morphs.iter().map(|m| &m.name).collect::<Vec<_>>())
-        })
+        morphs
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| {
+                panic!(
+                    "--morph {name:?} not found; available: {:?}",
+                    morphs.iter().map(|m| &m.name).collect::<Vec<_>>()
+                )
+            })
     });
     build_ctc_meshes_animated(model, seq, anim_t, morph.map(|m| (m, morph_weight)))
 }
@@ -90,7 +103,11 @@ fn ctc_parts_for(
 fn parse_csv_vec3(s: &str) -> Vec3 {
     let parts: Vec<f32> = s
         .split(',')
-        .map(|p| p.trim().parse::<f32>().unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}")))
+        .map(|p| {
+            p.trim()
+                .parse::<f32>()
+                .unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}"))
+        })
         .collect();
     assert_eq!(parts.len(), 3, "expected x,y,z in {s:?}");
     Vec3::new(parts[0], parts[1], parts[2])
@@ -101,13 +118,28 @@ fn parse_place_spec(s: &str) -> (String, Vec3, f32, Option<String>, Option<usize
         .rsplit_once('@')
         .unwrap_or_else(|| panic!("--place expects <model@x,y,z,yaw[,morph[,frame]]>, got {s:?}"));
     let raw: Vec<&str> = coords.split(',').map(str::trim).collect();
-    assert!(raw.len() >= 3 && raw.len() <= 6, "expected x,y,z[,yaw[,morph[,frame]]] in {s:?}");
-    let x: f32 = raw[0].parse().unwrap_or_else(|e| panic!("invalid x in {s:?}: {e}"));
-    let y: f32 = raw[1].parse().unwrap_or_else(|e| panic!("invalid y in {s:?}: {e}"));
-    let z: f32 = raw[2].parse().unwrap_or_else(|e| panic!("invalid z in {s:?}: {e}"));
+    assert!(
+        raw.len() >= 3 && raw.len() <= 6,
+        "expected x,y,z[,yaw[,morph[,frame]]] in {s:?}"
+    );
+    let x: f32 = raw[0]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid x in {s:?}: {e}"));
+    let y: f32 = raw[1]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid y in {s:?}: {e}"));
+    let z: f32 = raw[2]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid z in {s:?}: {e}"));
     let yaw: f32 = raw.get(3).map(|v| v.parse().unwrap_or(0.0)).unwrap_or(0.0);
-    let morph = raw.get(4).filter(|v| !v.is_empty()).map(|v| (*v).to_string());
-    let frame = raw.get(5).filter(|v| !v.is_empty()).map(|v| v.parse().unwrap_or(0));
+    let morph = raw
+        .get(4)
+        .filter(|v| !v.is_empty())
+        .map(|v| (*v).to_string());
+    let frame = raw
+        .get(5)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.parse().unwrap_or(0));
     (model.to_string(), Vec3::new(x, y, z), yaw, morph, frame)
 }
 
@@ -208,13 +240,24 @@ fn load_mda_parts(
 }
 
 fn parse_attach_spec(s: &str) -> (String, usize, String, String) {
-    let (child, rest) = s
-        .rsplit_once('@')
-        .unwrap_or_else(|| panic!("--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}"));
+    let (child, rest) = s.rsplit_once('@').unwrap_or_else(|| {
+        panic!("--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}")
+    });
     let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
-    assert_eq!(parts.len(), 3, "--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}");
-    let parent_idx: usize = parts[0].parse().unwrap_or_else(|e| panic!("invalid parent_idx in {s:?}: {e}"));
-    (child.to_string(), parent_idx, parts[1].to_string(), parts[2].to_string())
+    assert_eq!(
+        parts.len(),
+        3,
+        "--attach expects <child.md2>@<parent_idx>:<parent_tag>:<child_tag>, got {s:?}"
+    );
+    let parent_idx: usize = parts[0]
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid parent_idx in {s:?}: {e}"));
+    (
+        child.to_string(),
+        parent_idx,
+        parts[1].to_string(),
+        parts[2].to_string(),
+    )
 }
 
 fn parse_particle_spec(s: &str) -> (String, Vec3, f32) {
@@ -223,11 +266,22 @@ fn parse_particle_spec(s: &str) -> (String, Vec3, f32) {
         .unwrap_or_else(|| panic!("--particle expects <apd@x,y,z[,time_sec]>, got {s:?}"));
     let parts: Vec<f32> = coords
         .split(',')
-        .map(|p| p.trim().parse::<f32>().unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}")))
+        .map(|p| {
+            p.trim()
+                .parse::<f32>()
+                .unwrap_or_else(|e| panic!("invalid float {p:?} in {s:?}: {e}"))
+        })
         .collect();
-    assert!(parts.len() == 3 || parts.len() == 4, "expected x,y,z[,time_sec] in {s:?}");
+    assert!(
+        parts.len() == 3 || parts.len() == 4,
+        "expected x,y,z[,time_sec] in {s:?}"
+    );
     let time_sec = parts.get(3).copied().unwrap_or(0.5);
-    (apd.to_string(), Vec3::new(parts[0], parts[1], parts[2]), time_sec)
+    (
+        apd.to_string(),
+        Vec3::new(parts[0], parts[1], parts[2]),
+        time_sec,
+    )
 }
 
 fn default_bsp_path() -> PathBuf {
@@ -273,18 +327,44 @@ fn main() {
             "--populate" => populate = true,
             "--closeup" => closeup = true,
             "--model-only" => model_only = true,
-            "--frame" => frame_index = args.next().expect("--frame needs a number").parse().expect("valid usize for --frame"),
+            "--frame" => {
+                frame_index = args
+                    .next()
+                    .expect("--frame needs a number")
+                    .parse()
+                    .expect("valid usize for --frame")
+            }
             "--eye" => custom_eye = Some(parse_csv_vec3(&args.next().expect("--eye needs x,y,z"))),
-            "--look-at" => custom_look_at = Some(parse_csv_vec3(&args.next().expect("--look-at needs x,y,z"))),
-            "--place" => placements.push(parse_place_spec(&args.next().expect("--place needs model@x,y,z[,yaw]"))),
-            "--attach" => attach_specs.push(parse_attach_spec(&args.next().expect("--attach needs child@parent_idx:parent_tag:child_tag"))),
-            "--particle" => particle_specs.push(parse_particle_spec(&args.next().expect("--particle needs apd@x,y,z[,t]"))),
+            "--look-at" => {
+                custom_look_at = Some(parse_csv_vec3(&args.next().expect("--look-at needs x,y,z")))
+            }
+            "--place" => placements.push(parse_place_spec(
+                &args.next().expect("--place needs model@x,y,z[,yaw]"),
+            )),
+            "--attach" => attach_specs.push(parse_attach_spec(
+                &args
+                    .next()
+                    .expect("--attach needs child@parent_idx:parent_tag:child_tag"),
+            )),
+            "--particle" => particle_specs.push(parse_particle_spec(
+                &args.next().expect("--particle needs apd@x,y,z[,t]"),
+            )),
             "--hud-demo" => hud_demo = true,
             "--anim" => anim_name = Some(args.next().expect("--anim needs a sequence name")),
-            "--anim-t" => anim_t = args.next().expect("--anim-t needs a float").parse().expect("valid f32 for --anim-t"),
+            "--anim-t" => {
+                anim_t = args
+                    .next()
+                    .expect("--anim-t needs a float")
+                    .parse()
+                    .expect("valid f32 for --anim-t")
+            }
             "--morph" => morph_name = Some(args.next().expect("--morph needs a morph target name")),
             "--morph-weight" => {
-                morph_weight = args.next().expect("--morph-weight needs a float").parse().expect("valid f32 for --morph-weight")
+                morph_weight = args
+                    .next()
+                    .expect("--morph-weight needs a float")
+                    .parse()
+                    .expect("valid f32 for --morph-weight")
             }
             other => panic!("unknown argument: {other}"),
         }
@@ -300,13 +380,15 @@ fn main() {
         // sometimes in tight nooks with nearby map geometry occluding
         // most viewing angles).
         let data_dir = data_dir.expect("--model-only requires --data-dir (to load MODELS.dat)");
-        let mut models_archive =
-            AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-        let model_bytes =
-            models_archive.extract(&model_name).unwrap_or_else(|e| panic!("extracting {model_name} from MODELS.dat: {e}"));
+        let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+            .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+        let model_bytes = models_archive
+            .extract(&model_name)
+            .unwrap_or_else(|e| panic!("extracting {model_name} from MODELS.dat: {e}"));
 
         let (mesh, textures) = if model_name.to_lowercase().ends_with(".ctc") {
-            let model = CtcModel::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
+            let model = CtcModel::parse(&model_bytes)
+                .unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
             let skins = load_ctc_skins(&model_name, &model, &mut models_archive);
             println!(
                 "loaded CTC model {model_name}: {} verts, {} tris, {} skins ({} decoded), {} skeleton bones, {} keyframes",
@@ -320,7 +402,14 @@ fn main() {
             if frame_index == 0 && anim_name.is_none() {
                 build_ctc_textured_mesh(&model, &skins)
             } else {
-                let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
+                let parts = ctc_parts_for(
+                    &model,
+                    frame_index,
+                    anim_name.as_deref(),
+                    anim_t,
+                    morph_name.as_deref(),
+                    morph_weight,
+                );
                 let mut vertices = Vec::new();
                 let mut indices = Vec::new();
                 let mut groups = Vec::new();
@@ -338,9 +427,25 @@ fn main() {
                     } else {
                         None
                     };
-                    groups.push(DrawGroup { texture, alpha: 1.0, index_start, index_count });
+                    groups.push(DrawGroup {
+                        texture,
+                        alpha: 1.0,
+                        index_start,
+                        index_count,
+                    });
                 }
-                (TexturedMesh { vertices, indices, groups, lightmap: LoadedTexture::white_1x1(), face_ranges: Vec::new(), doors: Vec::new(), trains: Vec::new() }, tex_map)
+                (
+                    TexturedMesh {
+                        vertices,
+                        indices,
+                        groups,
+                        lightmap: LoadedTexture::white_1x1(),
+                        face_ranges: Vec::new(),
+                        doors: Vec::new(),
+                        trains: Vec::new(),
+                    },
+                    tex_map,
+                )
             }
         } else if model_name.to_lowercase().ends_with(".mda") {
             let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).ok();
@@ -366,7 +471,12 @@ fn main() {
                 let index_count = indices.len() as u32 - index_start;
                 let key = format!("skin_{si}");
                 textures.insert(key.clone(), skin);
-                groups.push(DrawGroup { texture: Some(key), alpha: 1.0, index_start, index_count });
+                groups.push(DrawGroup {
+                    texture: Some(key),
+                    alpha: 1.0,
+                    index_start,
+                    index_count,
+                });
             }
             (
                 TexturedMesh {
@@ -381,9 +491,13 @@ fn main() {
                 textures,
             )
         } else {
-            let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
+            let model = Md2Model::parse(&model_bytes)
+                .unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
             let skins = load_md2_skins(&model_name, &model, &mut models_archive);
-            let parts = build_model_meshes(&model, frame_index.min(model.frames.len().saturating_sub(1)));
+            let parts = build_model_meshes(
+                &model,
+                frame_index.min(model.frames.len().saturating_sub(1)),
+            );
             let mut vertices = Vec::new();
             let mut indices = Vec::new();
             let mut groups = Vec::new();
@@ -395,9 +509,17 @@ fn main() {
                 indices.extend(part.indices.into_iter().map(|i| base_v + i));
                 let index_count = indices.len() as u32 - index_start;
                 let key = format!("skin_{skin_idx}");
-                let tex = skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1);
+                let tex = skins
+                    .get(&skin_idx)
+                    .cloned()
+                    .unwrap_or_else(LoadedTexture::white_1x1);
                 textures.insert(key.clone(), tex);
-                groups.push(DrawGroup { texture: Some(key), alpha: 1.0, index_start, index_count });
+                groups.push(DrawGroup {
+                    texture: Some(key),
+                    alpha: 1.0,
+                    index_start,
+                    index_count,
+                });
             }
             (
                 TexturedMesh {
@@ -431,7 +553,12 @@ fn main() {
         let view_proj = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
             let size = (max - min).length().max(1.0);
             let view = Mat4::look_at_rh(eye, target, Vec3::Z);
-            let proj = Mat4::perspective_rh(45f32.to_radians(), WIDTH as f32 / HEIGHT as f32, (size * 0.01).max(0.1), size * 10.0);
+            let proj = Mat4::perspective_rh(
+                45f32.to_radians(),
+                WIDTH as f32 / HEIGHT as f32,
+                (size * 0.01).max(0.1),
+                size * 10.0,
+            );
             println!("custom camera eye {eye:?} looking at {target:?}");
             proj * view
         } else {
@@ -440,19 +567,26 @@ fn main() {
 
         render_headless_textured(&mesh, &textures, view_proj, WIDTH, HEIGHT)
     } else if let Some(data_dir) = data_dir {
-        let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat")).unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
-        let raw = maps.extract(&map_name).unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
+        let mut maps = AdatArchive::open(format!("{data_dir}/MAPS.dat"))
+            .unwrap_or_else(|e| panic!("opening MAPS.dat: {e}"));
+        let raw = maps
+            .extract(&map_name)
+            .unwrap_or_else(|e| panic!("extracting {map_name} from MAPS.dat: {e}"));
         let bsp = BspFile::parse(&raw).unwrap_or_else(|e| panic!("parsing {map_name}: {e}"));
 
-        let mut textures_archive =
-            AdatArchive::open(format!("{data_dir}/TEXTURES.dat")).unwrap_or_else(|e| panic!("opening TEXTURES.dat: {e}"));
+        let mut textures_archive = AdatArchive::open(format!("{data_dir}/TEXTURES.dat"))
+            .unwrap_or_else(|e| panic!("opening TEXTURES.dat: {e}"));
         let textures = load_textures_for_bsp(&bsp, &mut textures_archive);
-        println!("loaded {} textures ({} unique names referenced)", textures.len(), {
-            let mut names: Vec<_> = bsp.texinfo.iter().map(|t| t.texture.as_str()).collect();
-            names.sort_unstable();
-            names.dedup();
-            names.len()
-        });
+        println!(
+            "loaded {} textures ({} unique names referenced)",
+            textures.len(),
+            {
+                let mut names: Vec<_> = bsp.texinfo.iter().map(|t| t.texture.as_str()).collect();
+                names.sort_unstable();
+                names.dedup();
+                names.len()
+            }
+        );
 
         let mesh = build_textured_mesh(&bsp, &textures);
         println!(
@@ -477,22 +611,39 @@ fn main() {
             let size = (max - min).length().max(1.0);
             center + Vec3::new(1.0, 1.0, 0.6).normalize() * size * 1.5
         };
-        let (view_proj, base_eye) = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
+        let (view_proj, base_eye) = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at)
+        {
             let view = Mat4::look_at_rh(eye, target, Vec3::Z);
-            let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
+            let proj = Mat4::perspective_rh(
+                70f32.to_radians(),
+                WIDTH as f32 / HEIGHT as f32,
+                1.0,
+                4000.0,
+            );
             println!("custom camera eye {eye:?} looking at {target:?}");
             (proj * view, eye)
         } else {
-            (camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32), default_eye)
+            (
+                camera_view_proj(min, max, WIDTH as f32 / HEIGHT as f32),
+                default_eye,
+            )
         };
 
         if populate {
-            let mut models_archive =
-                AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-            let entity_raw = models_archive.extract("entity.dat").unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
-            let table = EntityTable::parse(&entity_raw).unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
-            let mut scene_models = load_map_entities(&bsp, &table, &mut models_archive, &mut textures_archive);
-            println!("populated {} entity models from entity.dat ({} defs)", scene_models.len(), table.len());
+            let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+                .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+            let entity_raw = models_archive
+                .extract("entity.dat")
+                .unwrap_or_else(|e| panic!("extracting entity.dat: {e}"));
+            let table = EntityTable::parse(&entity_raw)
+                .unwrap_or_else(|e| panic!("parsing entity.dat: {e}"));
+            let mut scene_models =
+                load_map_entities(&bsp, &table, &mut models_archive, &mut textures_archive);
+            println!(
+                "populated {} entity models from entity.dat ({} defs)",
+                scene_models.len(),
+                table.len()
+            );
 
             // Track placed MD2/MDA models by placement index so `--attach` can glue weapons/props onto tags.
             let mut placed_md2s: Vec<Option<(Md2Model, usize, Mat4)>> = Vec::new();
@@ -516,7 +667,11 @@ fn main() {
                             min_z = min_z.min(v.position[2]);
                         }
                     }
-                    let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
+                    let xform = entity_transform(
+                        *pm_pos - Vec3::new(0.0, 0.0, min_z),
+                        Vec3::new(0.0, *pm_yaw, 0.0),
+                        Vec3::ONE,
+                    );
                     for (part_mesh, skin) in parts {
                         scene_models.push(SceneModel {
                             mesh: part_mesh,
@@ -534,15 +689,30 @@ fn main() {
                     .extract(pm_name)
                     .unwrap_or_else(|e| panic!("extracting placed {pm_name}: {e}"));
                 if pm_name.to_lowercase().ends_with(".ctc") {
-                    let model = CtcModel::parse(&bytes).unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
+                    let model = CtcModel::parse(&bytes)
+                        .unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
                     let skins = load_ctc_skins(pm_name, &model, &mut models_archive);
-                    let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
+                    let parts = ctc_parts_for(
+                        &model,
+                        frame_index,
+                        anim_name.as_deref(),
+                        anim_t,
+                        morph_name.as_deref(),
+                        morph_weight,
+                    );
                     let (pmin, _) = model_parts_bounds(&parts);
-                    let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, pmin.z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
+                    let xform = entity_transform(
+                        *pm_pos - Vec3::new(0.0, 0.0, pmin.z),
+                        Vec3::new(0.0, *pm_yaw, 0.0),
+                        Vec3::ONE,
+                    );
                     for (skin_idx, part_mesh) in parts {
                         scene_models.push(SceneModel {
                             mesh: part_mesh,
-                            texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                            texture: skins
+                                .get(&skin_idx)
+                                .cloned()
+                                .unwrap_or_else(LoadedTexture::white_1x1),
                             transform: xform,
                             tint: [1.0, 1.0, 1.0, 1.0],
                             light_bias: [0.0; 3],
@@ -550,9 +720,12 @@ fn main() {
                     }
                     placed_md2s.push(None);
                 } else {
-                    let model = Md2Model::parse(&bytes).unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
+                    let model = Md2Model::parse(&bytes)
+                        .unwrap_or_else(|e| panic!("parsing {pm_name}: {e}"));
                     let skins = load_md2_skins(pm_name, &model, &mut models_archive);
-                    let eff_frame = pm_frame.unwrap_or(frame_index).min(model.frames.len().saturating_sub(1));
+                    let eff_frame = pm_frame
+                        .unwrap_or(frame_index)
+                        .min(model.frames.len().saturating_sub(1));
                     let parts = build_model_meshes(&model, eff_frame);
                     let mut min_z = f32::MAX;
                     for (_, part_mesh) in &parts {
@@ -560,11 +733,18 @@ fn main() {
                             min_z = min_z.min(v.position[2]);
                         }
                     }
-                    let xform = entity_transform(*pm_pos - Vec3::new(0.0, 0.0, min_z), Vec3::new(0.0, *pm_yaw, 0.0), Vec3::ONE);
+                    let xform = entity_transform(
+                        *pm_pos - Vec3::new(0.0, 0.0, min_z),
+                        Vec3::new(0.0, *pm_yaw, 0.0),
+                        Vec3::ONE,
+                    );
                     for (skin_idx, part_mesh) in parts {
                         scene_models.push(SceneModel {
                             mesh: part_mesh,
-                            texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                            texture: skins
+                                .get(&skin_idx)
+                                .cloned()
+                                .unwrap_or_else(LoadedTexture::white_1x1),
                             transform: xform,
                             tint: [1.0, 1.0, 1.0, 1.0],
                             light_bias: [0.22, 0.22, 0.22],
@@ -579,11 +759,14 @@ fn main() {
                 let (parent_md2, parent_frame, parent_xform) = placed_md2s
                     .get(*parent_idx)
                     .and_then(|o| o.as_ref())
-                    .unwrap_or_else(|| panic!("--attach parent_idx {parent_idx} is not a placed .md2/.mda model"));
+                    .unwrap_or_else(|| {
+                        panic!("--attach parent_idx {parent_idx} is not a placed .md2/.mda model")
+                    });
                 let child_bytes = models_archive
                     .extract(child_name)
                     .unwrap_or_else(|e| panic!("extracting attached {child_name}: {e}"));
-                let child_md2 = Md2Model::parse(&child_bytes).unwrap_or_else(|e| panic!("parsing {child_name}: {e}"));
+                let child_md2 = Md2Model::parse(&child_bytes)
+                    .unwrap_or_else(|e| panic!("parsing {child_name}: {e}"));
                 let local_attach = tag_attach_mat4(parent_md2, *parent_frame, parent_tag, &child_md2, 0, child_tag)
                     .unwrap_or_else(|| panic!("cannot attach {child_name}:{child_tag} onto parent#{parent_idx}:{parent_tag} (missing or degenerate tag on frame {parent_frame})"));
                 let child_xform = *parent_xform * local_attach;
@@ -592,37 +775,51 @@ fn main() {
                 for (skin_idx, part_mesh) in child_parts {
                     scene_models.push(SceneModel {
                         mesh: part_mesh,
-                        texture: child_skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                        texture: child_skins
+                            .get(&skin_idx)
+                            .cloned()
+                            .unwrap_or_else(LoadedTexture::white_1x1),
                         transform: child_xform,
                         tint: [1.0, 1.0, 1.0, 1.0],
                         light_bias: [0.25, 0.25, 0.25],
                     });
                 }
-                println!("attached {child_name} ({child_tag}) -> parent#{parent_idx} ({parent_tag})");
+                println!(
+                    "attached {child_name} ({child_tag}) -> parent#{parent_idx} ({parent_tag})"
+                );
             }
 
-            let (scene_view_proj, scene_eye, scene_target) = if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
-                (view_proj, eye, target)
-            } else if closeup {
-                let entities = parse_entities(&bsp.entities);
-                let start = find_entity_origin(&entities, "info_player_start")
-                    .map(|o| Vec3::new(o.x, o.y, o.z))
-                    .unwrap_or((min + max) * 0.5);
-                let eye = start + Vec3::new(0.0, 0.0, 48.0);
-                // Look toward the average position of populated models (or map center).
-                let target = if !scene_models.is_empty() {
-                    let sum: Vec3 = scene_models.iter().map(|m| m.transform.w_axis.truncate()).sum();
-                    sum / scene_models.len() as f32
+            let (scene_view_proj, scene_eye, scene_target) =
+                if let (Some(eye), Some(target)) = (custom_eye, custom_look_at) {
+                    (view_proj, eye, target)
+                } else if closeup {
+                    let entities = parse_entities(&bsp.entities);
+                    let start = find_entity_origin(&entities, "info_player_start")
+                        .map(|o| Vec3::new(o.x, o.y, o.z))
+                        .unwrap_or((min + max) * 0.5);
+                    let eye = start + Vec3::new(0.0, 0.0, 48.0);
+                    // Look toward the average position of populated models (or map center).
+                    let target = if !scene_models.is_empty() {
+                        let sum: Vec3 = scene_models
+                            .iter()
+                            .map(|m| m.transform.w_axis.truncate())
+                            .sum();
+                        sum / scene_models.len() as f32
+                    } else {
+                        (min + max) * 0.5
+                    };
+                    println!("populated closeup eye {eye:?} looking at {target:?}");
+                    let view = Mat4::look_at_rh(eye, target, Vec3::Z);
+                    let proj = Mat4::perspective_rh(
+                        70f32.to_radians(),
+                        WIDTH as f32 / HEIGHT as f32,
+                        1.0,
+                        4000.0,
+                    );
+                    (proj * view, eye, target)
                 } else {
-                    (min + max) * 0.5
+                    (view_proj, base_eye, (min + max) * 0.5)
                 };
-                println!("populated closeup eye {eye:?} looking at {target:?}");
-                let view = Mat4::look_at_rh(eye, target, Vec3::Z);
-                let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
-                (proj * view, eye, target)
-            } else {
-                (view_proj, base_eye, (min + max) * 0.5)
-            };
 
             let particle_batches = if !particle_specs.is_empty() {
                 let mut particles_archive = AdatArchive::open(format!("{data_dir}/PARTICLES.dat"))
@@ -637,12 +834,16 @@ fn main() {
                         .iter()
                         .find(|e| e.name.eq_ignore_ascii_case(apd_name))
                         .map(|e| e.name.clone())
-                        .unwrap_or_else(|| panic!("particle {apd_name:?} not found in PARTICLES.dat"));
+                        .unwrap_or_else(|| {
+                            panic!("particle {apd_name:?} not found in PARTICLES.dat")
+                        });
                     let bytes = particles_archive
                         .extract(&entry)
                         .unwrap_or_else(|e| panic!("extracting {entry}: {e}"));
-                    let apd = ApdFile::parse(&bytes).unwrap_or_else(|e| panic!("parsing {entry}: {e}"));
-                    let emitted = apd.sample_particles(origin.to_array(), *time_sec, 1000 + idx as u64);
+                    let apd =
+                        ApdFile::parse(&bytes).unwrap_or_else(|e| panic!("parsing {entry}: {e}"));
+                    let emitted =
+                        apd.sample_particles(origin.to_array(), *time_sec, 1000 + idx as u64);
                     println!(
                         "spawned {entry} at {origin:?} t={time_sec}s -> {} generators, {} live particles",
                         apd.generators.len(),
@@ -650,7 +851,13 @@ fn main() {
                     );
                     all_particles.extend(emitted);
                 }
-                build_particle_batches(&all_particles, Some(&mut particles_archive), scene_eye, cam_right, cam_up)
+                build_particle_batches(
+                    &all_particles,
+                    Some(&mut particles_archive),
+                    scene_eye,
+                    cam_right,
+                    cam_up,
+                )
             } else {
                 Vec::new()
             };
@@ -675,41 +882,63 @@ fn main() {
             )
         } else if with_model {
             let entities = parse_entities(&bsp.entities);
-            let origin = find_entity_origin(&entities, "info_player_start")
-                .unwrap_or_else(|| panic!("no info_player_start entity with a parseable origin in {map_name}"));
+            let origin = find_entity_origin(&entities, "info_player_start").unwrap_or_else(|| {
+                panic!("no info_player_start entity with a parseable origin in {map_name}")
+            });
             println!("placing model {model_name:?} at info_player_start origin {origin:?}");
 
-            let mut models_archive =
-                AdatArchive::open(format!("{data_dir}/MODELS.dat")).unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
-            let model_bytes =
-                models_archive.extract(&model_name).unwrap_or_else(|e| panic!("extracting {model_name} from MODELS.dat: {e}"));
+            let mut models_archive = AdatArchive::open(format!("{data_dir}/MODELS.dat"))
+                .unwrap_or_else(|e| panic!("opening MODELS.dat: {e}"));
+            let model_bytes = models_archive
+                .extract(&model_name)
+                .unwrap_or_else(|e| panic!("extracting {model_name} from MODELS.dat: {e}"));
             let origin = Vec3::new(origin.x, origin.y, origin.z);
 
             if model_name.to_lowercase().ends_with(".ctc") {
-                let model = CtcModel::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
+                let model = CtcModel::parse(&model_bytes)
+                    .unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
                 let skins = load_ctc_skins(&model_name, &model, &mut models_archive);
-                let parts = ctc_parts_for(&model, frame_index, anim_name.as_deref(), anim_t, morph_name.as_deref(), morph_weight);
+                let parts = ctc_parts_for(
+                    &model,
+                    frame_index,
+                    anim_name.as_deref(),
+                    anim_t,
+                    morph_name.as_deref(),
+                    morph_weight,
+                );
                 let (model_min, model_max) = model_parts_bounds(&parts);
-                let model_transform = Mat4::from_translation(origin - Vec3::new(0.0, 0.0, model_min.z));
+                let model_transform =
+                    Mat4::from_translation(origin - Vec3::new(0.0, 0.0, model_min.z));
                 let scene_models: Vec<SceneModel> = parts
                     .into_iter()
                     .map(|(skin_idx, part_mesh)| SceneModel {
                         mesh: part_mesh,
-                        texture: skins.get(&skin_idx).cloned().unwrap_or_else(LoadedTexture::white_1x1),
+                        texture: skins
+                            .get(&skin_idx)
+                            .cloned()
+                            .unwrap_or_else(LoadedTexture::white_1x1),
                         transform: model_transform,
                         tint: [1.0, 1.0, 1.0, 1.0],
                         light_bias: [0.0; 3],
                     })
                     .collect();
 
-                let (scene_view_proj, scene_eye) = if custom_eye.is_some() && custom_look_at.is_some() {
+                let (scene_view_proj, scene_eye) = if custom_eye.is_some()
+                    && custom_look_at.is_some()
+                {
                     (view_proj, base_eye)
                 } else if closeup {
                     let center = origin + Vec3::new(0.0, 0.0, (model_max.z - model_min.z) * 0.5);
                     let min_distance = (model_max - model_min).length().max(24.0) * 1.8;
-                    let eye = find_vantage(&bsp, center, min_distance).unwrap_or(center + Vec3::new(60.0, 60.0, 40.0));
+                    let eye = find_vantage(&bsp, center, min_distance)
+                        .unwrap_or(center + Vec3::new(60.0, 60.0, 40.0));
                     let view = Mat4::look_at_rh(eye, center, Vec3::Z);
-                    let proj = Mat4::perspective_rh(60f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
+                    let proj = Mat4::perspective_rh(
+                        60f32.to_radians(),
+                        WIDTH as f32 / HEIGHT as f32,
+                        1.0,
+                        4000.0,
+                    );
                     println!("closeup eye {eye:?} looking at {center:?}");
                     (proj * view, eye)
                 } else {
@@ -726,12 +955,18 @@ fn main() {
                     HEIGHT,
                 )
             } else {
-                let model = Md2Model::parse(&model_bytes).unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
+                let model = Md2Model::parse(&model_bytes)
+                    .unwrap_or_else(|e| panic!("parsing {model_name}: {e}"));
                 let skin = load_md2_skin(&model_name, &model, &mut models_archive)
                     .unwrap_or_else(|| panic!("{model_name}: no resolvable/decodable skin"));
 
                 let model_mesh = build_model_mesh(&model, 0);
-                println!("built model mesh: {} vertices, {} indices ({} triangles)", model_mesh.vertices.len(), model_mesh.indices.len(), model_mesh.indices.len() / 3);
+                println!(
+                    "built model mesh: {} vertices, {} indices ({} triangles)",
+                    model_mesh.vertices.len(),
+                    model_mesh.indices.len(),
+                    model_mesh.indices.len() / 3
+                );
 
                 // The entity origin is a floor-contact point, but an .md2's
                 // local mesh pivot isn't guaranteed to be at its own base (see
@@ -751,17 +986,31 @@ fn main() {
                         model_max = model_max.max(p);
                     }
                     let min_distance = (model_max - model_min).length().max(24.0) * 3.0;
-                    let eye =
-                        find_vantage(&bsp, origin, min_distance).unwrap_or(origin + Vec3::new(60.0, 60.0, 150.0));
+                    let eye = find_vantage(&bsp, origin, min_distance)
+                        .unwrap_or(origin + Vec3::new(60.0, 60.0, 150.0));
                     let view = Mat4::look_at_rh(eye, origin, Vec3::Z);
-                    let proj = Mat4::perspective_rh(70f32.to_radians(), WIDTH as f32 / HEIGHT as f32, 1.0, 4000.0);
+                    let proj = Mat4::perspective_rh(
+                        70f32.to_radians(),
+                        WIDTH as f32 / HEIGHT as f32,
+                        1.0,
+                        4000.0,
+                    );
                     println!("closeup eye {eye:?} looking at origin {origin:?}");
                     proj * view
                 } else {
                     view_proj
                 };
 
-                render_headless_scene(&mesh, &textures, &model_mesh, &skin, model_transform, scene_view_proj, WIDTH, HEIGHT)
+                render_headless_scene(
+                    &mesh,
+                    &textures,
+                    &model_mesh,
+                    &skin,
+                    model_transform,
+                    scene_view_proj,
+                    WIDTH,
+                    HEIGHT,
+                )
             }
         } else {
             render_headless_models_with_sky(
@@ -775,11 +1024,18 @@ fn main() {
             )
         }
     } else {
-        let raw = std::fs::read(&bsp_path).unwrap_or_else(|e| panic!("reading {}: {e}", bsp_path.display()));
-        let bsp = BspFile::parse(&raw).unwrap_or_else(|e| panic!("parsing {}: {e}", bsp_path.display()));
+        let raw = std::fs::read(&bsp_path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", bsp_path.display()));
+        let bsp =
+            BspFile::parse(&raw).unwrap_or_else(|e| panic!("parsing {}: {e}", bsp_path.display()));
 
         let mesh = build_mesh(&bsp);
-        println!("built mesh: {} vertices, {} indices ({} triangles)", mesh.vertices.len(), mesh.indices.len(), mesh.indices.len() / 3);
+        println!(
+            "built mesh: {} vertices, {} indices ({} triangles)",
+            mesh.vertices.len(),
+            mesh.indices.len(),
+            mesh.indices.len() / 3
+        );
 
         let (min, max) = bounding_box(&bsp);
         println!("worldspawn bounds: {min:?} .. {max:?}");
@@ -791,12 +1047,22 @@ fn main() {
     let frac = image.non_background_fraction(image.background_sample());
     println!("non-background pixel fraction: {:.4}", frac);
 
-    image::save_buffer(&out_path, &image.rgba, image.width, image.height, image::ColorType::Rgba8)
-        .unwrap_or_else(|e| panic!("writing {}: {e}", out_path.display()));
+    image::save_buffer(
+        &out_path,
+        &image.rgba,
+        image.width,
+        image.height,
+        image::ColorType::Rgba8,
+    )
+    .unwrap_or_else(|e| panic!("writing {}: {e}", out_path.display()));
     println!("wrote {}", out_path.display());
 }
 
-fn load_gfx_texture(archive: &mut AdatArchive, wanted: &str, pcx_key: Option<u8>) -> Option<LoadedTexture> {
+fn load_gfx_texture(
+    archive: &mut AdatArchive,
+    wanted: &str,
+    pcx_key: Option<u8>,
+) -> Option<LoadedTexture> {
     let entry = archive
         .entries()
         .iter()
@@ -843,9 +1109,20 @@ fn build_hud_demo_overlay(data_dir: &str, map_name: &str) -> Vec<UiBatch> {
             let lines = ape.dialogue_lines();
             let dl = lines
                 .iter()
-                .find(|d| d.speaker.eq_ignore_ascii_case("Boots") && d.text.len() >= 25 && d.text.len() <= 140)
-                .or_else(|| lines.iter().find(|d| d.text.len() >= 30 && d.text.len() <= 140 && !d.speaker.is_empty()))?;
-            println!("hud-demo: loaded dialogue from {ape_entry} -> {:?}: {:?}", dl.speaker, dl.text);
+                .find(|d| {
+                    d.speaker.eq_ignore_ascii_case("Boots")
+                        && d.text.len() >= 25
+                        && d.text.len() <= 140
+                })
+                .or_else(|| {
+                    lines.iter().find(|d| {
+                        d.text.len() >= 30 && d.text.len() <= 140 && !d.speaker.is_empty()
+                    })
+                })?;
+            println!(
+                "hud-demo: loaded dialogue from {ape_entry} -> {:?}: {:?}",
+                dl.speaker, dl.text
+            );
             Some((dl.speaker.clone(), dl.text.clone()))
         })
         .unwrap_or_else(|| {
@@ -862,49 +1139,180 @@ fn build_hud_demo_overlay(data_dir: &str, map_name: &str) -> Vec<UiBatch> {
     let cyan_border = [0.22, 0.85, 0.95, 0.92];
     let mut bg_quads = vec![
         // Party panel backing
-        UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 174.0, uv: full_uv, color: panel_bg },
-        UiQuad { x: 20.0, y: 18.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 20.0, y: 190.0, w: 300.0, h: 2.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 20.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 318.0, y: 18.0, w: 2.0, h: 174.0, uv: full_uv, color: cyan_border },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 300.0,
+            h: 174.0,
+            uv: full_uv,
+            color: panel_bg,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 300.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 190.0,
+            w: 300.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 20.0,
+            y: 18.0,
+            w: 2.0,
+            h: 174.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 318.0,
+            y: 18.0,
+            w: 2.0,
+            h: 174.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
         // Bottom dialogue window backing
-        UiQuad { x: 180.0, y: 548.0, w: 920.0, h: 146.0, uv: full_uv, color: [0.03, 0.07, 0.12, 0.84] },
-        UiQuad { x: 180.0, y: 548.0, w: 920.0, h: 2.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 180.0, y: 692.0, w: 920.0, h: 2.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 180.0, y: 548.0, w: 2.0, h: 146.0, uv: full_uv, color: cyan_border },
-        UiQuad { x: 1098.0, y: 548.0, w: 2.0, h: 146.0, uv: full_uv, color: cyan_border },
+        UiQuad {
+            x: 180.0,
+            y: 548.0,
+            w: 920.0,
+            h: 146.0,
+            uv: full_uv,
+            color: [0.03, 0.07, 0.12, 0.84],
+        },
+        UiQuad {
+            x: 180.0,
+            y: 548.0,
+            w: 920.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 180.0,
+            y: 692.0,
+            w: 920.0,
+            h: 2.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 180.0,
+            y: 548.0,
+            w: 2.0,
+            h: 146.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
+        UiQuad {
+            x: 1098.0,
+            y: 548.0,
+            w: 2.0,
+            h: 146.0,
+            uv: full_uv,
+            color: cyan_border,
+        },
         // Speaker nameplate accent bar
-        UiQuad { x: 194.0, y: 558.0, w: 210.0, h: 28.0, uv: full_uv, color: [0.08, 0.30, 0.40, 0.85] },
+        UiQuad {
+            x: 194.0,
+            y: 558.0,
+            w: 210.0,
+            h: 28.0,
+            uv: full_uv,
+            color: [0.08, 0.30, 0.40, 0.85],
+        },
     ];
     // HP / NRG fill bars for 3 party members.
     let bar_fills = [(0.92f32, 0.65f32), (0.84, 0.88), (0.76, 0.52)];
     for (idx, (hp_f, nrg_f)) in bar_fills.iter().enumerate() {
         let row_y = 32.0 + idx as f32 * 52.0;
-        bg_quads.push(UiQuad { x: 148.0, y: row_y + 22.0, w: 152.0, h: 8.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
-        bg_quads.push(UiQuad { x: 148.0, y: row_y + 22.0, w: 152.0 * hp_f, h: 8.0, uv: full_uv, color: [0.18, 0.88, 0.35, 0.95] });
-        bg_quads.push(UiQuad { x: 148.0, y: row_y + 34.0, w: 152.0, h: 6.0, uv: full_uv, color: [0.1, 0.1, 0.1, 0.9] });
-        bg_quads.push(UiQuad { x: 148.0, y: row_y + 34.0, w: 152.0 * nrg_f, h: 6.0, uv: full_uv, color: [0.22, 0.72, 0.98, 0.95] });
+        bg_quads.push(UiQuad {
+            x: 148.0,
+            y: row_y + 22.0,
+            w: 152.0,
+            h: 8.0,
+            uv: full_uv,
+            color: [0.1, 0.1, 0.1, 0.9],
+        });
+        bg_quads.push(UiQuad {
+            x: 148.0,
+            y: row_y + 22.0,
+            w: 152.0 * hp_f,
+            h: 8.0,
+            uv: full_uv,
+            color: [0.18, 0.88, 0.35, 0.95],
+        });
+        bg_quads.push(UiQuad {
+            x: 148.0,
+            y: row_y + 34.0,
+            w: 152.0,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.1, 0.1, 0.1, 0.9],
+        });
+        bg_quads.push(UiQuad {
+            x: 148.0,
+            y: row_y + 34.0,
+            w: 152.0 * nrg_f,
+            h: 6.0,
+            uv: full_uv,
+            color: [0.22, 0.72, 0.98, 0.95],
+        });
     }
-    batches.push(UiBatch { texture: white, quads: bg_quads });
+    batches.push(UiBatch {
+        texture: white,
+        quads: bg_quads,
+    });
 
     // 2. Party character plaques (.tga) + PCX icons (.pcx with index-255 color key).
     let party_assets = [
-        ("interface\\battle\\character_boots_plaque.tga", "interface\\battle\\icon_player_boots.pcx"),
-        ("interface\\battle\\character_stiletto_plaque.tga", "interface\\battle\\icon_player_rho.pcx"),
-        ("interface\\battle\\character_grumpos_plaque.tga", "interface\\battle\\icon_player_grumpos.pcx"),
+        (
+            "interface\\battle\\character_boots_plaque.tga",
+            "interface\\battle\\icon_player_boots.pcx",
+        ),
+        (
+            "interface\\battle\\character_stiletto_plaque.tga",
+            "interface\\battle\\icon_player_rho.pcx",
+        ),
+        (
+            "interface\\battle\\character_grumpos_plaque.tga",
+            "interface\\battle\\icon_player_grumpos.pcx",
+        ),
     ];
     for (idx, (plaque_path, pcx_icon_path)) in party_assets.iter().enumerate() {
         let row_y = 26.0 + idx as f32 * 52.0;
         if let Some(tex) = load_gfx_texture(&mut gfx, plaque_path, None) {
             batches.push(UiBatch {
                 texture: tex,
-                quads: vec![UiQuad { x: 30.0, y: row_y, w: 64.0, h: 46.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x: 30.0,
+                    y: row_y,
+                    w: 64.0,
+                    h: 46.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
         if let Some(tex) = load_gfx_texture(&mut gfx, pcx_icon_path, Some(255)) {
             batches.push(UiBatch {
                 texture: tex,
-                quads: vec![UiQuad { x: 102.0, y: row_y + 7.0, w: 34.0, h: 34.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x: 102.0,
+                    y: row_y + 7.0,
+                    w: 34.0,
+                    h: 34.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
     }
@@ -922,16 +1330,34 @@ fn build_hud_demo_overlay(data_dir: &str, map_name: &str) -> Vec<UiBatch> {
             let x = WIDTH as f32 - 24.0 - (float_icons.len() - idx) as f32 * 56.0;
             batches.push(UiBatch {
                 texture: tex,
-                quads: vec![UiQuad { x, y: 20.0, w: 48.0, h: 48.0, uv: full_uv, color: [1.0; 4] }],
+                quads: vec![UiQuad {
+                    x,
+                    y: 20.0,
+                    w: 48.0,
+                    h: 48.0,
+                    uv: full_uv,
+                    color: [1.0; 4],
+                }],
             });
         }
     }
 
     // 4. Dialogue speaker portrait (left side of dialogue box) + real .pcx bitmap font text!
-    if let Some(tex) = load_gfx_texture(&mut gfx, "interface\\battle\\character_boots_plaque.tga", None) {
+    if let Some(tex) = load_gfx_texture(
+        &mut gfx,
+        "interface\\battle\\character_boots_plaque.tga",
+        None,
+    ) {
         batches.push(UiBatch {
             texture: tex,
-            quads: vec![UiQuad { x: 196.0, y: 594.0, w: 108.0, h: 86.0, uv: full_uv, color: [1.0; 4] }],
+            quads: vec![UiQuad {
+                x: 196.0,
+                y: 594.0,
+                w: 108.0,
+                h: 86.0,
+                uv: full_uv,
+                color: [1.0; 4],
+            }],
         });
     }
 
@@ -978,7 +1404,10 @@ fn build_hud_demo_overlay(data_dir: &str, map_name: &str) -> Vec<UiBatch> {
             [0.95, 0.98, 1.0, 1.0],
             grid,
         ));
-        batches.push(UiBatch { texture: font_tex, quads: text_quads });
+        batches.push(UiBatch {
+            texture: font_tex,
+            quads: text_quads,
+        });
     }
 
     batches

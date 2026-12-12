@@ -22,14 +22,19 @@ fn collect_dat_paths(arg: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = fs::read_dir(arg)
         .expect("read anoxdata dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dat")))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
+        })
         .collect();
     paths.sort();
     paths
 }
 
 fn main() {
-    let arg = env::args().nth(1).expect("usage: validate <path-to-anoxdata-or-.dat>");
+    let arg = env::args()
+        .nth(1)
+        .expect("usage: validate <path-to-anoxdata-or-.dat>");
     let dat_paths = collect_dat_paths(Path::new(&arg));
     assert!(!dat_paths.is_empty(), "no .dat archives found at {arg}");
 
@@ -72,7 +77,11 @@ fn main() {
                 }
             }
         }
-        println!("{}: {arch_ok}/{} ok", dat_path.file_name().unwrap().to_string_lossy(), names.len());
+        println!(
+            "{}: {arch_ok}/{} ok",
+            dat_path.file_name().unwrap().to_string_lossy(),
+            names.len()
+        );
     }
 
     println!("checked={checked} failed={failed} total_atd_entries={total_atd}");

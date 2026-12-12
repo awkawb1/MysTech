@@ -114,16 +114,30 @@ impl EntityDef {
 /// Errors returned by [`EntityTable::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntityError {
-    TooFewFields { line: usize, count: usize },
-    InvalidFloat { line: usize, field: &'static str, value: String },
-    InvalidInt { line: usize, field: &'static str, value: String },
+    TooFewFields {
+        line: usize,
+        count: usize,
+    },
+    InvalidFloat {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
+    InvalidInt {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
 }
 
 impl fmt::Display for EntityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EntityError::TooFewFields { line, count } => {
-                write!(f, "line {line}: expected at least 18 pipe-separated fields, found {count}")
+                write!(
+                    f,
+                    "line {line}: expected at least 18 pipe-separated fields, found {count}"
+                )
             }
             EntityError::InvalidFloat { line, field, value } => {
                 write!(f, "line {line}: invalid float for {field}: {value:?}")
@@ -148,14 +162,20 @@ fn parse_f32_field(line: usize, field: &'static str, raw: &str) -> Result<f32, E
     let trimmed = raw.trim();
     // Handle C-style float literal suffixes observed in retail data (e.g. `128F` on `ob_billkawa`).
     let stripped = trimmed.strip_suffix(['f', 'F']).unwrap_or(trimmed);
-    stripped.parse::<f32>().map_err(|_| EntityError::InvalidFloat {
-        line,
-        field,
-        value: trimmed.to_string(),
-    })
+    stripped
+        .parse::<f32>()
+        .map_err(|_| EntityError::InvalidFloat {
+            line,
+            field,
+            value: trimmed.to_string(),
+        })
 }
 
-fn parse_opt_i32_field(line: usize, field: &'static str, raw: &str) -> Result<Option<i32>, EntityError> {
+fn parse_opt_i32_field(
+    line: usize,
+    field: &'static str,
+    raw: &str,
+) -> Result<Option<i32>, EntityError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -163,12 +183,20 @@ fn parse_opt_i32_field(line: usize, field: &'static str, raw: &str) -> Result<Op
     trimmed
         .parse::<i32>()
         .map(Some)
-        .map_err(|_| EntityError::InvalidInt { line, field, value: trimmed.to_string() })
+        .map_err(|_| EntityError::InvalidInt {
+            line,
+            field,
+            value: trimmed.to_string(),
+        })
 }
 
 fn non_empty(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() { None } else { Some(t.to_string()) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 impl EntityTable {
@@ -188,7 +216,10 @@ impl EntityTable {
 
             let fields: Vec<&str> = line.split('|').collect();
             if fields.len() < 18 {
-                return Err(EntityError::TooFewFields { line: line_no, count: fields.len() });
+                return Err(EntityError::TooFewFields {
+                    line: line_no,
+                    count: fields.len(),
+                });
             }
 
             let classname = fields[0].trim().to_string();
@@ -214,52 +245,64 @@ impl EntityTable {
             let walk_speed = parse_f32_field(line_no, "walk_speed", fields[14])?;
             let run_speed = parse_f32_field(line_no, "run_speed", fields[15])?;
 
-            let (speed, lighting, blending, target_sequence, misc_value, no_mip, spawn_sequence, description) =
-                match fields.len() {
-                    24 => (
-                        non_empty(fields[16]),
-                        non_empty(fields[17]),
-                        non_empty(fields[18]),
-                        non_empty(fields[19]),
-                        non_empty(fields[20]),
-                        non_empty(fields[21]),
-                        non_empty(fields[22]),
-                        fields[23].trim().to_string(),
-                    ),
-                    20 => (
-                        non_empty(fields[16]),
-                        non_empty(fields[17]),
-                        None,
-                        None,
-                        None,
-                        None,
-                        non_empty(fields[18]),
-                        fields[19].trim().to_string(),
-                    ),
-                    18 => (
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        non_empty(fields[16]),
-                        fields[17].trim().to_string(),
-                    ),
-                    _ => {
-                        let last = fields.len() - 1;
-                        (
-                            fields.get(16).and_then(|s| non_empty(s)),
-                            fields.get(17).and_then(|s| non_empty(s)),
-                            fields.get(18).and_then(|s| non_empty(s)),
-                            fields.get(19).and_then(|s| non_empty(s)),
-                            fields.get(20).and_then(|s| non_empty(s)),
-                            fields.get(21).and_then(|s| non_empty(s)),
-                            if last > 16 { non_empty(fields[last - 1]) } else { None },
-                            fields[last].trim().to_string(),
-                        )
-                    }
-                };
+            let (
+                speed,
+                lighting,
+                blending,
+                target_sequence,
+                misc_value,
+                no_mip,
+                spawn_sequence,
+                description,
+            ) = match fields.len() {
+                24 => (
+                    non_empty(fields[16]),
+                    non_empty(fields[17]),
+                    non_empty(fields[18]),
+                    non_empty(fields[19]),
+                    non_empty(fields[20]),
+                    non_empty(fields[21]),
+                    non_empty(fields[22]),
+                    fields[23].trim().to_string(),
+                ),
+                20 => (
+                    non_empty(fields[16]),
+                    non_empty(fields[17]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    non_empty(fields[18]),
+                    fields[19].trim().to_string(),
+                ),
+                18 => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    non_empty(fields[16]),
+                    fields[17].trim().to_string(),
+                ),
+                _ => {
+                    let last = fields.len() - 1;
+                    (
+                        fields.get(16).and_then(|s| non_empty(s)),
+                        fields.get(17).and_then(|s| non_empty(s)),
+                        fields.get(18).and_then(|s| non_empty(s)),
+                        fields.get(19).and_then(|s| non_empty(s)),
+                        fields.get(20).and_then(|s| non_empty(s)),
+                        fields.get(21).and_then(|s| non_empty(s)),
+                        if last > 16 {
+                            non_empty(fields[last - 1])
+                        } else {
+                            None
+                        },
+                        fields[last].trim().to_string(),
+                    )
+                }
+            };
 
             let index = entries.len();
             by_classname.insert(classname.to_lowercase(), index);
@@ -285,7 +328,10 @@ impl EntityTable {
             });
         }
 
-        Ok(Self { entries, by_classname })
+        Ok(Self {
+            entries,
+            by_classname,
+        })
     }
 
     pub fn entries(&self) -> &[EntityDef] {
@@ -302,6 +348,8 @@ impl EntityTable {
 
     /// Case-insensitive lookup by entity `classname`.
     pub fn get(&self, classname: &str) -> Option<&EntityDef> {
-        self.by_classname.get(&classname.to_lowercase()).map(|&i| &self.entries[i])
+        self.by_classname
+            .get(&classname.to_lowercase())
+            .map(|&i| &self.entries[i])
     }
 }

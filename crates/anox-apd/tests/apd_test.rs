@@ -67,7 +67,11 @@ APD1
     assert!((mid_col[0] - 0.5).abs() < 0.01 && (mid_col[1] - 0.5).abs() < 0.01);
 
     let particles = apd.sample_particles([100.0, 200.0, 300.0], 0.5, 12345);
-    assert!(particles.len() >= 10, "expected burst + flow particles, got {}", particles.len());
+    assert!(
+        particles.len() >= 10,
+        "expected burst + flow particles, got {}",
+        particles.len()
+    );
     for p in &particles {
         assert!(!p.additive);
         assert_eq!(p.texture.as_deref(), Some("burst_03.png"));
@@ -78,7 +82,10 @@ APD1
 
 #[test]
 fn rejects_missing_magic_and_unknown_keys() {
-    assert!(matches!(ApdFile::parse(b"NOT_APD\n"), Err(ApdError::MissingMagic)));
+    assert!(matches!(
+        ApdFile::parse(b"NOT_APD\n"),
+        Err(ApdError::MissingMagic)
+    ));
     assert!(matches!(
         ApdFile::parse(b"APD1\ngenerator : G\nboguskey : 1\n"),
         Err(ApdError::UnknownKey { line: 3, .. })
@@ -87,13 +94,20 @@ fn rejects_missing_magic_and_unknown_keys() {
 
 #[test]
 fn optional_retail_fixtures_parse_and_simulate() {
-    for name in ["fatima_appear.apd", "bob_spawn_explosion_purple.apd", "agoon_blast.apd"] {
+    for name in [
+        "fatima_appear.apd",
+        "bob_spawn_explosion_purple.apd",
+        "agoon_blast.apd",
+    ] {
         let Some(bytes) = fixture(name) else {
             continue;
         };
         let apd = ApdFile::parse(&bytes).unwrap_or_else(|e| panic!("failed {name}: {e}"));
         assert!(!apd.generators.is_empty());
         let ps = apd.sample_particles([0.0, 0.0, 0.0], 0.5, 7);
-        assert!(!ps.is_empty(), "{name} should emit live particles at t=0.5s");
+        assert!(
+            !ps.is_empty(),
+            "{name} should emit live particles at t=0.5s"
+        );
     }
 }

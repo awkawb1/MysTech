@@ -59,9 +59,9 @@ pub mod dmusic;
 pub mod dmusic_render;
 
 pub use dmusic::{
-    BandFile, BandInstrument, BandTrackItem, ChordItem, CommandItem, CurveItem, DlsFile, DlsInstrument,
-    DlsRegion, DlsWave, SegmentFile, SegmentHeader, SeqItem, StyleFile, StyleNote, StylePart, StylePattern,
-    TempoItem, TimeSignature, UnfoInfo, WaveSample as DlsWaveSample,
+    BandFile, BandInstrument, BandTrackItem, ChordItem, CommandItem, CurveItem, DlsFile,
+    DlsInstrument, DlsRegion, DlsWave, SegmentFile, SegmentHeader, SeqItem, StyleFile, StyleNote,
+    StylePart, StylePattern, TempoItem, TimeSignature, UnfoInfo, WaveSample as DlsWaveSample,
 };
 pub use dmusic_render::{render_segment, RenderOptions, RenderedSegment, SegmentSources};
 
@@ -169,10 +169,16 @@ pub struct WavAudio {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SoundError {
     InvalidUtf8(String),
-    MalformedLine { line: usize, detail: String },
+    MalformedLine {
+        line: usize,
+        detail: String,
+    },
     MissingField(&'static str),
     InvalidWav(&'static str),
-    UnsupportedWavFormat { format_tag: u16, bits_per_sample: u16 },
+    UnsupportedWavFormat {
+        format_tag: u16,
+        bits_per_sample: u16,
+    },
     InvalidMp3(String),
     InvalidDmusic(String),
 }
@@ -184,8 +190,14 @@ impl fmt::Display for SoundError {
             Self::MalformedLine { line, detail } => write!(f, "line {line}: {detail}"),
             Self::MissingField(name) => write!(f, "missing required field `{name}`"),
             Self::InvalidWav(msg) => write!(f, "invalid WAV file: {msg}"),
-            Self::UnsupportedWavFormat { format_tag, bits_per_sample } => {
-                write!(f, "unsupported WAV format tag {format_tag} ({bits_per_sample}-bit)")
+            Self::UnsupportedWavFormat {
+                format_tag,
+                bits_per_sample,
+            } => {
+                write!(
+                    f,
+                    "unsupported WAV format tag {format_tag} ({bits_per_sample}-bit)"
+                )
             }
             Self::InvalidMp3(msg) => write!(f, "invalid MP3 file: {msg}"),
             Self::InvalidDmusic(msg) => write!(f, "invalid DirectMusic file: {msg}"),
@@ -198,7 +210,8 @@ impl std::error::Error for SoundError {}
 impl LipTrack {
     /// Parses a `.lip` file from raw ASCII/UTF-8 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, SoundError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| SoundError::InvalidUtf8(e.to_string()))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| SoundError::InvalidUtf8(e.to_string()))?;
         Self::parse_str(text)
     }
 
@@ -213,12 +226,19 @@ impl LipTrack {
             if trimmed.is_empty() {
                 continue;
             }
-            let cols: Vec<String> = trimmed.split(',').map(|c| c.trim().to_ascii_lowercase()).collect();
+            let cols: Vec<String> = trimmed
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
             if cols.len() == 2 && cols[0] == "frame#" && cols[1] == "mouth" {
                 has_eyes_column = false;
                 saw_header = true;
                 break;
-            } else if cols.len() == 3 && cols[0] == "frame#" && cols[1] == "eyes" && cols[2] == "mouth" {
+            } else if cols.len() == 3
+                && cols[0] == "frame#"
+                && cols[1] == "eyes"
+                && cols[2] == "mouth"
+            {
                 has_eyes_column = true;
                 saw_header = true;
                 break;
@@ -245,13 +265,18 @@ impl LipTrack {
             if cols.len() != expected_cols {
                 return Err(SoundError::MalformedLine {
                     line: line_no,
-                    detail: format!("expected {expected_cols} columns, got {} in `{trimmed}`", cols.len()),
+                    detail: format!(
+                        "expected {expected_cols} columns, got {} in `{trimmed}`",
+                        cols.len()
+                    ),
                 });
             }
-            let frame = cols[0].parse::<u32>().map_err(|_| SoundError::MalformedLine {
-                line: line_no,
-                detail: format!("invalid frame number `{}`", cols[0]),
-            })?;
+            let frame = cols[0]
+                .parse::<u32>()
+                .map_err(|_| SoundError::MalformedLine {
+                    line: line_no,
+                    detail: format!("invalid frame number `{}`", cols[0]),
+                })?;
             let (eyes, mouth_str) = if has_eyes_column {
                 let e = cols[1];
                 let eyes_opt = if e.is_empty() || e.eq_ignore_ascii_case("<none>") {
@@ -314,7 +339,8 @@ impl LipTrack {
 impl SoundScene {
     /// Parses a `.scn` file from raw ASCII/UTF-8 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, SoundError> {
-        let text = std::str::from_utf8(bytes).map_err(|e| SoundError::InvalidUtf8(e.to_string()))?;
+        let text =
+            std::str::from_utf8(bytes).map_err(|e| SoundError::InvalidUtf8(e.to_string()))?;
         Self::parse_str(text)
     }
 
@@ -340,10 +366,12 @@ impl SoundScene {
             if key == "soundfile" {
                 soundfile = Some(val);
             } else if let Some(num_str) = key.strip_prefix("actor") {
-                let actor_num = num_str.parse::<u32>().map_err(|_| SoundError::MalformedLine {
-                    line: line_no,
-                    detail: format!("invalid actor key `{key}`"),
-                })?;
+                let actor_num = num_str
+                    .parse::<u32>()
+                    .map_err(|_| SoundError::MalformedLine {
+                        line: line_no,
+                        detail: format!("invalid actor key `{key}`"),
+                    })?;
                 actors.push((actor_num, val));
             } else {
                 return Err(SoundError::MalformedLine {
@@ -390,7 +418,8 @@ impl WavAudio {
 
         while pos + 8 <= bytes.len() {
             let chunk_id = &bytes[pos..pos + 4];
-            let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let chunk_len =
+                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let body_start = pos + 8;
             let body_end = body_start.saturating_add(chunk_len).min(bytes.len());
             let body = &bytes[body_start..body_end];
@@ -419,14 +448,22 @@ impl WavAudio {
         let (format_tag, channels, sample_rate, bits_per_sample) =
             fmt.ok_or(SoundError::InvalidWav("missing fmt chunk"))?;
         if format_tag != 1 || (bits_per_sample != 8 && bits_per_sample != 16) {
-            return Err(SoundError::UnsupportedWavFormat { format_tag, bits_per_sample });
+            return Err(SoundError::UnsupportedWavFormat {
+                format_tag,
+                bits_per_sample,
+            });
         }
         if channels == 0 || sample_rate == 0 {
             return Err(SoundError::InvalidWav("zero channels or sample rate"));
         }
         let data = data.ok_or(SoundError::InvalidWav("missing data chunk"))?;
 
-        Ok(Self { channels, sample_rate, bits_per_sample, data })
+        Ok(Self {
+            channels,
+            sample_rate,
+            bits_per_sample,
+            data,
+        })
     }
 
     /// Number of audio frames (samples per channel).
@@ -492,7 +529,12 @@ impl Mp3Audio {
         hint.with_extension("mp3");
 
         let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .map_err(|e| SoundError::InvalidMp3(e.to_string()))?;
 
         let mut format = probed.format;
@@ -505,14 +547,20 @@ impl Mp3Audio {
             .map_err(|e| SoundError::InvalidMp3(e.to_string()))?;
 
         let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
-        let mut channels = track.codec_params.channels.map(|c| c.count() as u16).unwrap_or(0);
+        let mut channels = track
+            .codec_params
+            .channels
+            .map(|c| c.count() as u16)
+            .unwrap_or(0);
         let mut samples = Vec::new();
         let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
         loop {
             let packet = match format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(SymError::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break
+                }
                 Err(SymError::ResetRequired) => {
                     decoder.reset();
                     continue;
@@ -536,7 +584,9 @@ impl Mp3Audio {
                     if channels == 0 {
                         channels = spec.channels.count() as u16;
                     }
-                    let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                    let buf = sample_buf.get_or_insert_with(|| {
+                        SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                    });
                     if buf.capacity() < decoded.frames() * spec.channels.count() {
                         *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
                     }
@@ -557,11 +607,18 @@ impl Mp3Audio {
             return Err(SoundError::InvalidMp3("decoded 0 audio samples".into()));
         }
 
-        Ok(Self { channels, sample_rate, samples })
+        Ok(Self {
+            channels,
+            sample_rate,
+            samples,
+        })
     }
 
     pub fn frame_count(&self) -> usize {
-        self.samples.len().checked_div(self.channels as usize).unwrap_or(0)
+        self.samples
+            .len()
+            .checked_div(self.channels as usize)
+            .unwrap_or(0)
     }
 
     pub fn duration_sec(&self) -> f64 {
@@ -596,7 +653,10 @@ impl AudioClip {
     }
 
     pub fn frame_count(&self) -> usize {
-        self.samples.len().checked_div(self.channels as usize).unwrap_or(0)
+        self.samples
+            .len()
+            .checked_div(self.channels as usize)
+            .unwrap_or(0)
     }
 
     pub fn duration_sec(&self) -> f64 {
@@ -850,8 +910,11 @@ impl AudioMixer {
     /// returning how many voices were removed.
     pub fn stop_sfx_named(&mut self, name: &str) -> usize {
         let before = self.sfx.len();
-        self.sfx
-            .retain(|v| !v.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        self.sfx.retain(|v| {
+            !v.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        });
         before - self.sfx.len()
     }
 
@@ -867,7 +930,10 @@ impl AudioMixer {
     }
 
     pub fn music_duration_sec(&self) -> f64 {
-        self.music.as_ref().map(|m| m.clip.duration_sec()).unwrap_or(0.0)
+        self.music
+            .as_ref()
+            .map(|m| m.clip.duration_sec())
+            .unwrap_or(0.0)
     }
 
     /// Mixes `out_stereo.len() / 2` stereo frames into `out_stereo`
@@ -926,14 +992,12 @@ impl AudioMixer {
             }
             if let (Some(_ls), Some(le)) = (v.loop_start_frame, v.loop_end_frame) {
                 v.plays_remaining.is_none()
-                    || v.plays_remaining.is_some_and(|remaining| {
-                        remaining > 1 || v.frame_pos < le
-                    })
+                    || v.plays_remaining
+                        .is_some_and(|remaining| remaining > 1 || v.frame_pos < le)
             } else {
                 v.plays_remaining.is_none()
-                    || v.plays_remaining.is_some_and(|remaining| {
-                        remaining > 1 || v.frame_pos < clip_frames as f64
-                    })
+                    || v.plays_remaining
+                        .is_some_and(|remaining| remaining > 1 || v.frame_pos < clip_frames as f64)
             }
         };
 
@@ -971,8 +1035,8 @@ impl AudioMixer {
         let mut bands = [0.0f32; 16];
         let n_goertzel = num_frames.min(512);
         let freqs: [f32; 16] = [
-            60.0, 95.0, 140.0, 210.0, 310.0, 450.0, 650.0, 950.0,
-            1350.0, 1950.0, 2800.0, 4000.0, 5600.0, 7600.0, 9800.0, 12000.0,
+            60.0, 95.0, 140.0, 210.0, 310.0, 450.0, 650.0, 950.0, 1350.0, 1950.0, 2800.0, 4000.0,
+            5600.0, 7600.0, 9800.0, 12000.0,
         ];
         for (bi, &freq) in freqs.iter().enumerate() {
             let omega = 2.0 * std::f32::consts::PI * freq / (self.sample_rate as f32);
@@ -1027,9 +1091,36 @@ impl AudioOutput {
         let mut child_and_name: Option<(std::process::Child, &'static str)> = None;
         if enable_device {
             let candidates: [(&'static str, &[&str]); 3] = [
-                ("pw-cat", &["--playback", "--raw", "--rate", "44100", "--channels", "2", "--format", "s16", "-"]),
-                ("pacat", &["--playback", "--raw", "--rate=44100", "--channels=2", "--format=s16le"]),
-                ("aplay", &["-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "2", "-"]),
+                (
+                    "pw-cat",
+                    &[
+                        "--playback",
+                        "--raw",
+                        "--rate",
+                        "44100",
+                        "--channels",
+                        "2",
+                        "--format",
+                        "s16",
+                        "-",
+                    ],
+                ),
+                (
+                    "pacat",
+                    &[
+                        "--playback",
+                        "--raw",
+                        "--rate=44100",
+                        "--channels=2",
+                        "--format=s16le",
+                    ],
+                ),
+                (
+                    "aplay",
+                    &[
+                        "-q", "-t", "raw", "-f", "S16_LE", "-r", "44100", "-c", "2", "-",
+                    ],
+                ),
             ];
             for (bin, args) in candidates {
                 if let Ok(ch) = Command::new(bin)
@@ -1045,7 +1136,10 @@ impl AudioOutput {
             }
         }
 
-        let backend_name = child_and_name.as_ref().map(|(_, n)| *n).unwrap_or("software-silent");
+        let backend_name = child_and_name
+            .as_ref()
+            .map(|(_, n)| *n)
+            .unwrap_or("software-silent");
         let mixer_t = Arc::clone(&mixer);
         let meters_t = Arc::clone(&meters);
         let stop_t = Arc::clone(&stop_flag);
@@ -1084,7 +1178,12 @@ impl AudioOutput {
             }
         });
 
-        Self { mixer, meters, stop_flag, backend_name }
+        Self {
+            mixer,
+            meters,
+            stop_flag,
+            backend_name,
+        }
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -1102,6 +1201,7 @@ impl AudioOutput {
 
 impl Drop for AudioOutput {
     fn drop(&mut self) {
-        self.stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

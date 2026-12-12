@@ -23,7 +23,10 @@ fn main() -> ExitCode {
         .expect("read anoxdata dir")
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dat")))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
+        })
         .collect();
     dat_files.sort();
 

@@ -48,8 +48,16 @@ fn test_data() -> FatimaMenuData {
             tier: 1,
             function_beetle: "RedBeetle".to_string(),
             node_requirements: vec![
-                anox_gdb::HexNodeReq { color: HexColor::Red, beetle: MystechElement::Poison, count: 2 },
-                anox_gdb::HexNodeReq { color: HexColor::Blue, beetle: MystechElement::Fire, count: 1 },
+                anox_gdb::HexNodeReq {
+                    color: HexColor::Red,
+                    beetle: MystechElement::Poison,
+                    count: 2,
+                },
+                anox_gdb::HexNodeReq {
+                    color: HexColor::Blue,
+                    beetle: MystechElement::Fire,
+                    count: 1,
+                },
             ],
         }],
         root_quest_names: Vec::new(),
@@ -64,14 +72,20 @@ fn grant(inventory: &mut PartyInventory, items: &[(&str, u32)]) {
 
 fn freeze_poison_plan() -> CustomDevicePlan {
     // nodes order: Red, Green, White, Yellow, Purple, Cyan, Blue
-    let mut nodes: Vec<(HexColor, Option<MystechElement>, u32)> =
-        anox_game::hex_node_colors().into_iter().map(|c| (c, None, 0)).collect();
+    let mut nodes: Vec<(HexColor, Option<MystechElement>, u32)> = anox_game::hex_node_colors()
+        .into_iter()
+        .map(|c| (c, None, 0))
+        .collect();
     nodes[1].1 = Some(MystechElement::Poison);
     nodes[1].2 = 7;
     nodes[2].1 = Some(MystechElement::Bane);
     nodes[2].2 = 1;
     CustomDevicePlan {
-        functions: [Some(MystechElement::Freeze), Some(MystechElement::Poison), None],
+        functions: [
+            Some(MystechElement::Freeze),
+            Some(MystechElement::Poison),
+            None,
+        ],
         nodes,
         focus: 0,
     }
@@ -134,23 +148,34 @@ fn plan_editing_helpers_cycle_clamp_and_focus() {
 fn craft_custom_multi_function_with_cobalt_wildcards() {
     let data = test_data();
     let mut inventory = PartyInventory::default();
-    grant(&mut inventory, &[
-        ("Three-Three-Three Host", 1),
-        ("CyanBeetle", 1),
-        ("GreenBeetle", 6), // plan needs 8 (1 function + 7 node): 2 short
-        ("WhiteBeetle", 1),
-        ("CobaltCrawler", 2),
-    ]);
+    grant(
+        &mut inventory,
+        &[
+            ("Three-Three-Three Host", 1),
+            ("CyanBeetle", 1),
+            ("GreenBeetle", 6), // plan needs 8 (1 function + 7 node): 2 short
+            ("WhiteBeetle", 1),
+            ("CobaltCrawler", 2),
+        ],
+    );
     inventory.active_elementor_host = Some("Three-Three-Three Host".to_string());
     let plan = freeze_poison_plan();
     assert_eq!(plan.total_beetles(3), 10);
     assert_eq!(plan.tier(3), 3);
 
-    let custom = craft_custom_mystech(&data, &mut inventory, &plan, true).expect("craft with cobalt cover");
-    assert_eq!(custom.functions, vec![MystechElement::Freeze, MystechElement::Poison]);
+    let custom =
+        craft_custom_mystech(&data, &mut inventory, &plan, true).expect("craft with cobalt cover");
+    assert_eq!(
+        custom.functions,
+        vec![MystechElement::Freeze, MystechElement::Poison]
+    );
     assert_eq!(custom.tier, 3);
     assert_eq!(custom.total_beetles(), 10);
-    assert_eq!(custom.damage(), 250, "tier3 base 200 + 25% for the second function");
+    assert_eq!(
+        custom.damage(),
+        250,
+        "tier3 base 200 + 25% for the second function"
+    );
     assert_eq!(custom.energy_cost(), 35, "10*tier3 + 5 per extra function");
     assert_eq!(inventory.custom_mystech.len(), 1);
     assert_eq!(inventory.custom_mystech[0].name, custom.name);
@@ -160,7 +185,11 @@ fn craft_custom_multi_function_with_cobalt_wildcards() {
     assert_eq!(inventory.items.get("GreenBeetle"), None);
     assert_eq!(inventory.items.get("WhiteBeetle"), None);
     assert_eq!(inventory.items.get("CobaltCrawler"), None);
-    assert!(custom.name.starts_with("Custom Freeze/Poison"), "generated name: {}", custom.name);
+    assert!(
+        custom.name.starts_with("Custom Freeze/Poison"),
+        "generated name: {}",
+        custom.name
+    );
 
     // Battle resolution: custom record wins, no OBJECTS.dat needed.
     inventory.equipped_mystech = Some(custom.name.clone());
@@ -182,7 +211,10 @@ fn craft_custom_multi_function_with_cobalt_wildcards() {
 fn craft_custom_error_paths() {
     let data = test_data();
     let mut inventory = PartyInventory::default();
-    grant(&mut inventory, &[("Three-Three-Three Host", 1), ("CyanBeetle", 1)]);
+    grant(
+        &mut inventory,
+        &[("Three-Three-Three Host", 1), ("CyanBeetle", 1)],
+    );
     inventory.active_elementor_host = Some("Three-Three-Three Host".to_string());
     let plan = freeze_poison_plan();
 
@@ -212,12 +244,19 @@ fn craft_custom_error_paths() {
     ));
 
     // Missing shortfall after cobalt coverage is reported exactly.
-    let err = craft_custom_mystech(&data, &mut inventory, &plan, true).expect_err("missing beetles");
+    let err =
+        craft_custom_mystech(&data, &mut inventory, &plan, true).expect_err("missing beetles");
     assert_eq!(
         err,
         MystechCraftError::MissingIngredients(vec![
-            MystechIngredient { name: "GreenBeetle".to_string(), count: 8 },
-            MystechIngredient { name: "WhiteBeetle".to_string(), count: 1 },
+            MystechIngredient {
+                name: "GreenBeetle".to_string(),
+                count: 8
+            },
+            MystechIngredient {
+                name: "WhiteBeetle".to_string(),
+                count: 1
+            },
         ])
     );
     // Failed craft consumed nothing.
@@ -229,15 +268,25 @@ fn craft_custom_error_paths() {
 fn recipe_crafting_accepts_cobalt_substitutes() {
     let data = test_data();
     let mut inventory = PartyInventory::default();
-    grant(&mut inventory, &[
-        ("Elementor Host", 1),
-        ("RedBeetle", 2),
-        ("CobaltCrawler", 2),
-    ]);
+    grant(
+        &mut inventory,
+        &[
+            ("Elementor Host", 1),
+            ("RedBeetle", 2),
+            ("CobaltCrawler", 2),
+        ],
+    );
     inventory.active_elementor_host = Some("Elementor Host".to_string());
     // Fireslag needs RedBeetle x2 + GreenBeetle x2; cobalt covers Green.
-    let crafted = craft_mystech(&data, &mut inventory, "Fireslag", true).expect("cobalt covers the GreenBeetle shortfall");
-    assert!(crafted.consumed.contains(&MystechIngredient { name: "CobaltCrawler".to_string(), count: 2 }), "{crafted:?}");
+    let crafted = craft_mystech(&data, &mut inventory, "Fireslag", true)
+        .expect("cobalt covers the GreenBeetle shortfall");
+    assert!(
+        crafted.consumed.contains(&MystechIngredient {
+            name: "CobaltCrawler".to_string(),
+            count: 2
+        }),
+        "{crafted:?}"
+    );
     assert_eq!(inventory.items.get("CobaltCrawler"), None);
     assert_eq!(inventory.items.get("Fireslag"), Some(&1));
 }
@@ -246,14 +295,18 @@ fn recipe_crafting_accepts_cobalt_substitutes() {
 fn custom_devices_survive_save_round_trip() {
     let data = test_data();
     let mut inventory = PartyInventory::default();
-    grant(&mut inventory, &[
-        ("Three-Three-Three Host", 1),
-        ("CyanBeetle", 1),
-        ("GreenBeetle", 8),
-        ("WhiteBeetle", 1),
-    ]);
+    grant(
+        &mut inventory,
+        &[
+            ("Three-Three-Three Host", 1),
+            ("CyanBeetle", 1),
+            ("GreenBeetle", 8),
+            ("WhiteBeetle", 1),
+        ],
+    );
     inventory.active_elementor_host = Some("Three-Three-Three Host".to_string());
-    let custom = craft_custom_mystech(&data, &mut inventory, &freeze_poison_plan(), true).expect("craft");
+    let custom =
+        craft_custom_mystech(&data, &mut inventory, &freeze_poison_plan(), true).expect("craft");
     inventory.equipped_mystech = Some(custom.name.clone());
 
     let dir = std::env::temp_dir().join(format!("anox-custom-save-{}", std::process::id()));
@@ -277,7 +330,10 @@ fn custom_devices_survive_save_round_trip() {
     assert_eq!(restored.name, custom.name);
     assert_eq!(restored.host_item, "Three-Three-Three Host");
     assert_eq!(restored.tier, 3);
-    assert_eq!(restored.functions, vec![MystechElement::Freeze, MystechElement::Poison]);
+    assert_eq!(
+        restored.functions,
+        vec![MystechElement::Freeze, MystechElement::Poison]
+    );
     assert_eq!(restored.nodes.len(), 2);
     assert_eq!(restored.damage(), 250);
     let equipped = resolve_equipped_mystech("/nonexistent-anoxdata", &loaded.inventory)

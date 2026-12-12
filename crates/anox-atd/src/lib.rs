@@ -66,7 +66,10 @@ pub struct AtdSection {
 impl AtdSection {
     /// Looks up a field's value by key (first match, case-sensitive).
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -83,7 +86,10 @@ pub struct AtdFile {
 impl AtdFile {
     /// Looks up a top-level property's value by key (first match).
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.properties.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.properties
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// All sections named `name`, in file order (e.g. all `!bitmap`
@@ -131,7 +137,10 @@ impl AtdFile {
                 continue;
             }
             if let Some(name) = line.strip_prefix('!') {
-                sections.push(AtdSection { name: name.trim().to_string(), fields: Vec::new() });
+                sections.push(AtdSection {
+                    name: name.trim().to_string(),
+                    fields: Vec::new(),
+                });
                 continue;
             }
             let Some(eq) = line.find('=') else {
@@ -145,6 +154,9 @@ impl AtdFile {
             }
         }
 
-        Ok(AtdFile { properties, sections })
+        Ok(AtdFile {
+            properties,
+            sections,
+        })
     }
 }

@@ -108,7 +108,11 @@ pub struct Sp2Sprite {
 pub enum GfxError {
     Truncated(&'static str),
     InvalidHeader(&'static str),
-    UnsupportedFormat { encoding: u8, bits_per_pixel: u8, num_planes: u8 },
+    UnsupportedFormat {
+        encoding: u8,
+        bits_per_pixel: u8,
+        num_planes: u8,
+    },
     MissingPalette,
 }
 
@@ -222,7 +226,8 @@ impl PcxImage {
                 let base = y * row_bytes;
                 let r_plane = &scanlines[base..base + width];
                 let g_plane = &scanlines[base + bytes_per_line..base + bytes_per_line + width];
-                let b_plane = &scanlines[base + 2 * bytes_per_line..base + 2 * bytes_per_line + width];
+                let b_plane =
+                    &scanlines[base + 2 * bytes_per_line..base + 2 * bytes_per_line + width];
                 for x in 0..width {
                     rgb.push(r_plane[x]);
                     rgb.push(g_plane[x]);
@@ -288,10 +293,16 @@ impl Sp2Sprite {
         let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
         let num_frames = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
         if version != 2 {
-            return Err(GfxError::InvalidHeader("unsupported SP2 version (expected 2)"));
+            return Err(GfxError::InvalidHeader(
+                "unsupported SP2 version (expected 2)",
+            ));
         }
         let frames_end = 12usize
-            .checked_add(num_frames.checked_mul(80).ok_or(GfxError::InvalidHeader("SP2 frame count overflow"))?)
+            .checked_add(
+                num_frames
+                    .checked_mul(80)
+                    .ok_or(GfxError::InvalidHeader("SP2 frame count overflow"))?,
+            )
             .ok_or(GfxError::InvalidHeader("SP2 frame count overflow"))?;
         if bytes.len() < frames_end {
             return Err(GfxError::Truncated("SP2 frame array"));
@@ -305,14 +316,27 @@ impl Sp2Sprite {
             let origin_x = i32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
             let origin_y = i32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
             let name_raw = &bytes[off + 16..off + 80];
-            let nul = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+            let nul = name_raw
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_raw.len());
             let name = String::from_utf8_lossy(&name_raw[..nul]).into_owned();
-            frames.push(Sp2Frame { width, height, origin_x, origin_y, name });
+            frames.push(Sp2Frame {
+                width,
+                height,
+                origin_x,
+                origin_y,
+                name,
+            });
         }
 
         let trailing = &bytes[frames_end..];
         let has_trailing_padding = trailing.len() == 80 && trailing.iter().all(|&b| b == 0);
-        Ok(Self { version, frames, has_trailing_padding })
+        Ok(Self {
+            version,
+            frames,
+            has_trailing_padding,
+        })
     }
 }
 
@@ -335,7 +359,11 @@ impl FontGrid {
     /// character `ch` (clamped to printable range), inset by `inset_uv` to
     /// prevent linear-filtering bleed from adjacent cells.
     pub fn glyph_uv(self, ch: char, inset_uv: f32) -> [f32; 4] {
-        let code = if (ch as u32) < 256 { ch as u32 } else { b'?' as u32 };
+        let code = if (ch as u32) < 256 {
+            ch as u32
+        } else {
+            b'?' as u32
+        };
         let col = code % self.cols;
         let row = (code / self.cols) % self.rows;
         let cw = 1.0 / self.cols as f32;

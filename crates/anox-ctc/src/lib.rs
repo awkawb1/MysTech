@@ -709,9 +709,14 @@ impl fmt::Display for CtcError {
             CtcError::TooShort => write!(f, "file too short to contain an SMDL header"),
             CtcError::BadMagic => write!(f, "not an SMDL file (bad magic)"),
             CtcError::UnsupportedVersion(v) => {
-                write!(f, "unsupported SMDL version {v} (only versions 8 and 11 are parsed)")
+                write!(
+                    f,
+                    "unsupported SMDL version {v} (only versions 8 and 11 are parsed)"
+                )
             }
-            CtcError::InvariantViolation(msg) => write!(f, "SMDL structure invariant violated: {msg}"),
+            CtcError::InvariantViolation(msg) => {
+                write!(f, "SMDL structure invariant violated: {msg}")
+            }
             CtcError::SectionOutOfBounds(msg) => write!(f, "SMDL section out of bounds: {msg}"),
         }
     }
@@ -740,7 +745,12 @@ fn read_cstr(slot: &[u8]) -> String {
 /// range is backwards or out of bounds — secondary sections are not as
 /// rock-solid-confirmed as the core container, so malformed-looking real
 /// files should surface as a reportable error, not a crash.
-fn slice_range<'a>(data: &'a [u8], start: usize, end: usize, what: &'static str) -> Result<&'a [u8], CtcError> {
+fn slice_range<'a>(
+    data: &'a [u8],
+    start: usize,
+    end: usize,
+    what: &'static str,
+) -> Result<&'a [u8], CtcError> {
     if end < start || end > data.len() {
         return Err(CtcError::SectionOutOfBounds(what));
     }
@@ -749,7 +759,11 @@ fn slice_range<'a>(data: &'a [u8], start: usize, end: usize, what: &'static str)
 
 /// Splits a byte slice into fixed-size records, erroring if its length
 /// isn't an exact multiple of `N` or doesn't match `count`.
-fn as_records<const N: usize>(bytes: &[u8], count: usize, what: &'static str) -> Result<Vec<[u8; N]>, CtcError> {
+fn as_records<const N: usize>(
+    bytes: &[u8],
+    count: usize,
+    what: &'static str,
+) -> Result<Vec<[u8; N]>, CtcError> {
     if bytes.len() != count * N {
         return Err(CtcError::SectionOutOfBounds(what));
     }
@@ -798,7 +812,9 @@ impl CtcModel {
             ));
         }
         if section_table[15] as usize != data.len() {
-            return Err(CtcError::InvariantViolation("section_table[15] != file length"));
+            return Err(CtcError::InvariantViolation(
+                "section_table[15] != file length",
+            ));
         }
 
         let mut skins = Vec::with_capacity(num_skins as usize);
@@ -812,10 +828,16 @@ impl CtcModel {
         let payload = data[skins_table_end as usize..].to_vec();
 
         let sections = parse_sections(data, &raw, &section_table)?;
-        let vertex_weights = parse_vertex_weights(&sections.stgw_chunk, sections.vertex_block_a.len());
+        let vertex_weights =
+            parse_vertex_weights(&sections.stgw_chunk, sections.vertex_block_a.len());
 
         Ok(Self {
-            header: CtcHeader { version, version_extra, num_skins, raw },
+            header: CtcHeader {
+                version,
+                version_extra,
+                num_skins,
+                raw,
+            },
             skins,
             section_table,
             payload,
@@ -850,7 +872,13 @@ impl CtcModel {
     /// (`[s11..s10)` triangle counts + `[s10..s12)` 12-byte group headers).
     pub fn skin_groups(&self) -> Vec<SkinGroup> {
         let num_skins = self.skins.len();
-        let flat: Vec<u8> = self.sections.per_skin_extra.iter().flatten().copied().collect();
+        let flat: Vec<u8> = self
+            .sections
+            .per_skin_extra
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
         if flat.len() != num_skins * 16 {
             return Vec::new();
         }
@@ -863,7 +891,12 @@ impl CtcModel {
             let count = read_u32_le(counts_bytes, i * 4) as usize;
             let grp = &groups_bytes[i * 12..(i + 1) * 12];
             let name = read_cstr(&grp[..8]);
-            out.push(SkinGroup { name, skin_index: i, first_triangle: cursor, triangle_count: count });
+            out.push(SkinGroup {
+                name,
+                skin_index: i,
+                first_triangle: cursor,
+                triangle_count: count,
+            });
             cursor += count;
         }
         out
@@ -910,14 +943,14 @@ impl CtcModel {
             .iter()
             .map(|b| {
                 let parent_1based = read_u32_le(b, 0) as usize;
-                let parent = if parent_1based == 0 { None } else { Some(parent_1based - 1) };
+                let parent = if parent_1based == 0 {
+                    None
+                } else {
+                    Some(parent_1based - 1)
+                };
                 let child_count = read_u32_le(b, 4);
                 let child_count_duplicate = read_u32_le(b, 8);
-                let rest_offset = [
-                    read_f32_le(b, 12),
-                    read_f32_le(b, 16),
-                    read_f32_le(b, 20),
-                ];
+                let rest_offset = [read_f32_le(b, 12), read_f32_le(b, 16), read_f32_le(b, 20)];
                 let rest_pitch_deg = read_f32_le(b, 24);
                 let rest_bank_deg = read_f32_le(b, 28);
                 let bone_length = read_f32_le(b, 32);
@@ -1019,9 +1052,17 @@ impl CtcModel {
             let mut positions = Vec::with_capacity(count);
             for k in 0..count {
                 let p = pos_base + k * 12;
-                positions.push([read_f32_le(body, p), read_f32_le(body, p + 4), read_f32_le(body, p + 8)]);
+                positions.push([
+                    read_f32_le(body, p),
+                    read_f32_le(body, p + 4),
+                    read_f32_le(body, p + 8),
+                ]);
             }
-            out.push(MorphTarget { name, vertex_indices, positions });
+            out.push(MorphTarget {
+                name,
+                vertex_indices,
+                positions,
+            });
             body_off += needed;
         }
         out
@@ -1063,7 +1104,12 @@ impl CtcModel {
     /// poses), which is why naive-but-wrap-safe per-component lerp is
     /// sufficient here - a full quaternion slerp would only matter for
     /// interpolating across large, non-adjacent rotation gaps.
-    pub fn skin_frame_interpolated(&self, frame_a: usize, frame_b: usize, t: f32) -> Option<Vec<CtcVertex>> {
+    pub fn skin_frame_interpolated(
+        &self,
+        frame_a: usize,
+        frame_b: usize,
+        t: f32,
+    ) -> Option<Vec<CtcVertex>> {
         let tracks = self.interpolated_tracks(frame_a, frame_b, t)?;
         self.skin_from_tracks(&self.vertices(), &tracks)
     }
@@ -1134,7 +1180,12 @@ impl CtcModel {
     /// (see [`CtcModel::skin_frame_interpolated`] for the interpolation
     /// method). Returns `frame_a`'s (or `frame_b`'s) tracks directly,
     /// unblended, when `frame_a == frame_b` or `t` is at an endpoint.
-    fn interpolated_tracks(&self, frame_a: usize, frame_b: usize, t: f32) -> Option<Vec<KeyframeTransform>> {
+    fn interpolated_tracks(
+        &self,
+        frame_a: usize,
+        frame_b: usize,
+        t: f32,
+    ) -> Option<Vec<KeyframeTransform>> {
         if frame_a == frame_b || t <= 0.0 {
             return self.keyframe(frame_a);
         }
@@ -1146,7 +1197,13 @@ impl CtcModel {
         if tracks_a.len() != tracks_b.len() {
             return None;
         }
-        Some(tracks_a.iter().zip(tracks_b.iter()).map(|(a, b)| lerp_keyframe_transform(a, b, t)).collect())
+        Some(
+            tracks_a
+                .iter()
+                .zip(tracks_b.iter())
+                .map(|(a, b)| lerp_keyframe_transform(a, b, t))
+                .collect(),
+        )
     }
 
     /// Blends one [`MorphTarget`] onto bind-pose `vertices` (e.g. from
@@ -1163,7 +1220,9 @@ impl CtcModel {
         }
         let w = weight.min(1.0);
         for (&vi, &target) in morph.vertex_indices.iter().zip(morph.positions.iter()) {
-            let Some(v) = vertices.get_mut(vi as usize) else { continue };
+            let Some(v) = vertices.get_mut(vi as usize) else {
+                continue;
+            };
             for (p, t) in v.position.iter_mut().zip(target.iter()) {
                 *p += (t - *p) * w;
             }
@@ -1174,7 +1233,11 @@ impl CtcModel {
     /// takes bind-pose vertices (optionally pre-morphed) and already-resolved
     /// (or already-blended) per-track transforms, and evaluates the skeleton
     /// + `STGW` weights against them.
-    fn skin_from_tracks(&self, bind_verts: &[CtcVertex], kf_tracks: &[KeyframeTransform]) -> Option<Vec<CtcVertex>> {
+    fn skin_from_tracks(
+        &self,
+        bind_verts: &[CtcVertex],
+        kf_tracks: &[KeyframeTransform],
+    ) -> Option<Vec<CtcVertex>> {
         let weights = self.vertex_weights.as_ref()?;
         let bones = self.skeleton_bones();
         if bones.is_empty() {
@@ -1246,7 +1309,9 @@ impl CtcModel {
             let mut pos = [0.0f32; 3];
             let mut norm = [0.0f32; 3];
             for bw in ws {
-                let Some(m) = skin_mats.get(bw.bone_index as usize) else { continue };
+                let Some(m) = skin_mats.get(bw.bone_index as usize) else {
+                    continue;
+                };
                 let tp = mat4_mul_point(v.position, m);
                 let tn = mat4_mul_vec(v.normal, m);
                 for k in 0..3 {
@@ -1258,7 +1323,10 @@ impl CtcModel {
             if nlen > 1e-6 && nlen.is_finite() {
                 norm = [norm[0] / nlen, norm[1] / nlen, norm[2] / nlen];
             }
-            out.push(CtcVertex { position: pos, normal: norm });
+            out.push(CtcVertex {
+                position: pos,
+                normal: norm,
+            });
         }
         Some(out)
     }
@@ -1268,7 +1336,8 @@ fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut out = [[0.0f32; 4]; 4];
     for i in 0..4 {
         for j in 0..4 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+            out[i][j] =
+                a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
         }
     }
     out
@@ -1304,10 +1373,18 @@ fn lerp_angle_deg(a: f32, b: f32, t: f32) -> f32 {
     a + diff * t
 }
 
-fn lerp_keyframe_transform(a: &KeyframeTransform, b: &KeyframeTransform, t: f32) -> KeyframeTransform {
+fn lerp_keyframe_transform(
+    a: &KeyframeTransform,
+    b: &KeyframeTransform,
+    t: f32,
+) -> KeyframeTransform {
     KeyframeTransform {
-        translation: std::array::from_fn(|i| a.translation[i] + (b.translation[i] - a.translation[i]) * t),
-        rotation_deg: std::array::from_fn(|i| lerp_angle_deg(a.rotation_deg[i], b.rotation_deg[i], t)),
+        translation: std::array::from_fn(|i| {
+            a.translation[i] + (b.translation[i] - a.translation[i]) * t
+        }),
+        rotation_deg: std::array::from_fn(|i| {
+            lerp_angle_deg(a.rotation_deg[i], b.rotation_deg[i], t)
+        }),
     }
 }
 
@@ -1318,9 +1395,24 @@ fn hpb_translation_matrix(t: [f32; 3], rot_deg: [f32; 3]) -> [[f32; 4]; 4] {
     let (sp, cp) = rot_deg[1].to_radians().sin_cos();
     let (sb, cb) = rot_deg[2].to_radians().sin_cos();
 
-    let rh = [[ch, 0.0, -sh, 0.0], [0.0, 1.0, 0.0, 0.0], [sh, 0.0, ch, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let rp = [[1.0, 0.0, 0.0, 0.0], [0.0, cp, sp, 0.0], [0.0, -sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let rb = [[cb, sb, 0.0, 0.0], [-sb, cb, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rh = [
+        [ch, 0.0, -sh, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [sh, 0.0, ch, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rp = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, cp, sp, 0.0],
+        [0.0, -sp, cp, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rb = [
+        [cb, sb, 0.0, 0.0],
+        [-sb, cb, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
 
     let mut m = mat4_mul(&mat4_mul(&rb, &rp), &rh);
     m[3][0] = t[0];
@@ -1334,7 +1426,10 @@ fn hpb_translation_matrix(t: [f32; 3], rot_deg: [f32; 3]) -> [[f32; 4]; 4] {
 /// start with `"STGW"`, if any entry's `count`/`weight` look implausible,
 /// or if the parse doesn't consume the chunk exactly - matches all
 /// 140/140 real `version == 11` files; see the module docs.
-fn parse_vertex_weights(stgw_chunk: &[u8], expected_entries: usize) -> Option<Vec<Vec<BoneWeight>>> {
+fn parse_vertex_weights(
+    stgw_chunk: &[u8],
+    expected_entries: usize,
+) -> Option<Vec<Vec<BoneWeight>>> {
     if !stgw_chunk.starts_with(b"STGW") {
         return None;
     }
@@ -1374,22 +1469,44 @@ fn parse_vertex_weights(stgw_chunk: &[u8], expected_entries: usize) -> Option<Ve
     Some(entries)
 }
 
-fn parse_sections(data: &[u8], raw: &[u32; 19], st: &[u32; SECTION_TABLE_LEN]) -> Result<CtcSections, CtcError> {
+fn parse_sections(
+    data: &[u8],
+    raw: &[u32; 19],
+    st: &[u32; SECTION_TABLE_LEN],
+) -> Result<CtcSections, CtcError> {
     let s = |i: usize| st[i] as usize;
     let r = |i: usize| raw[i] as usize;
 
-    let vertex_block_a = as_records(slice_range(data, s(0), s(1), "vertex_block_a")?, r(5), "vertex_block_a")?;
-    let vertex_block_b = as_records(slice_range(data, s(1), s(2), "vertex_block_b")?, r(5), "vertex_block_b")?;
+    let vertex_block_a = as_records(
+        slice_range(data, s(0), s(1), "vertex_block_a")?,
+        r(5),
+        "vertex_block_a",
+    )?;
+    let vertex_block_b = as_records(
+        slice_range(data, s(1), s(2), "vertex_block_b")?,
+        r(5),
+        "vertex_block_b",
+    )?;
     let section_c = slice_range(data, s(2), s(3), "section_c")?.to_vec();
-    let tri_block = as_records(slice_range(data, s(3), s(4), "tri_block")?, r(6), "tri_block")?;
+    let tri_block = as_records(
+        slice_range(data, s(3), s(4), "tri_block")?,
+        r(6),
+        "tri_block",
+    )?;
     if r(6) != r(7) * 3 {
         return Err(CtcError::InvariantViolation("raw[6] != 3 * raw[7]"));
     }
     let expected_sc_len = (r(6) * 2 + 3) & !3;
     if section_c.len() != expected_sc_len {
-        return Err(CtcError::InvariantViolation("section_c length != 4-byte-padded 2*raw[6]"));
+        return Err(CtcError::InvariantViolation(
+            "section_c length != 4-byte-padded 2*raw[6]",
+        ));
     }
-    let block_164 = as_records(slice_range(data, s(4), s(5), "block_164")?, r(11), "block_164")?;
+    let block_164 = as_records(
+        slice_range(data, s(4), s(5), "block_164")?,
+        r(11),
+        "block_164",
+    )?;
     let stgw_chunk = slice_range(data, s(5), s(6), "stgw_chunk")?.to_vec();
     let block_g = as_records(slice_range(data, s(6), s(7), "block_g")?, r(10), "block_g")?;
     // section_table[8] is opaque/uninitialized (see module docs) - skip it
@@ -1398,8 +1515,13 @@ fn parse_sections(data: &[u8], raw: &[u32; 19], st: &[u32; SECTION_TABLE_LEN]) -
     // [s9..s11) holds morph targets (names_and_data); [s11..s10) holds
     // skin_tri_counts (num_skins * 4); [s10..s12) holds skin_groups (num_skins * 12).
     let names_and_data = slice_range(data, s(9), s(11), "names_and_data")?.to_vec();
-    let per_skin_extra = as_records(slice_range(data, s(11), s(12), "per_skin_extra")?, r(4), "per_skin_extra")?;
-    let bones: Vec<[u8; 28]> = as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
+    let per_skin_extra = as_records(
+        slice_range(data, s(11), s(12), "per_skin_extra")?,
+        r(4),
+        "per_skin_extra",
+    )?;
+    let bones: Vec<[u8; 28]> =
+        as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
     let bones: Vec<BoneRecord> = bones.iter().map(BoneRecord::from_bytes).collect();
 
     // section_table[14] is sometimes bogus (observed 0), so the
@@ -1407,12 +1529,22 @@ fn parse_sections(data: &[u8], raw: &[u32; 19], st: &[u32; SECTION_TABLE_LEN]) -
     // of read from the table, then cross-checked against the file length
     // (== section_table[15], already validated above).
     let frame_end = s(13) + r(7) * 40;
-    let frames = as_records(slice_range(data, s(13), frame_end, "frames")?, r(7), "frames")?;
+    let frames = as_records(
+        slice_range(data, s(13), frame_end, "frames")?,
+        r(7),
+        "frames",
+    )?;
     let frame_tail_len = r(17) * 4;
     if frame_end + frame_tail_len != data.len() {
-        return Err(CtcError::InvariantViolation("s13 + raw[7]*40 + raw[17]*4 != file length"));
+        return Err(CtcError::InvariantViolation(
+            "s13 + raw[7]*40 + raw[17]*4 != file length",
+        ));
     }
-    let frame_tail = as_records(slice_range(data, frame_end, data.len(), "frame_tail")?, r(17), "frame_tail")?;
+    let frame_tail = as_records(
+        slice_range(data, frame_end, data.len(), "frame_tail")?,
+        r(17),
+        "frame_tail",
+    )?;
 
     Ok(CtcSections {
         vertex_block_a,
@@ -1476,7 +1608,12 @@ fn parse_legacy_v8(data: &[u8], version_extra: u16) -> Result<CtcModel, CtcError
     let mut skins = Vec::with_capacity(num_skins as usize);
     for i in 0..num_skins as usize {
         let start = skins_start as usize + i * SKIN_SLOT_LEN;
-        skins.push(read_cstr(slice_range(data, start, start + SKIN_SLOT_LEN, "skins")?));
+        skins.push(read_cstr(slice_range(
+            data,
+            start,
+            start + SKIN_SLOT_LEN,
+            "skins",
+        )?));
     }
 
     let sections = parse_sections_v8(data, &raw16, &table)?;
@@ -1514,18 +1651,36 @@ fn parse_sections_v8(
     let s = |i: usize| st[i] as usize;
     let r = |i: usize| raw[i] as usize;
 
-    let vertex_block_a = as_records(slice_range(data, s(0), s(1), "vertex_block_a")?, r(5), "vertex_block_a")?;
-    let vertex_block_b = as_records(slice_range(data, s(1), s(2), "vertex_block_b")?, r(5), "vertex_block_b")?;
+    let vertex_block_a = as_records(
+        slice_range(data, s(0), s(1), "vertex_block_a")?,
+        r(5),
+        "vertex_block_a",
+    )?;
+    let vertex_block_b = as_records(
+        slice_range(data, s(1), s(2), "vertex_block_b")?,
+        r(5),
+        "vertex_block_b",
+    )?;
     let section_c = slice_range(data, s(2), s(3), "section_c")?.to_vec();
-    let tri_block = as_records(slice_range(data, s(3), s(4), "tri_block")?, r(6), "tri_block")?;
+    let tri_block = as_records(
+        slice_range(data, s(3), s(4), "tri_block")?,
+        r(6),
+        "tri_block",
+    )?;
     if r(6) != r(7) * 3 {
         return Err(CtcError::InvariantViolation("raw[6] != 3 * raw[7]"));
     }
     let expected_sc_len = (r(6) * 2 + 3) & !3;
     if section_c.len() != expected_sc_len {
-        return Err(CtcError::InvariantViolation("section_c length != 4-byte-padded 2*raw[6]"));
+        return Err(CtcError::InvariantViolation(
+            "section_c length != 4-byte-padded 2*raw[6]",
+        ));
     }
-    let block_164 = as_records(slice_range(data, s(4), s(5), "block_164")?, r(11), "block_164")?;
+    let block_164 = as_records(
+        slice_range(data, s(4), s(5), "block_164")?,
+        r(11),
+        "block_164",
+    )?;
     let stgw_chunk = slice_range(data, s(5), s(6), "stgw_chunk")?.to_vec();
     let block_g = as_records(slice_range(data, s(6), s(7), "block_g")?, r(10), "block_g")?;
     // table[8] is opaque/uninitialized - skip entirely, span straight from
@@ -1554,7 +1709,8 @@ fn parse_sections_v8(
     flat.resize(r(4) * 16, 0);
     let per_skin_extra = as_records(&flat, r(4), "per_skin_extra")?;
 
-    let bones: Vec<[u8; 28]> = as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
+    let bones: Vec<[u8; 28]> =
+        as_records(slice_range(data, s(12), s(13), "bones")?, r(15), "bones")?;
     let bones: Vec<BoneRecord> = bones.iter().map(BoneRecord::from_bytes).collect();
 
     // There is no separate stored frame_tail count in this header version
@@ -1562,7 +1718,11 @@ fn parse_sections_v8(
     // remains after the fixed-size `frames` region, exactly like v11's
     // arithmetic (not table-driven) frame/frame_tail split.
     let frame_end = s(13) + r(7) * 40;
-    let frames = as_records(slice_range(data, s(13), frame_end, "frames")?, r(7), "frames")?;
+    let frames = as_records(
+        slice_range(data, s(13), frame_end, "frames")?,
+        r(7),
+        "frames",
+    )?;
     let frame_tail_bytes = slice_range(data, frame_end, data.len(), "frame_tail")?;
     if !frame_tail_bytes.len().is_multiple_of(4) {
         return Err(CtcError::InvariantViolation(

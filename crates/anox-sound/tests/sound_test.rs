@@ -47,7 +47,10 @@ fn parses_scn_dialogue_descriptors() {
             (2, "dialog\\boots\\magpie\\sockg.lip".to_string()),
         ]
     );
-    assert!(matches!(SoundScene::parse(b"actor1=foo\n"), Err(SoundError::MissingField("soundfile"))));
+    assert!(matches!(
+        SoundScene::parse(b"actor1=foo\n"),
+        Err(SoundError::MissingField("soundfile"))
+    ));
 }
 
 #[test]
@@ -110,8 +113,8 @@ fn optional_retail_fixtures_parse_cleanly() {
 
 #[test]
 fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
-    use std::sync::Arc;
     use anox_sound::{AudioClip, AudioMixer, MIXER_SAMPLE_RATE};
+    use std::sync::Arc;
 
     // Synthesize a 440 Hz sine wave at 22,050 Hz mono (half mixer rate) so
     // linear resampling, mono->stereo panning, looping, and spectrum metering
@@ -120,7 +123,11 @@ fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
     let samples: Vec<f32> = (0..2205)
         .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.6)
         .collect();
-    let music = Arc::new(AudioClip { channels: 1, sample_rate: sr, samples });
+    let music = Arc::new(AudioClip {
+        channels: 1,
+        sample_rate: sr,
+        samples,
+    });
 
     let mut mixer = AudioMixer::new(MIXER_SAMPLE_RATE);
     mixer.play_music(Arc::clone(&music), 0.8, true);
@@ -129,10 +136,20 @@ fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
 
     let mut buf = vec![0.0f32; 1024 * 2];
     let meters = mixer.mix_into(&mut buf);
-    assert!(meters.peak_l > 0.3 && meters.peak_r > 0.2, "expected audible mixed stereo signal: {meters:?}");
-    assert!(meters.peak_l > meters.peak_r, "expected left-panned SFX to push peak_l > peak_r");
+    assert!(
+        meters.peak_l > 0.3 && meters.peak_r > 0.2,
+        "expected audible mixed stereo signal: {meters:?}"
+    );
+    assert!(
+        meters.peak_l > meters.peak_r,
+        "expected left-panned SFX to push peak_l > peak_r"
+    );
     // 440 Hz maps right onto band 5 (450 Hz) -> should carry strong spectral energy.
-    assert!(meters.bands[5] > 0.15, "expected 440 Hz energy in band 5, got {:?}", meters.bands);
+    assert!(
+        meters.bands[5] > 0.15,
+        "expected 440 Hz energy in band 5, got {:?}",
+        meters.bands
+    );
 
     // After ~0.2s of mixing, one-shot 0.1s SFX finishes while looping music stays active.
     for _ in 0..10 {
@@ -144,14 +161,24 @@ fn software_mixer_resamples_loops_and_meters_stereo_pcm() {
 
 #[test]
 fn named_looping_sfx_stops_by_name_and_music_pauses() {
-    use std::sync::Arc;
     use anox_sound::{AudioClip, AudioMixer, MIXER_SAMPLE_RATE};
+    use std::sync::Arc;
 
     let samples: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
-    let clip = Arc::new(AudioClip { channels: 1, sample_rate: 44_100, samples });
+    let clip = Arc::new(AudioClip {
+        channels: 1,
+        sample_rate: 44_100,
+        samples,
+    });
 
     let mut mixer = AudioMixer::new(MIXER_SAMPLE_RATE);
-    mixer.play_named_sfx(Arc::clone(&clip), 0.7, 0.0, true, "games/biggun/ambient.wav");
+    mixer.play_named_sfx(
+        Arc::clone(&clip),
+        0.7,
+        0.0,
+        true,
+        "games/biggun/ambient.wav",
+    );
     mixer.play_sfx(Arc::clone(&clip), 0.7, 0.0);
     assert_eq!(mixer.active_voice_count(), 2);
 
@@ -172,20 +199,30 @@ fn named_looping_sfx_stops_by_name_and_music_pauses() {
     mixer.pause_music();
     assert!(mixer.music_paused());
     let meters = mixer.mix_into(&mut buf);
-    assert!(meters.peak_l < 0.05 && meters.peak_r < 0.05, "paused music must be silent, got {meters:?}");
+    assert!(
+        meters.peak_l < 0.05 && meters.peak_r < 0.05,
+        "paused music must be silent, got {meters:?}"
+    );
     let held = mixer.music_position_sec();
     let _ = mixer.mix_into(&mut buf);
-    assert_eq!(mixer.music_position_sec(), held, "paused music position must not advance");
+    assert_eq!(
+        mixer.music_position_sec(),
+        held,
+        "paused music position must not advance"
+    );
     mixer.resume_music();
     assert!(!mixer.music_paused());
     let _ = mixer.mix_into(&mut buf);
-    assert!(mixer.music_position_sec() > held, "resumed music must advance again");
+    assert!(
+        mixer.music_position_sec() > held,
+        "resumed music must advance again"
+    );
 }
 
 #[test]
 fn finite_music_play_count_repeats_exactly_the_requested_number_of_times() {
-    use std::sync::Arc;
     use anox_sound::{AudioClip, AudioMixer};
+    use std::sync::Arc;
 
     let clip = Arc::new(AudioClip {
         channels: 1,

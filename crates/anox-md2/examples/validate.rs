@@ -38,7 +38,9 @@ fn triangle_multiset(tris: impl Iterator<Item = [u16; 3]>) -> HashMap<[u16; 3], 
 }
 
 fn main() {
-    let path = env::args().nth(1).expect("usage: validate <path-to-MODELS.dat>");
+    let path = env::args()
+        .nth(1)
+        .expect("usage: validate <path-to-MODELS.dat>");
     let mut archive = AdatArchive::open(&path).expect("open MODELS.dat");
 
     let names: Vec<String> = archive
@@ -89,7 +91,10 @@ fn main() {
                     "{name}: skin_strip_counts len != num_skins"
                 );
                 for r in model.header.resolution {
-                    assert!(r.is_finite() && r > 0.0, "{name}: non-positive/non-finite resolution {r}");
+                    assert!(
+                        r.is_finite() && r > 0.0,
+                        "{name}: non-positive/non-finite resolution {r}"
+                    );
                 }
                 if model.skins.len() > 1 {
                     multi_skin_models += 1;
@@ -97,14 +102,21 @@ fn main() {
 
                 // Validate surface groups (glcmds partitioned by skin_strip_counts).
                 let groups = model.surface_groups();
-                assert_eq!(groups.len(), model.skins.len(), "{name}: surface_groups len != skins len");
+                assert_eq!(
+                    groups.len(),
+                    model.skins.len(),
+                    "{name}: surface_groups len != skins len"
+                );
                 total_surface_groups += groups.len() as u64;
 
                 let mut induced = Vec::new();
                 for (si, g) in groups.iter().enumerate() {
                     assert_eq!(g.skin_index, si);
                     assert!(g.strip_count > 0, "{name}: skin {si} has 0 strips");
-                    assert!(!g.triangles.is_empty(), "{name}: skin {si} produced 0 triangles");
+                    assert!(
+                        !g.triangles.is_empty(),
+                        "{name}: skin {si} produced 0 triangles"
+                    );
                     for tri in &g.triangles {
                         let mut verts = [0u16; 3];
                         for (c_idx, corner) in tri.corners.iter().enumerate() {
@@ -141,10 +153,14 @@ fn main() {
                     cursor += count.unsigned_abs() as usize * 3;
                 }
                 let strip_sum: usize = model.skin_strip_counts.iter().map(|&c| c as usize).sum();
-                assert_eq!(strip_sum, total_strips, "{name}: sum(skin_strip_counts) != total glcmds strips");
+                assert_eq!(
+                    strip_sum, total_strips,
+                    "{name}: sum(skin_strip_counts) != total glcmds strips"
+                );
 
                 let induced_counts = triangle_multiset(induced.into_iter());
-                let real_counts = triangle_multiset(model.triangles.iter().map(|t| t.vertex_indices));
+                let real_counts =
+                    triangle_multiset(model.triangles.iter().map(|t| t.vertex_indices));
                 glcmds_checked += 1;
                 if induced_counts != real_counts {
                     glcmds_mismatches.push(name.clone());
@@ -186,7 +202,10 @@ fn main() {
     );
     assert_eq!(failed, 0, "every real retail .md2 should parse cleanly");
 
-    println!("glcmds_checked={glcmds_checked} glcmds_mismatches={}", glcmds_mismatches.len());
+    println!(
+        "glcmds_checked={glcmds_checked} glcmds_mismatches={}",
+        glcmds_mismatches.len()
+    );
     let unexpected: Vec<&String> = glcmds_mismatches
         .iter()
         .filter(|n| !KNOWN_GLCMDS_DEGENERATE_MISMATCHES.contains(&n.as_str()))

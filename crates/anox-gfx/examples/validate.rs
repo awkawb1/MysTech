@@ -29,7 +29,12 @@ fn main() {
     let mut sp2_resolved_in_sprites = 0usize;
 
     let sprite_names: HashSet<String> = AdatArchive::open(Path::new(&data_dir).join("SPRITES.dat"))
-        .map(|a| a.entries().iter().map(|e| e.name.to_ascii_lowercase()).collect())
+        .map(|a| {
+            a.entries()
+                .iter()
+                .map(|e| e.name.to_ascii_lowercase())
+                .collect()
+        })
         .unwrap_or_default();
 
     for archive_name in ["GRAPHICS.dat", "GAMEFLOW.dat"] {
@@ -42,7 +47,9 @@ fn main() {
         for name in &entries {
             let lc = name.to_ascii_lowercase();
             if lc.ends_with(".pcx") {
-                let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+                let bytes = archive
+                    .extract(name)
+                    .unwrap_or_else(|e| panic!("extract {name}: {e}"));
                 match PcxImage::parse(&bytes) {
                     Ok(img) => {
                         pcx_ok += 1;
@@ -59,13 +66,16 @@ fn main() {
                     }
                 }
             } else if lc.ends_with(".sp2") {
-                let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+                let bytes = archive
+                    .extract(name)
+                    .unwrap_or_else(|e| panic!("extract {name}: {e}"));
                 match Sp2Sprite::parse(&bytes) {
                     Ok(sp2) => {
                         sp2_ok += 1;
                         for f in &sp2.frames {
                             sp2_frames += 1;
-                            if sprite_names.contains(&f.sprites_archive_name().to_ascii_lowercase()) {
+                            if sprite_names.contains(&f.sprites_archive_name().to_ascii_lowercase())
+                            {
                                 sp2_resolved_in_sprites += 1;
                             }
                         }

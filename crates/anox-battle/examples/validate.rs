@@ -26,14 +26,17 @@ fn main() {
 
     let entries: Vec<String> = archive.entries().iter().map(|e| e.name.clone()).collect();
 
-    let (mut bed_ok, mut bed_fail, mut managers, mut positions, mut edges, mut spawns) = (0, 0, 0, 0, 0, 0);
+    let (mut bed_ok, mut bed_fail, mut managers, mut positions, mut edges, mut spawns) =
+        (0, 0, 0, 0, 0, 0);
     let (mut ai_ok, mut ai_fail, mut total_rules, mut total_actions) = (0, 0, 0, 0);
     let mut verbs: BTreeMap<String, usize> = BTreeMap::new();
 
     for name in &entries {
         let lc = name.to_ascii_lowercase();
         if lc.ends_with(".bed") || lc.ends_with(".bed_old") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match BattleEncounter::parse(&bytes) {
                 Ok(enc) => {
                     bed_ok += 1;
@@ -41,7 +44,11 @@ fn main() {
                         managers += 1;
                     }
                     positions += enc.positions.len();
-                    edges += enc.positions.iter().map(|p| p.adjacency.len()).sum::<usize>();
+                    edges += enc
+                        .positions
+                        .iter()
+                        .map(|p| p.adjacency.len())
+                        .sum::<usize>();
                     spawns += enc.spawns.len();
                 }
                 Err(e) => {
@@ -50,7 +57,9 @@ fn main() {
                 }
             }
         } else if lc.ends_with(".txt") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match AiScript::parse(&bytes) {
                 Ok(ai) => {
                     ai_ok += 1;

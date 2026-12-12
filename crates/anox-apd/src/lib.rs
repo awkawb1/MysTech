@@ -248,13 +248,21 @@ impl Generator {
         }
         if age_ms <= self.color[0].time_ms as f32 || self.color.len() == 1 {
             let c = self.color[0].value;
-            return [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+            return [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ];
         }
         for pair in self.color.windows(2) {
             let t0 = pair[0].time_ms as f32;
             let t1 = pair[1].time_ms as f32;
             if age_ms <= t1 {
-                let f = if (t1 - t0).abs() < 1e-4 { 1.0 } else { (age_ms - t0) / (t1 - t0) };
+                let f = if (t1 - t0).abs() < 1e-4 {
+                    1.0
+                } else {
+                    (age_ms - t0) / (t1 - t0)
+                };
                 let a = pair[0].value;
                 let b = pair[1].value;
                 return [
@@ -265,12 +273,18 @@ impl Generator {
             }
         }
         let c = self.color.last().unwrap().value;
-        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+        [
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+        ]
     }
 
     /// Evaluates interpolated particle radius (world units) at age `age_ms`.
     pub fn sample_radius(&self, age_ms: f32) -> f32 {
-        sample_curve_f32(&self.radius, age_ms, |v| *v).unwrap_or(8.0).max(0.0)
+        sample_curve_f32(&self.radius, age_ms, |v| *v)
+            .unwrap_or(8.0)
+            .max(0.0)
     }
 
     /// Evaluates step-held UV sub-rectangle `[s1, t1, s2, t2]` at age `age_ms`.
@@ -288,7 +302,9 @@ impl Generator {
 
     /// Evaluates continuous emission rate (particles/sec) at emitter time `t_ms`.
     pub fn sample_flow(&self, t_ms: f32) -> f32 {
-        sample_curve_f32(&self.flow, t_ms, |v| *v).unwrap_or(0.0).max(0.0)
+        sample_curve_f32(&self.flow, t_ms, |v| *v)
+            .unwrap_or(0.0)
+            .max(0.0)
     }
 
     /// Evaluates `(min_vel, max_vel)` at emitter time `t_ms`.
@@ -358,9 +374,19 @@ pub struct ApdFile {
 pub enum ApdError {
     InvalidUtf8(String),
     MissingMagic,
-    MalformedLine { line: usize, detail: String },
-    InvalidNumber { line: usize, field: &'static str, value: String },
-    UnknownKey { line: usize, key: String },
+    MalformedLine {
+        line: usize,
+        detail: String,
+    },
+    InvalidNumber {
+        line: usize,
+        field: &'static str,
+        value: String,
+    },
+    UnknownKey {
+        line: usize,
+        key: String,
+    },
 }
 
 impl fmt::Display for ApdError {
@@ -406,23 +432,38 @@ pub fn parse_c_int(s: &str) -> Option<i64> {
 fn parse_i32_field(line: usize, field: &'static str, s: &str) -> Result<i32, ApdError> {
     parse_c_int(s)
         .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| ApdError::InvalidNumber { line, field, value: s.to_string() })
+        .ok_or_else(|| ApdError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })
 }
 
 fn parse_u32_field(line: usize, field: &'static str, s: &str) -> Result<u32, ApdError> {
     parse_c_int(s)
         .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| ApdError::InvalidNumber { line, field, value: s.to_string() })
+        .ok_or_else(|| ApdError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })
 }
 
 fn parse_f32_field(line: usize, field: &'static str, s: &str) -> Result<f32, ApdError> {
-    let v = s.trim().parse::<f32>().map_err(|_| ApdError::InvalidNumber {
-        line,
-        field,
-        value: s.to_string(),
-    })?;
+    let v = s
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| ApdError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        })?;
     if !v.is_finite() {
-        return Err(ApdError::InvalidNumber { line, field, value: s.to_string() });
+        return Err(ApdError::InvalidNumber {
+            line,
+            field,
+            value: s.to_string(),
+        });
     }
     Ok(v)
 }
@@ -476,14 +517,20 @@ impl ApdFile {
                 continue;
             }
 
-            let gen = generators.last_mut().ok_or_else(|| ApdError::MalformedLine {
-                line: line_no,
-                detail: format!("`{key}` appeared before any `generator` header"),
-            })?;
+            let gen = generators
+                .last_mut()
+                .ok_or_else(|| ApdError::MalformedLine {
+                    line: line_no,
+                    detail: format!("`{key}` appeared before any `generator` header"),
+                })?;
 
             if key == "gentexture" {
                 let tex = raw_rest.trim();
-                gen.texture_name = if tex.is_empty() { None } else { Some(tex.to_string()) };
+                gen.texture_name = if tex.is_empty() {
+                    None
+                } else {
+                    Some(tex.to_string())
+                };
                 continue;
             }
 
@@ -554,7 +601,8 @@ impl ApdFile {
                 }
                 "gennorm" => {
                     expect_len(1)?;
-                    gen.normal_mode = NormalMode::from_i32(parse_i32_field(line_no, "gennorm", args[0])?);
+                    gen.normal_mode =
+                        NormalMode::from_i32(parse_i32_field(line_no, "gennorm", args[0])?);
                 }
                 "genrandloop" => {
                     expect_len(2)?;
@@ -612,7 +660,11 @@ impl ApdFile {
                     gen.color.push(Keyframe {
                         time_ms: parse_i32_field(line_no, "color.time", args[0])?,
                         flags: parse_u32_field(line_no, "color.flags", args[1])?,
-                        value: [((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8],
+                        value: [
+                            ((rgb >> 16) & 0xFF) as u8,
+                            ((rgb >> 8) & 0xFF) as u8,
+                            (rgb & 0xFF) as u8,
+                        ],
                     });
                 }
                 "radius" => {
@@ -675,7 +727,10 @@ impl ApdFile {
                     });
                 }
                 other => {
-                    return Err(ApdError::UnknownKey { line: line_no, key: other.to_string() });
+                    return Err(ApdError::UnknownKey {
+                        line: line_no,
+                        key: other.to_string(),
+                    });
                 }
             }
         }
@@ -686,7 +741,12 @@ impl ApdFile {
     /// Deterministically simulates every generator in this `.apd` at `origin`
     /// from `t = 0` up to `time_sec`, returning all currently-alive particles
     /// ready to be rendered as billboards.
-    pub fn sample_particles(&self, origin: [f32; 3], time_sec: f32, seed: u64) -> Vec<ParticleInstance> {
+    pub fn sample_particles(
+        &self,
+        origin: [f32; 3],
+        time_sec: f32,
+        seed: u64,
+    ) -> Vec<ParticleInstance> {
         let mut out = Vec::new();
         if time_sec < 0.0 || !time_sec.is_finite() {
             return out;
@@ -702,7 +762,11 @@ impl ApdFile {
             let tex = gen.texture_archive_path();
             let additive = gen.is_additive();
 
-            let mut rng = SplitMix64(seed ^ ((gen_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let mut rng = SplitMix64(
+                seed ^ ((gen_idx as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+            );
 
             // Collect spawn timestamps `(spawn_time_sec, emitter_local_ms)` up to `time_sec`.
             let mut spawns: Vec<(f32, f32)> = Vec::new();
@@ -762,7 +826,14 @@ impl ApdFile {
                 let age = time_sec - t_spawn;
                 if age < 0.0 || age > life {
                     // Still consume deterministic RNG draws per spawn for stability.
-                    let _ = (rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32());
+                    let _ = (
+                        rng.next_f32(),
+                        rng.next_f32(),
+                        rng.next_f32(),
+                        rng.next_f32(),
+                        rng.next_f32(),
+                        rng.next_f32(),
+                    );
                     continue;
                 }
 

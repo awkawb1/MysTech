@@ -49,10 +49,15 @@ fn main() {
                 assert!(!file.objects.is_empty(), "{name}: parsed 0 objects");
                 for obj in &file.objects {
                     if matches!(obj.kind, GdbKind::Other(_)) {
-                        eprintln!("WARN: unknown kind {} on `{}` in {name}", obj.kind, obj.name);
+                        eprintln!(
+                            "WARN: unknown kind {} on `{}` in {name}",
+                            obj.kind, obj.name
+                        );
                         unknown_kinds += 1;
                     }
-                    *kind_counts.entry(obj.kind.as_str().to_string()).or_default() += 1;
+                    *kind_counts
+                        .entry(obj.kind.as_str().to_string())
+                        .or_default() += 1;
                     if let Some(ty) = obj.object_type() {
                         *type_counts.entry(ty.to_string()).or_default() += 1;
                     }
@@ -62,7 +67,9 @@ fn main() {
                     }
                     for field in &obj.fields {
                         total_fields += 1;
-                        *field_type_counts.entry(field.value.type_name()).or_default() += 1;
+                        *field_type_counts
+                            .entry(field.value.type_name())
+                            .or_default() += 1;
                     }
                 }
                 db.add_file(name.clone(), file);
@@ -101,9 +108,15 @@ fn main() {
     let party: Vec<&str> = db.npcs().map(|o| o.name.as_str()).collect();
     println!("Party NPCs ({}): {:?}", party.len(), party);
     assert!(db.get("Boots").is_some(), "expected party NPC Boots");
-    assert!(db.get("Global_Default_Values").is_some(), "expected Global_Default_Values");
+    assert!(
+        db.get("Global_Default_Values").is_some(),
+        "expected Global_Default_Values"
+    );
     assert!(db.get("Fireslag").is_some(), "expected MysTech Fireslag");
-    assert!(db.get("El Puño Toy").is_some(), "expected Windows-1252 `El Puño Toy`");
+    assert!(
+        db.get("El Puño Toy").is_some(),
+        "expected Windows-1252 `El Puño Toy`"
+    );
     assert_eq!(
         db.get("Snow Snake").and_then(|o| o.get_float("wisdom")),
         Some(10.0),
@@ -119,11 +132,18 @@ fn main() {
         if let Some(entries) = m.battle_drop() {
             drop_monsters += 1;
             if entries.is_empty() {
-                eprintln!("WARN: `{}` battle_drop parsed to 0 entries from {:?}", m.name, m.get_str("battle_drop"));
+                eprintln!(
+                    "WARN: `{}` battle_drop parsed to 0 entries from {:?}",
+                    m.name,
+                    m.get_str("battle_drop")
+                );
                 drop_parse_empty += 1;
             }
             drop_entries += entries.len();
-            drop_money_entries += entries.iter().filter(|e| matches!(e, anox_gdb::DropEntry::Money { .. })).count();
+            drop_money_entries += entries
+                .iter()
+                .filter(|e| matches!(e, anox_gdb::DropEntry::Money { .. }))
+                .count();
         }
     }
     println!(
@@ -144,21 +164,32 @@ fn main() {
     let mut element_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut tier_counts: BTreeMap<u8, usize> = BTreeMap::new();
     for o in db.mystech() {
-        if let (Some(elem), Some(tier)) = (anox_gdb::mystech_element(o), anox_gdb::mystech_tier(o)) {
+        if let (Some(elem), Some(tier)) = (anox_gdb::mystech_element(o), anox_gdb::mystech_tier(o))
+        {
             mystech_classified += 1;
             *element_counts.entry(elem.label()).or_default() += 1;
             *tier_counts.entry(tier).or_default() += 1;
         }
     }
-    println!("mystech: {mystech_classified}/{} #mystech objects classified as real attack devices", db.mystech().count());
+    println!(
+        "mystech: {mystech_classified}/{} #mystech objects classified as real attack devices",
+        db.mystech().count()
+    );
     println!("  elements: {element_counts:?}");
     println!("  tiers: {tier_counts:?}");
-    assert_eq!(mystech_classified, 40, "expected exactly 40 real mystech attack devices (8 elements x 5 tiers)");
+    assert_eq!(
+        mystech_classified, 40,
+        "expected exactly 40 real mystech attack devices (8 elements x 5 tiers)"
+    );
     for count in element_counts.values() {
-        assert_eq!(*count, 5, "expected every elemental family to have exactly 5 power tiers");
+        assert_eq!(
+            *count, 5,
+            "expected every elemental family to have exactly 5 power tiers"
+        );
     }
     assert_eq!(
-        db.get("FreezeCubist").and_then(|o| Some((anox_gdb::mystech_element(o)?, anox_gdb::mystech_tier(o)?))),
+        db.get("FreezeCubist")
+            .and_then(|o| Some((anox_gdb::mystech_element(o)?, anox_gdb::mystech_tier(o)?))),
         Some((anox_gdb::MystechElement::Freeze, 3)),
         "expected FreezeCubist to classify as Freeze tier 3 (great, buy_value=2000)"
     );
@@ -169,7 +200,9 @@ fn main() {
     let mut hex_total = 0usize;
     for o in db.mystech() {
         hex_total += o.hex_nodes().len();
-        let Some(host) = o.mystech_host() else { continue };
+        let Some(host) = o.mystech_host() else {
+            continue;
+        };
         host_count += 1;
         let group_sizes: Vec<u32> = host.functions.iter().map(|g| g.len() as u32).collect();
         let mut padded = group_sizes.clone();
@@ -189,8 +222,14 @@ fn main() {
         );
     }
     println!("hex core: {host_count} hosts, {hex_total} device HexNode requirements");
-    assert_eq!(host_count, 13, "expected exactly 13 get_host Hex Core hosts");
-    assert_eq!(hex_total, 128, "expected exactly 128 HexNode requirement fields across devices");
+    assert_eq!(
+        host_count, 13,
+        "expected exactly 13 get_host Hex Core hosts"
+    );
+    assert_eq!(
+        hex_total, 128,
+        "expected exactly 128 HexNode requirement fields across devices"
+    );
     assert_eq!(
         db.get("Fireslag").map(|o| o.hex_nodes()),
         Some(vec![anox_gdb::HexNodeReq {
@@ -209,17 +248,22 @@ fn main() {
         }),
         "expected Elementor Host to decode as shape [1,0,0] with one open slot"
     );
-    let wranges = db.get("Weapon Damage Balance").map(|o| o.weapon_damage_ranges()).unwrap_or_default();
+    let wranges = db
+        .get("Weapon Damage Balance")
+        .map(|o| o.weapon_damage_ranges())
+        .unwrap_or_default();
     assert_eq!(wranges.len(), 7, "expected 7 weapon damage ranges");
     assert_eq!(wranges.first().map(|r| r.begin.as_str()), Some("whacks"));
     assert_eq!(wranges.last().map(|r| r.end.as_str()), Some("supergod"));
     assert_eq!(
-        db.get("Mystech Effect Energy Levels").map(|o| o.mystech_energy_levels()),
+        db.get("Mystech Effect Energy Levels")
+            .map(|o| o.mystech_energy_levels()),
         Some(vec![2, 32, 512, 1296, 1872, 2656, 10000, 100000]),
         "expected the 8 retail mystech energy output levels"
     );
     assert_eq!(
-        db.get("Mystech Damage Balance").map(|o| o.mystech_damage_keys()),
+        db.get("Mystech Damage Balance")
+            .map(|o| o.mystech_damage_keys()),
         Some(vec![
             "fireslag_level".to_string(),
             "routubes1_second".to_string(),
@@ -233,7 +277,12 @@ fn main() {
         "expected the 8 retail mystech damage-balance keys"
     );
 
-    if failures > 0 || unknown_kinds > 0 || name_collisions > 0 || drop_parse_empty > 0 || mystech_classified != 40 {
+    if failures > 0
+        || unknown_kinds > 0
+        || name_collisions > 0
+        || drop_parse_empty > 0
+        || mystech_classified != 40
+    {
         process::exit(1);
     }
 }

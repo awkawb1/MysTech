@@ -3,8 +3,12 @@ use std::fs;
 use std::path::Path;
 
 fn fixture(name: &str) -> Vec<u8> {
-    fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name))
-        .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"))
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"))
 }
 
 #[test]
@@ -50,7 +54,10 @@ fn sixsphere_flags2_8byte_vertex() {
     let data = fixture("6sphere.md2");
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.flags, 2);
-    assert_eq!(model.frames[0].vertices.len(), model.header.num_xyz as usize);
+    assert_eq!(
+        model.frames[0].vertices.len(),
+        model.header.num_xyz as usize
+    );
     for v in &model.frames[0].vertices {
         assert_eq!(v.extra.len(), 2); // 8-byte record - 6 u16 position bytes
     }
@@ -77,7 +84,10 @@ fn sphere_base_version_12_anomaly_still_parses() {
     let model = Md2Model::parse(&data).unwrap();
     assert_eq!(model.header.base_version, 12);
     assert_eq!(model.header.flags, 1);
-    assert_eq!(model.frames[0].vertices.len(), model.header.num_xyz as usize);
+    assert_eq!(
+        model.frames[0].vertices.len(),
+        model.header.num_xyz as usize
+    );
     for v in &model.frames[0].vertices {
         assert_eq!(v.extra.len(), 4); // v12: 4-byte 11-10-11 position + 4-byte normal/extra
         for c in v.position {
@@ -99,7 +109,12 @@ fn sphere_base_version_12_anomaly_still_parses() {
 
 #[test]
 fn every_fixture_has_sane_skins_and_triangles() {
-    for name in ["tritest1.md2", "psi-sphere.md2", "6sphere.md2", "sphere.md2"] {
+    for name in [
+        "tritest1.md2",
+        "psi-sphere.md2",
+        "6sphere.md2",
+        "sphere.md2",
+    ] {
         let data = fixture(name);
         let model = Md2Model::parse(&data).unwrap();
         for skin in &model.skins {
@@ -120,12 +135,27 @@ fn every_fixture_has_sane_skins_and_triangles() {
             }
         }
         // Extended 96-byte v15 header invariants on every real fixture.
-        assert_eq!(model.header.num_surfaces, model.header.num_skins, "{name}: num_surfaces != num_skins");
-        assert_eq!(model.skin_strip_counts.len(), model.skins.len(), "{name}: strip count len");
+        assert_eq!(
+            model.header.num_surfaces, model.header.num_skins,
+            "{name}: num_surfaces != num_skins"
+        );
+        assert_eq!(
+            model.skin_strip_counts.len(),
+            model.skins.len(),
+            "{name}: strip count len"
+        );
         let groups = model.surface_groups();
-        assert_eq!(groups.len(), model.skins.len(), "{name}: surface_groups len");
+        assert_eq!(
+            groups.len(),
+            model.skins.len(),
+            "{name}: surface_groups len"
+        );
         let total_group_tris: usize = groups.iter().map(|g| g.triangles.len()).sum();
-        assert_eq!(total_group_tris, model.triangles.len(), "{name}: surface_groups tri total");
+        assert_eq!(
+            total_group_tris,
+            model.triangles.len(),
+            "{name}: surface_groups tri total"
+        );
         for tag in &model.tags {
             assert!(!tag.name.is_empty());
             assert!((tag.tri_index as usize) < model.triangles.len());
@@ -140,8 +170,10 @@ fn surface_groups_split_multi_skin_glcmds_and_preserve_uvs() {
     // (1 strip per skin), and 2 tagged surfaces (including an 8-char non-NUL name).
     let mut data = vec![0u8; 96];
     data[0..4].copy_from_slice(b"IDP2");
-    let write_i32 = |buf: &mut [u8], off: usize, v: i32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    let write_f32 = |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let write_i32 =
+        |buf: &mut [u8], off: usize, v: i32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let write_f32 =
+        |buf: &mut [u8], off: usize, v: f32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 
     let ofs_skins = 96usize;
     let ofs_st = ofs_skins + 2 * 64;
@@ -248,13 +280,17 @@ fn surface_groups_split_multi_skin_glcmds_and_preserve_uvs() {
     assert_eq!(model.tags.len(), 2);
     assert_eq!(model.tag("weap_a").unwrap().tri_index, 0);
     assert_eq!(model.tag("MUZZLE_1").unwrap().tri_index, 1);
-    let tf = model.tag_frame(0, "weap_a").expect("non-degenerate tag frame");
+    let tf = model
+        .tag_frame(0, "weap_a")
+        .expect("non-degenerate tag frame");
     assert!((tf.z_axis[2] - 1.0).abs() < 1e-5);
 }
 
 #[test]
 fn tag_frame_attach_transform_maps_child_onto_parent() {
-    let parent = TagFrame::from_triangle([10.0, 20.0, 30.0], [10.0, 25.0, 30.0], [10.0, 20.0, 35.0]).unwrap();
+    let parent =
+        TagFrame::from_triangle([10.0, 20.0, 30.0], [10.0, 25.0, 30.0], [10.0, 20.0, 35.0])
+            .unwrap();
     let child = TagFrame::from_triangle([1.0, 2.0, 3.0], [4.0, 2.0, 3.0], [1.0, 5.0, 3.0]).unwrap();
     let m = TagFrame::attach_transform(parent, child);
     let mul_pt = |p: [f32; 3]| -> [f32; 3] {
@@ -268,9 +304,17 @@ fn tag_frame_attach_transform_maps_child_onto_parent() {
     for (got, want) in mapped_origin.iter().zip(parent.origin.iter()) {
         assert!((got - want).abs() < 1e-4);
     }
-    let child_tip = [child.origin[0] + child.x_axis[0], child.origin[1] + child.x_axis[1], child.origin[2] + child.x_axis[2]];
+    let child_tip = [
+        child.origin[0] + child.x_axis[0],
+        child.origin[1] + child.x_axis[1],
+        child.origin[2] + child.x_axis[2],
+    ];
     let mapped_tip = mul_pt(child_tip);
-    let parent_tip = [parent.origin[0] + parent.x_axis[0], parent.origin[1] + parent.x_axis[1], parent.origin[2] + parent.x_axis[2]];
+    let parent_tip = [
+        parent.origin[0] + parent.x_axis[0],
+        parent.origin[1] + parent.x_axis[1],
+        parent.origin[2] + parent.x_axis[2],
+    ];
     for (got, want) in mapped_tip.iter().zip(parent_tip.iter()) {
         assert!((got - want).abs() < 1e-4);
     }

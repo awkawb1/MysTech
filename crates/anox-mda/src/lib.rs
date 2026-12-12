@@ -269,7 +269,10 @@ impl fmt::Display for ArmorError {
 impl std::error::Error for ArmorError {}
 
 fn armor_value(c: char) -> Option<u8> {
-    ARMOR_ALPHABET.iter().position(|&a| a as char == c).map(|p| p as u8)
+    ARMOR_ALPHABET
+        .iter()
+        .position(|&a| a as char == c)
+        .map(|p| p as u8)
 }
 
 impl EncodedBlob {
@@ -322,8 +325,14 @@ impl EncodedBlob {
 #[derive(Debug)]
 pub enum BlobParseError {
     Armor(ArmorError),
-    Truncated { expected_min: usize, actual: usize },
-    UnexpectedMarker { expected: &'static str, actual: String },
+    Truncated {
+        expected_min: usize,
+        actual: usize,
+    },
+    UnexpectedMarker {
+        expected: &'static str,
+        actual: String,
+    },
     BadLayout(String),
 }
 
@@ -331,8 +340,14 @@ impl fmt::Display for BlobParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Armor(e) => write!(f, "armor decode error: {e}"),
-            Self::Truncated { expected_min, actual } => {
-                write!(f, "blob payload truncated: need at least {expected_min} bytes, got {actual}")
+            Self::Truncated {
+                expected_min,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "blob payload truncated: need at least {expected_min} bytes, got {actual}"
+                )
             }
             Self::UnexpectedMarker { expected, actual } => {
                 write!(f, "expected ${expected} blob, got ${actual}")
@@ -353,7 +368,10 @@ impl From<ArmorError> for BlobParseError {
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, BlobParseError> {
     let slice: [u8; 4] = bytes
         .get(off..off + 4)
-        .ok_or(BlobParseError::Truncated { expected_min: off + 4, actual: bytes.len() })?
+        .ok_or(BlobParseError::Truncated {
+            expected_min: off + 4,
+            actual: bytes.len(),
+        })?
         .try_into()
         .unwrap();
     Ok(u32::from_le_bytes(slice))
@@ -362,7 +380,10 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, BlobParseError> {
 fn read_f32_le(bytes: &[u8], off: usize) -> Result<f32, BlobParseError> {
     let slice: [u8; 4] = bytes
         .get(off..off + 4)
-        .ok_or(BlobParseError::Truncated { expected_min: off + 4, actual: bytes.len() })?
+        .ok_or(BlobParseError::Truncated {
+            expected_min: off + 4,
+            actual: bytes.len(),
+        })?
         .try_into()
         .unwrap();
     Ok(f32::from_le_bytes(slice))
@@ -394,14 +415,20 @@ impl AnipBlob {
     /// Parses a decoded `$ANIP` payload (`blob.decode_payload()`).
     pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
         if bytes.len() < 12 {
-            return Err(BlobParseError::Truncated { expected_min: 12, actual: bytes.len() });
+            return Err(BlobParseError::Truncated {
+                expected_min: 12,
+                actual: bytes.len(),
+            });
         }
         let checksum = read_u32_le(bytes, 0)?;
         let md2_stamp = read_u32_le(bytes, 4)?;
         let count = read_u32_le(bytes, 8)? as usize;
         let needed = 12 + count * 20;
         if bytes.len() < needed {
-            return Err(BlobParseError::Truncated { expected_min: needed, actual: bytes.len() });
+            return Err(BlobParseError::Truncated {
+                expected_min: needed,
+                actual: bytes.len(),
+            });
         }
         let mut sequences = Vec::with_capacity(count);
         for i in 0..count {
@@ -413,7 +440,11 @@ impl AnipBlob {
                 frame_count: read_u32_le(bytes, off + 16)?,
             });
         }
-        Ok(Self { checksum, md2_stamp, sequences })
+        Ok(Self {
+            checksum,
+            md2_stamp,
+            sequences,
+        })
     }
 }
 
@@ -459,11 +490,18 @@ impl BoneBlob {
     /// Parses a decoded `$BONE` payload (`blob.decode_payload()`).
     pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
         if bytes.len() < 24 {
-            return Err(BlobParseError::Truncated { expected_min: 24, actual: bytes.len() });
+            return Err(BlobParseError::Truncated {
+                expected_min: 24,
+                actual: bytes.len(),
+            });
         }
         let checksum = read_u32_le(bytes, 0)?;
         let md2_stamp = read_u32_le(bytes, 4)?;
-        let head_tris = [read_u32_le(bytes, 8)?, read_u32_le(bytes, 12)?, read_u32_le(bytes, 16)?];
+        let head_tris = [
+            read_u32_le(bytes, 8)?,
+            read_u32_le(bytes, 12)?,
+            read_u32_le(bytes, 16)?,
+        ];
         let tag = read_cstr(&bytes[20..24]);
         let rem = bytes.len() - 24;
         if !rem.is_multiple_of(64) {
@@ -483,7 +521,13 @@ impl BoneBlob {
             }
             frames.push(BoneFrame { rows });
         }
-        Ok(Self { checksum, md2_stamp, head_tris, tag, frames })
+        Ok(Self {
+            checksum,
+            md2_stamp,
+            head_tris,
+            tag,
+            frames,
+        })
     }
 }
 
@@ -516,7 +560,10 @@ impl MorphBlob {
     /// Parses a decoded `$MRPH` payload (`blob.decode_payload()`).
     pub fn parse(bytes: &[u8]) -> Result<Self, BlobParseError> {
         if bytes.len() < 16 {
-            return Err(BlobParseError::Truncated { expected_min: 16, actual: bytes.len() });
+            return Err(BlobParseError::Truncated {
+                expected_min: 16,
+                actual: bytes.len(),
+            });
         }
         let checksum = read_u32_le(bytes, 0)?;
         let md2_stamp = read_u32_le(bytes, 4)?;
@@ -524,7 +571,10 @@ impl MorphBlob {
         let count = read_u32_le(bytes, 12)? as usize;
         let dir_end = 16 + count * 12;
         if bytes.len() < dir_end {
-            return Err(BlobParseError::Truncated { expected_min: dir_end, actual: bytes.len() });
+            return Err(BlobParseError::Truncated {
+                expected_min: dir_end,
+                actual: bytes.len(),
+            });
         }
         let mut targets = Vec::with_capacity(count);
         for i in 0..count {
@@ -534,7 +584,10 @@ impl MorphBlob {
             let num_verts = read_u32_le(bytes, doff + 8)? as usize;
             let end = data_off + num_verts * 16;
             if end > bytes.len() {
-                return Err(BlobParseError::Truncated { expected_min: end, actual: bytes.len() });
+                return Err(BlobParseError::Truncated {
+                    expected_min: end,
+                    actual: bytes.len(),
+                });
             }
             let mut deltas = Vec::with_capacity(num_verts);
             for vi in 0..num_verts {
@@ -550,12 +603,19 @@ impl MorphBlob {
             }
             targets.push(MorphTarget { tag: mtag, deltas });
         }
-        Ok(Self { checksum, md2_stamp, tag, targets })
+        Ok(Self {
+            checksum,
+            md2_stamp,
+            tag,
+            targets,
+        })
     }
 
     /// Finds a morph target by tag (case-insensitive), e.g. `"mp08"` or `"ex04"`.
     pub fn target(&self, tag: &str) -> Option<&MorphTarget> {
-        self.targets.iter().find(|t| t.tag.eq_ignore_ascii_case(tag))
+        self.targets
+            .iter()
+            .find(|t| t.tag.eq_ignore_ascii_case(tag))
     }
 }
 
@@ -659,7 +719,9 @@ impl<'a> Lines<'a> {
             .map(|l| l.trim())
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
-        Lines { iter: lines.into_iter().peekable() }
+        Lines {
+            iter: lines.into_iter().peekable(),
+        }
     }
 
     fn next(&mut self) -> Option<&'a str> {
@@ -722,7 +784,13 @@ impl MdaFile {
                     continue;
                 }
                 let (marker, field_a, encoded_len, checksum, armor) = current.take().unwrap();
-                encoded_blobs.push(EncodedBlob { marker, field_a, encoded_len, checksum, armor });
+                encoded_blobs.push(EncodedBlob {
+                    marker,
+                    field_a,
+                    encoded_len,
+                    checksum,
+                    armor,
+                });
             }
             if let Some(header) = parse_blob_header(trimmed.trim_start()) {
                 current = Some((header.0, header.1, header.2, header.3, String::new()));
@@ -731,7 +799,13 @@ impl MdaFile {
             plain_lines.push(trimmed);
         }
         if let Some((marker, field_a, encoded_len, checksum, armor)) = current {
-            encoded_blobs.push(EncodedBlob { marker, field_a, encoded_len, checksum, armor });
+            encoded_blobs.push(EncodedBlob {
+                marker,
+                field_a,
+                encoded_len,
+                checksum,
+                armor,
+            });
         }
 
         let plain_text = plain_lines.join("\n");
@@ -763,7 +837,12 @@ impl MdaFile {
             }
         }
 
-        Ok(MdaFile { basemodel, headtri, statements, encoded_blobs })
+        Ok(MdaFile {
+            basemodel,
+            headtri,
+            statements,
+            encoded_blobs,
+        })
     }
 
     /// Decodes the `$ANIP` animation sequence table, if present.

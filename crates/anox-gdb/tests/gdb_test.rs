@@ -172,8 +172,16 @@ fn optional_retail_fixtures_parse_cleanly() {
         assert_eq!(
             snake.battle_drop(),
             Some(vec![
-                anox_gdb::DropEntry::Item { name: "HealGrease Plus".to_string(), chance_pct: Some(30), quantity: 1 },
-                anox_gdb::DropEntry::Item { name: "HealGrease Complete".to_string(), chance_pct: Some(70), quantity: 1 },
+                anox_gdb::DropEntry::Item {
+                    name: "HealGrease Plus".to_string(),
+                    chance_pct: Some(30),
+                    quantity: 1
+                },
+                anox_gdb::DropEntry::Item {
+                    name: "HealGrease Complete".to_string(),
+                    chance_pct: Some(70),
+                    quantity: 1
+                },
                 anox_gdb::DropEntry::Money { min: 225, max: 250 },
             ])
         );

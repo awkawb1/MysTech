@@ -13,10 +13,14 @@ use std::process;
 
 use anox_adat::AdatArchive;
 use anox_sound::dmusic::{DlsFile, SegmentFile, StyleFile};
-use anox_sound::{render_segment, LipTrack, Mp3Audio, RenderOptions, SegmentSources, SoundScene, WavAudio};
+use anox_sound::{
+    render_segment, LipTrack, Mp3Audio, RenderOptions, SegmentSources, SoundScene, WavAudio,
+};
 
 fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_dir() {
@@ -33,7 +37,11 @@ fn main() {
         process::exit(2);
     });
     let arg_path = Path::new(&arg);
-    let sound_dat = if arg_path.is_dir() { arg_path.join("SOUND.dat") } else { arg_path.to_path_buf() };
+    let sound_dat = if arg_path.is_dir() {
+        arg_path.join("SOUND.dat")
+    } else {
+        arg_path.to_path_buf()
+    };
 
     let mut archive = AdatArchive::open(&sound_dat).unwrap_or_else(|e| {
         eprintln!("failed to open {}: {e}", sound_dat.display());
@@ -47,15 +55,19 @@ fn main() {
         .map(|n| n.to_ascii_lowercase())
         .collect();
 
-    let (mut lip_ok, mut lip_fail, mut lip_keyframes, mut eyes_lips) = (0usize, 0usize, 0usize, 0usize);
-    let (mut scn_ok, mut scn_fail, mut scn_actor_refs, mut scn_lips_resolved) = (0usize, 0usize, 0usize, 0usize);
+    let (mut lip_ok, mut lip_fail, mut lip_keyframes, mut eyes_lips) =
+        (0usize, 0usize, 0usize, 0usize);
+    let (mut scn_ok, mut scn_fail, mut scn_actor_refs, mut scn_lips_resolved) =
+        (0usize, 0usize, 0usize, 0usize);
     let (mut wav_ok, mut wav_fail, mut wav_total_sec) = (0usize, 0usize, 0.0f64);
     let (mut mp3_ok, mut mp3_fail, mut mp3_total_sec) = (0usize, 0usize, 0.0f64);
 
     for name in &entries {
         let lc = name.to_ascii_lowercase();
         if lc.ends_with(".lip") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match LipTrack::parse(&bytes) {
                 Ok(track) => {
                     lip_ok += 1;
@@ -71,7 +83,9 @@ fn main() {
                 }
             }
         } else if lc.ends_with(".scn") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match SoundScene::parse(&bytes) {
                 Ok(scene) => {
                     scn_ok += 1;
@@ -88,7 +102,9 @@ fn main() {
                 }
             }
         } else if lc.ends_with(".wav") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match WavAudio::parse(&bytes) {
                 Ok(wav) => {
                     assert!(wav.frame_count() > 0, "{name}: 0 audio frames");
@@ -101,7 +117,9 @@ fn main() {
                 }
             }
         } else if lc.ends_with(".mp3") {
-            let bytes = archive.extract(name).unwrap_or_else(|e| panic!("extract {name}: {e}"));
+            let bytes = archive
+                .extract(name)
+                .unwrap_or_else(|e| panic!("extract {name}: {e}"));
             match Mp3Audio::parse(&bytes) {
                 Ok(mp3) => {
                     mp3_ok += 1;
@@ -135,15 +153,24 @@ fn main() {
             walk_files(&dir, &mut files);
             files.sort();
             for f in &files {
-                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ext = f
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if ext == "sgt" || ext == "sty" || ext == "dls" {
                     dmusic_files.push(f.clone());
                 }
             }
             for f in files {
-                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ext = f
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if ext == "mp3" {
-                    let bytes = std::fs::read(&f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
+                    let bytes =
+                        std::fs::read(&f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
                     match Mp3Audio::parse(&bytes) {
                         Ok(mp3) => {
                             mp3_ok += 1;
@@ -155,7 +182,8 @@ fn main() {
                         }
                     }
                 } else if ext == "wav" {
-                    let bytes = std::fs::read(&f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
+                    let bytes =
+                        std::fs::read(&f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
                     match WavAudio::parse(&bytes) {
                         Ok(wav) => {
                             wav_ok += 1;
@@ -178,7 +206,11 @@ fn main() {
         let mut banks: Vec<DlsFile> = Vec::new();
         let mut segments: Vec<(PathBuf, SegmentFile)> = Vec::new();
         for f in &dmusic_files {
-            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ext = f
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let bytes = std::fs::read(f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
             match ext.as_str() {
                 "sty" => match StyleFile::parse(&bytes) {
@@ -219,7 +251,10 @@ fn main() {
             styles: styles.iter().collect(),
             dls: banks.iter().collect(),
         };
-        let opts = RenderOptions { max_duration_sec: 60.0, ..RenderOptions::default() };
+        let opts = RenderOptions {
+            max_duration_sec: 60.0,
+            ..RenderOptions::default()
+        };
         for (path, seg) in &segments {
             match render_segment(seg, &sources, &opts) {
                 Ok(rendered) => {
@@ -287,7 +322,14 @@ fn main() {
         mp3_fail
     );
 
-    if lip_fail > 0 || scn_fail > 0 || wav_fail > 0 || mp3_fail > 0 || sgt_fail > 0 || sty_fail > 0 || dls_fail > 0 {
+    if lip_fail > 0
+        || scn_fail > 0
+        || wav_fail > 0
+        || mp3_fail > 0
+        || sgt_fail > 0
+        || sty_fail > 0
+        || dls_fail > 0
+    {
         process::exit(1);
     }
 }

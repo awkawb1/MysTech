@@ -629,6 +629,9 @@ fn substitute_vars_formats_image_path_counters() {
         state.substitute_vars("Bugaboo\\ship$shipCounter$.PCX"),
         "Bugaboo\\ship7.PCX"
     );
-    assert_eq!(state.substitute_vars("pooper/maze$mazeType$.PCX"), "pooper/maze2.PCX");
+    assert_eq!(
+        state.substitute_vars("pooper/maze$mazeType$.PCX"),
+        "pooper/maze2.PCX"
+    );
     assert_eq!(state.substitute_vars("plain/path.pcx"), "plain/path.pcx");
 }

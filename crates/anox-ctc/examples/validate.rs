@@ -71,7 +71,8 @@ fn mat_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut out = [[0.0f32; 4]; 4];
     for i in 0..4 {
         for j in 0..4 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+            out[i][j] =
+                a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
         }
     }
     out
@@ -99,9 +100,24 @@ fn hpb_matrix(rot_deg: [f32; 3]) -> Mat4 {
     let (sh, ch) = rot_deg[0].to_radians().sin_cos();
     let (sp, cp) = rot_deg[1].to_radians().sin_cos();
     let (sb, cb) = rot_deg[2].to_radians().sin_cos();
-    let rh = [[ch, 0.0, -sh, 0.0], [0.0, 1.0, 0.0, 0.0], [sh, 0.0, ch, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let rp = [[1.0, 0.0, 0.0, 0.0], [0.0, cp, sp, 0.0], [0.0, -sp, cp, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let rb = [[cb, sb, 0.0, 0.0], [-sb, cb, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rh = [
+        [ch, 0.0, -sh, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [sh, 0.0, ch, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rp = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, cp, sp, 0.0],
+        [0.0, -sp, cp, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rb = [
+        [cb, sb, 0.0, 0.0],
+        [-sb, cb, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
     mat_mul(&mat_mul(&rb, &rp), &rh)
 }
 
@@ -191,7 +207,9 @@ fn main() -> ExitCode {
         match CtcModel::parse(&data) {
             Ok(model) => {
                 ok += 1;
-                if !model.sections.stgw_chunk.is_empty() && !model.sections.stgw_chunk.starts_with(b"STGW") {
+                if !model.sections.stgw_chunk.is_empty()
+                    && !model.sections.stgw_chunk.starts_with(b"STGW")
+                {
                     stgw_missing += 1;
                     println!("{name}: stgw_chunk is nonempty but doesn't start with b\"STGW\"");
                 }
@@ -255,11 +273,19 @@ fn main() -> ExitCode {
                 let tris_valid = tris.len() == model.num_triangles()
                     && skin_sum == tris.len()
                     && tris.iter().all(|t| {
-                        t.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len())
-                            && t.uvs.iter().all(|uv| uv[0].is_finite() && uv[1].is_finite())
+                        t.vertex_indices
+                            .iter()
+                            .all(|&vi| (vi as usize) < verts.len())
+                            && t.uvs
+                                .iter()
+                                .all(|uv| uv[0].is_finite() && uv[1].is_finite())
                             && t.skin_index < model.skins.len()
                     });
-                if tris_valid && verts.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                if tris_valid
+                    && verts
+                        .iter()
+                        .all(|v| v.position.iter().all(|c| c.is_finite()))
+                {
                     geometry_ok += 1;
                 } else {
                     println!("{name}: GEOMETRY CHECK FAILED");
@@ -268,10 +294,11 @@ fn main() -> ExitCode {
                 // Skeleton + STGW bone_index bounds
                 let skel = model.skeleton_bones();
                 let parents_valid = skel.iter().all(|b| b.parent.is_none_or(|p| p < skel.len()));
-                let stgw_in_skel = model
-                    .vertex_weights
-                    .as_ref()
-                    .is_some_and(|ws| ws.iter().flatten().all(|bw| (bw.bone_index as usize) < skel.len()));
+                let stgw_in_skel = model.vertex_weights.as_ref().is_some_and(|ws| {
+                    ws.iter()
+                        .flatten()
+                        .all(|bw| (bw.bone_index as usize) < skel.len())
+                });
                 if parents_valid && stgw_in_skel {
                     skeleton_ok += 1;
                 } else {
@@ -362,9 +389,8 @@ fn main() -> ExitCode {
                                 } else {
                                     b164_euler_fail += 1;
                                     if b164_euler_fail_examples.len() < 10 {
-                                        b164_euler_fail_examples.push(format!(
-                                            "{name} bone{i} d={d:.4}"
-                                        ));
+                                        b164_euler_fail_examples
+                                            .push(format!("{name} bone{i} d={d:.4}"));
                                     }
                                 }
                             }
@@ -453,7 +479,10 @@ fn main() -> ExitCode {
                 if kf_ok {
                     keyframes_ok += 1;
                 } else {
-                    println!("{name}: KEYFRAME CHECK FAILED (tracks={tracks} bones={} kf={kf})", skel.len());
+                    println!(
+                        "{name}: KEYFRAME CHECK FAILED (tracks={tracks} bones={} kf={kf})",
+                        skel.len()
+                    );
                 }
 
                 // Facial/lip-sync morphs
@@ -461,12 +490,18 @@ fn main() -> ExitCode {
                 let morph_expected = model.header.raw[12] as usize;
                 let morph_indices_ok = morphs.iter().all(|mt| {
                     mt.vertex_indices.len() == mt.positions.len()
-                        && mt.vertex_indices.iter().all(|&vi| (vi as usize) < verts.len())
+                        && mt
+                            .vertex_indices
+                            .iter()
+                            .all(|&vi| (vi as usize) < verts.len())
                 });
                 if morphs.len() == morph_expected && morph_indices_ok {
                     morphs_ok += 1;
                 } else {
-                    println!("{name}: MORPH CHECK FAILED (got={} expected={morph_expected})", morphs.len());
+                    println!(
+                        "{name}: MORPH CHECK FAILED (got={} expected={morph_expected})",
+                        morphs.len()
+                    );
                 }
 
                 // Animation sequence keyframe-range bounds (flags = 1-based start index)
@@ -481,13 +516,23 @@ fn main() -> ExitCode {
                         // Mid-sequence interpolation produces finite positions
                         anim_interp_checked += 1;
                         if let Some(skinned) = model.skin_at_sequence_time(seq, 0.5) {
-                            if skinned.len() == verts.len() && skinned.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                            if skinned.len() == verts.len()
+                                && skinned
+                                    .iter()
+                                    .all(|v| v.position.iter().all(|c| c.is_finite()))
+                            {
                                 anim_interp_ok += 1;
                             } else {
-                                println!("{name}: seq {:?} interpolated skin non-finite/length mismatch", seq.name);
+                                println!(
+                                    "{name}: seq {:?} interpolated skin non-finite/length mismatch",
+                                    seq.name
+                                );
                             }
                         } else {
-                            println!("{name}: seq {:?} skin_at_sequence_time(0.5) returned None", seq.name);
+                            println!(
+                                "{name}: seq {:?} skin_at_sequence_time(0.5) returned None",
+                                seq.name
+                            );
                         }
                     } else {
                         println!(
@@ -502,13 +547,20 @@ fn main() -> ExitCode {
                     morph_blend_checked += 1;
                     let mut blended = verts.clone();
                     CtcModel::apply_morph(&mut blended, morph, 0.5);
-                    let finite = blended.iter().all(|v| v.position.iter().all(|c| c.is_finite()));
+                    let finite = blended
+                        .iter()
+                        .all(|v| v.position.iter().all(|c| c.is_finite()));
                     let changed = morph.vertex_indices.iter().enumerate().all(|(k, &vi)| {
-                        let Some(bv) = verts.get(vi as usize) else { return false };
-                        let Some(mv) = blended.get(vi as usize) else { return false };
+                        let Some(bv) = verts.get(vi as usize) else {
+                            return false;
+                        };
+                        let Some(mv) = blended.get(vi as usize) else {
+                            return false;
+                        };
                         let base = bv.position;
                         let target = morph.positions[k];
-                        let expected: [f32; 3] = std::array::from_fn(|c| base[c] + (target[c] - base[c]) * 0.5);
+                        let expected: [f32; 3] =
+                            std::array::from_fn(|c| base[c] + (target[c] - base[c]) * 0.5);
                         (0..3).all(|c| (mv.position[c] - expected[c]).abs() < 1e-3)
                     });
                     if finite && changed {
@@ -520,7 +572,11 @@ fn main() -> ExitCode {
 
                 // Frame-0 skeletal skinning produces finite positions for every vertex
                 if let Some(skinned) = model.skin_frame(0) {
-                    if skinned.len() == verts.len() && skinned.iter().all(|v| v.position.iter().all(|c| c.is_finite())) {
+                    if skinned.len() == verts.len()
+                        && skinned
+                            .iter()
+                            .all(|v| v.position.iter().all(|c| c.is_finite()))
+                    {
                         skinning_ok += 1;
                     } else {
                         println!("{name}: SKINNING CHECK FAILED (non-finite or length mismatch)");
