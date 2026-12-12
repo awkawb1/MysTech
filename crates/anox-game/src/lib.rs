@@ -3560,6 +3560,18 @@ pub enum ApeEngineAction {
     ResetBattle {
         bed: String,
     },
+    /// Console/Extern `caminit [firstperson|mario]`: install a camera
+    /// mode rig (bare `caminit` restores the Mario default).
+    CamInit {
+        mode: String,
+    },
+    /// Console/Extern `camkill`: tear down the current camera rig
+    /// (mode becomes [`CameraMode::Killed`], dialogue camera cleared).
+    CamKill,
+    /// Console/Extern `cam_anoxmariomode 0|1`: Mario follow-cam toggle.
+    CamMarioMode {
+        enabled: bool,
+    },
     /// A surveyed retail console variable assignment (`gl_fog ...`,
     /// `fov 90`, `cl_forwardspeed 80`, ...): stored in
     /// [`ApeEffectRuntime::console_vars`]; receivers that exist in the
@@ -3719,6 +3731,13 @@ fn classify_extern_command(command: &str) -> Vec<ApeEngineAction> {
             value: arg(&args, 0),
         }],
         "resetbattle" => vec![ApeEngineAction::ResetBattle { bed: arg(&args, 0) }],
+        "caminit" => vec![ApeEngineAction::CamInit {
+            mode: arg(&args, 0),
+        }],
+        "camkill" => vec![ApeEngineAction::CamKill],
+        "cam_anoxmariomode" => vec![ApeEngineAction::CamMarioMode {
+            enabled: arg(&args, 0) == "1",
+        }],
         "create_party" => vec![ApeEngineAction::CreateParty {
             id: arg(&args, 0).parse::<u32>().unwrap_or(0),
             members: args.get(1..).map(|m| m.to_vec()).unwrap_or_default(),
@@ -3846,6 +3865,13 @@ fn classify_console_command(command: &str) -> Vec<ApeEngineAction> {
             }
             "battlewin" => out.push(ApeEngineAction::BattleWin),
             "resetbattle" => out.push(ApeEngineAction::ResetBattle { bed: arg(&args, 0) }),
+            "caminit" => out.push(ApeEngineAction::CamInit {
+                mode: arg(&args, 0),
+            }),
+            "camkill" => out.push(ApeEngineAction::CamKill),
+            "cam_anoxmariomode" => out.push(ApeEngineAction::CamMarioMode {
+                enabled: arg(&args, 0) == "1",
+            }),
             "msound_playfile" => out.push(ApeEngineAction::PlaySound {
                 path: arg(&args, 0),
             }),
@@ -4783,6 +4809,30 @@ pub struct AnchoredParticleEmitter {
 
 /// Live dialogue-camera state (Milestone 29): the APE `SetFocus` opcode
 /// (0 retail call sites - reserved in the format), the retail-used
+/// Retail camera rig mode, installed by `caminit`/`camkill`/
+/// `cam_anoxmariomode` (surveyed across all 175 APE files: `caminit
+/// firstperson` + `firstperson_*bounds` in biggun, `caminit mario` in
+/// sewagic1a, bare `caminit` restoring the default on biggun exit,
+/// `camkill` before biggun FP and at hivebay map entry,
+/// `cam_anoxmariomode 0/1` Extern x158 toggling the Mario follow-cam
+/// around dialogue/minigames). The walking loop is a first-person eye,
+/// so Mario mode is recorded state only (retail's orbit follow-cam
+/// itself is not reproduced — same documented scope class as the
+/// dialogue-camera solver); FirstPerson bounds and Killed teardown
+/// (dialogue rig cleared) are applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    /// Retail default exploration follow-cam (`caminit mario` / bare
+    /// `caminit` / `cam_anoxmariomode 1`).
+    #[default]
+    Mario,
+    /// Fixed-eye aiming rig (`caminit firstperson`, biggun) with
+    /// `firstperson_yawbounds`/`firstperson_pitchbounds` clamps.
+    FirstPerson,
+    /// Rig torn down (`camkill`, or `cam_anoxmariomode 0` from Mario).
+    Killed,
+}
+
 /// `cam_from`/`cam_to`/`cam_zip`/`cam_restore`/`cam_set`/`cam_lift` externs
 /// (235 executions corpus-wide), and each `#window`'s `'M'` cam fragment
 /// all feed this one state, which the walking loop consumes per frame
@@ -4977,6 +5027,9 @@ pub struct ApeEffectRuntime {
     /// Live dialogue camera state (Milestone 29, see
     /// [`DialogueCameraState`]).
     pub dialogue_camera: DialogueCameraState,
+    /// Current retail camera mode (`caminit`/`camkill`/
+    /// `cam_anoxmariomode`); persists across maps like cvars.
+    pub camera_mode: CameraMode,
     /// Map-entry APE effects collected from the worldspawn `"sequence"`
     /// switch at map load (Milestone 29), drained by the walking loop
     /// through the same `pending_ape_effects` path as dialogue effects.
@@ -5054,9 +5107,6 @@ const CONSOLE_VAR_NAMES: &[&str] = &[
     "-actiona",
     "bbox",
     "bedvoladj",
-    "cam_anoxmariomode",
-    "caminit",
-    "camkill",
     "cl_footsteps",
     "cl_forwardspeed",
     "cl_sidespeed",
@@ -5168,6 +5218,35 @@ pub fn console_player_box(runtime: &ApeEffectRuntime) -> PlayerBox {
         PlayerBox { mins, maxs }
     } else {
         PlayerBox::DEFAULT
+    }
+}
+
+/// Parses a `<min> <max>` degree-pair cvar (`cylcam_yawbounds`,
+/// `firstperson_yawbounds`, `firstperson_pitchbounds`).
+pub fn console_degree_bounds(runtime: &ApeEffectRuntime, name: &str) -> Option<(f32, f32)> {
+    let raw = runtime.console_vars.get(name)?;
+    let mut it = raw.split_whitespace();
+    let lo: f32 = it.next()?.parse().ok()?;
+    let hi: f32 = it.next()?.parse().ok()?;
+    Some((lo, hi))
+}
+
+/// Clamps an azimuth in degrees into retail yaw bounds. When
+/// `min > max` the allowed arc wraps through 360/0 (retail
+/// `cylcam_yawbounds 270 180`); out-of-arc values snap to the nearer
+/// endpoint. Inputs and bounds are normalized to `[0, 360)`.
+pub fn clamp_yaw_degrees(deg: f32, bounds: (f32, f32)) -> f32 {
+    let min = bounds.0.rem_euclid(360.0);
+    let max = bounds.1.rem_euclid(360.0);
+    let d = deg.rem_euclid(360.0);
+    if min <= max {
+        d.clamp(min, max)
+    } else if d >= min || d <= max {
+        d
+    } else if min - d <= d - max {
+        min
+    } else {
+        max
     }
 }
 
@@ -6667,6 +6746,33 @@ pub fn process_ape_effects(
             ApeEngineAction::ResetBattle { bed } => {
                 runtime.pending_battle_resets.push(bed.clone());
                 println!("ape-effect: resetbattle {bed} (queued)");
+            }
+            ApeEngineAction::CamInit { mode } => {
+                runtime.camera_mode = if mode.eq_ignore_ascii_case("firstperson") {
+                    CameraMode::FirstPerson
+                } else {
+                    CameraMode::Mario
+                };
+                println!(
+                    "ape-effect: caminit {mode} (mode={:?})",
+                    runtime.camera_mode
+                );
+            }
+            ApeEngineAction::CamKill => {
+                runtime.camera_mode = CameraMode::Killed;
+                runtime.dialogue_camera.clear();
+                println!("ape-effect: camkill (camera rig torn down)");
+            }
+            ApeEngineAction::CamMarioMode { enabled } => {
+                if *enabled {
+                    runtime.camera_mode = CameraMode::Mario;
+                } else if runtime.camera_mode == CameraMode::Mario {
+                    runtime.camera_mode = CameraMode::Killed;
+                }
+                println!(
+                    "ape-effect: cam_anoxmariomode {enabled} (mode={:?})",
+                    runtime.camera_mode
+                );
             }
             ApeEngineAction::SetConsoleVar { name, value } => {
                 runtime
@@ -9762,6 +9868,14 @@ fn run_walking(
                     let (yaw_sens, pitch_sens) = console_mouse_sens(&effect_runtime);
                     yaw -= delta.0 as f32 * yaw_sens;
                     pitch = (pitch - delta.1 as f32 * pitch_sens).clamp(-89f32.to_radians(), 89f32.to_radians());
+                    if effect_runtime.camera_mode == CameraMode::FirstPerson {
+                        if let Some(bounds) = console_degree_bounds(&effect_runtime, "firstperson_yawbounds") {
+                            yaw = clamp_yaw_degrees(yaw.to_degrees(), bounds).to_radians();
+                        }
+                        if let Some((lo, hi)) = console_degree_bounds(&effect_runtime, "firstperson_pitchbounds") {
+                            pitch = pitch.clamp(lo.to_radians(), hi.to_radians());
+                        }
+                    }
                 }
                 // Milestone 30: track the virtual mouse for func_mousex/y
                 // and 2D-control hover/clicks (scaled to 640x480 space).
@@ -10255,6 +10369,7 @@ fn run_walking(
                             monster_defeated.insert(i);
                             pre_battle_model_count = scene.models.len();
                             let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
+                            bstate.cam_yaw_bounds = console_degree_bounds(&effect_runtime, "cylcam_yawbounds");
                             bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                             bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                             drop(renderer.take());
@@ -10349,6 +10464,7 @@ fn run_walking(
                                     println!("ape-effect: battlestart {number} -> battle {bed_name}");
                                     pre_battle_model_count = scene.models.len();
                                     let mut bstate = load_battle_state(&data_dir, &bed_name, &mut scene, &inventory.active_party);
+                                    bstate.cam_yaw_bounds = console_degree_bounds(&effect_runtime, "cylcam_yawbounds");
                                     bstate.equipped_mystech = resolve_equipped_mystech(&data_dir, &inventory);
                                     bstate.equipped_weapons = resolve_equipped_weapons(&data_dir, &shop_catalog, &inventory);
                                     drop(renderer.take());
@@ -10610,6 +10726,11 @@ pub struct BattleState {
     pub cam_base_eye: Vec3,
     pub cam_target: Vec3,
     pub cam_orbit_speed: f32,
+    /// Retail `cylcam_yawbounds` (degrees, min>max wraps) captured from
+    /// the runtime cvar when the battle starts in the walking loop;
+    /// `battle_render` clamps the orbit azimuth into it. `None` for
+    /// standalone battle demos (no APE console state).
+    pub cam_yaw_bounds: Option<(f32, f32)>,
     /// The real owned `#mystech` device (if any) backing the `[2] MYSTECH`
     /// command (Milestone 24), resolved from `PartyInventory::equipped_mystech`
     /// by `resolve_equipped_mystech` - `None` for every caller that doesn't
@@ -11420,6 +11541,7 @@ pub fn load_battle_state(
         cam_base_eye,
         cam_target,
         cam_orbit_speed,
+        cam_yaw_bounds: None,
         equipped_mystech: None,
         equipped_weapons: BTreeMap::new(),
     }
@@ -12326,12 +12448,28 @@ pub fn battle_render(
     let offset = state.cam_base_eye - state.cam_target;
     let sway = (elapsed_total * state.cam_orbit_speed.to_radians() * 0.25).sin() * 0.14;
     let (s, c) = sway.sin_cos();
-    let eye = state.cam_target
-        + Vec3::new(
-            offset.x * c - offset.y * s,
-            offset.x * s + offset.y * c,
-            offset.z,
-        );
+    let rotated = Vec3::new(
+        offset.x * c - offset.y * s,
+        offset.x * s + offset.y * c,
+        offset.z,
+    );
+    let rotated = if let Some(bounds) = state.cam_yaw_bounds {
+        let cur = rotated.y.atan2(rotated.x).to_degrees().rem_euclid(360.0);
+        let delta = (clamp_yaw_degrees(cur, bounds) - cur).to_radians();
+        if delta.abs() > 1e-6 {
+            let (sd, cd) = delta.sin_cos();
+            Vec3::new(
+                rotated.x * cd - rotated.y * sd,
+                rotated.x * sd + rotated.y * cd,
+                rotated.z,
+            )
+        } else {
+            rotated
+        }
+    } else {
+        rotated
+    };
+    let eye = state.cam_target + rotated;
     let forward = (state.cam_target - eye).normalize_or_zero();
     let cam_right = forward.cross(Vec3::Z).normalize_or_zero();
     let cam_up = cam_right.cross(forward).normalize_or_zero();

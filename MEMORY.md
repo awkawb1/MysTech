@@ -1249,7 +1249,9 @@ entries once they're no longer relevant.
   `gl_cursortrail` (no cursor-trail rendering in the menu UI),
   `r_mapsizewarning` (no warning is emitted), `showbattlegrid` (no
   tactical-grid overlay exists to toggle), and
-  `caminit`/`firstperson_*`/`cylcam_*` camera modes. Bind dispatch and the
+  `photo_toggle` (Cordicam photo mode, 1 site), and the Mario orbit
+  follow-cam itself (mode state recorded and bounds applied — see
+  "Camera-mode receivers" entry below). Bind dispatch and the
    invoke/save-load drains live in `run_walking` only (not the
    flythrough/minigame loops). Mini-game 2D control rendering and
    per-member weapon `equip_item` were resolved in Milestone 30 (see that entry
@@ -1319,6 +1321,37 @@ entries once they're no longer relevant.
   `anox_cursortrailstate` gamevar around the APE 2D cursor; no trail
   rendering in our menu UI), `r_mapsizewarning` (nothing emits the
   warning it suppresses), camera-mode cvars.
+  "Camera-mode receivers": survey across all 175 APE switch trees
+  (165 switches): Extern `cam_anoxmariomode 1` x83 / `0` x75 (paired
+  with AI_GrabEntity/dialogue ends), Console `caminit firstperson`
+  (biggun switch 6660050: camkill, noclip on, fov 90, +mlook,
+  firstperson_yawbounds 40 200, firstperson_pitchbounds -55 55,
+  forcecursormode 1; exit switch 6660003: noclip off + bare
+  `caminit`), Extern `caminit mario` (sewagic1a, with cam_from +
+  cam_set cam_fwddist), Extern `camkill` at hivebay map entry,
+  `cylcam_yawbounds` 60 70 (crevice99 battle), 160 240, 270 180
+  (wrapping arc), Console `cam_anoxmariomode` x2, `photo_toggle` x1
+  (global02, gated on owning the Cordicam). No camera strings exist
+  in anox.exe/gamex86.dll/anoxaux.dll (strings checked), so
+  semantics are from APE contexts only. Implemented `CameraMode`
+  in `ApeEffectRuntime` (default Mario; persists across maps like
+  cvars): CamInit firstperson->FirstPerson else Mario, CamKill ->
+  Killed + dialogue_camera.clear(), CamMarioMode 1->Mario /
+  0->Killed-if-Mario. Applied receivers: walking mouse-look clamps
+  yaw (wrap-aware `clamp_yaw_degrees`) and pitch in FirstPerson
+  mode when the bounds cvars are set; walking-loop battle starts
+  copy `cylcam_yawbounds` into `BattleState::cam_yaw_bounds` and
+  `battle_render` clamps the sway orbit azimuth (standalone
+  --battle keeps None: no APE console state there; in-battle APE
+  sets like crevice99's are not seen — documented approximation).
+  Not reproduced: the Mario orbit follow-cam itself (walking loop
+  stays a first-person eye — recorded mode state only, same scope
+  class as the dialogue-camera solver note) and `photo_toggle`
+  (still stored). Verified by
+  camera_mode_verbs_classify_and_transition (console_test) and
+  clamp_yaw_degrees_handles_plain_and_wrapping_arcs (game_test);
+  live mouse/battle paths are compile-verified only (no scripted
+  demo reaches them).
 
 ## Workflow conventions
 

@@ -13,10 +13,10 @@ use std::path::PathBuf;
 use anox_ape::{ApeEffect, ApeState};
 use anox_bsp::BspFile;
 use anox_game::{
-    classify_ape_effects, console_clear_to_black, console_draw_entities, console_fog,
-    console_fov_deg, console_mouse_sens, console_noclip, console_player_box,
+    classify_ape_effects, console_clear_to_black, console_degree_bounds, console_draw_entities,
+    console_fog, console_fov_deg, console_mouse_sens, console_noclip, console_player_box,
     console_slot_save_path, console_walk_speed, parse_doors, process_ape_effects,
-    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, PartyInventory, PlayerBox,
+    resolve_bind_command, ApeEffectRuntime, ApeEngineAction, CameraMode, PartyInventory, PlayerBox,
     DEFAULT_MOUSE_SENS,
 };
 use anox_sound::AudioOutput;
@@ -378,4 +378,83 @@ fn render_toggle_cvars_read_back() {
     h.console("r_drawentities 1; gl_cleartoblack 0");
     assert!(console_draw_entities(&h.runtime));
     assert!(!console_clear_to_black(&h.runtime));
+}
+
+#[test]
+fn camera_mode_verbs_classify_and_transition() {
+    let actions = classify_ape_effects(&[
+        ApeEffect::Console("caminit firstperson".to_string()),
+        ApeEffect::Console("caminit".to_string()),
+        ApeEffect::Extern("caminit mario".to_string()),
+        ApeEffect::Console("camkill".to_string()),
+        ApeEffect::Extern("cam_anoxmariomode 0".to_string()),
+        ApeEffect::Console("cam_anoxmariomode 1".to_string()),
+    ]);
+    assert!(
+        matches!(&actions[0], ApeEngineAction::CamInit { mode } if mode == "firstperson"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[1], ApeEngineAction::CamInit { mode } if mode.is_empty()),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(&actions[2], ApeEngineAction::CamInit { mode } if mode == "mario"),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(actions[3], ApeEngineAction::CamKill),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(actions[4], ApeEngineAction::CamMarioMode { enabled: false }),
+        "{actions:?}"
+    );
+    assert!(
+        matches!(actions[5], ApeEngineAction::CamMarioMode { enabled: true }),
+        "{actions:?}"
+    );
+
+    let Some(mut h) = Harness::new() else { return };
+    assert_eq!(h.runtime.camera_mode, CameraMode::Mario, "retail default");
+    h.console("caminit firstperson");
+    assert_eq!(h.runtime.camera_mode, CameraMode::FirstPerson);
+    h.console("caminit");
+    assert_eq!(
+        h.runtime.camera_mode,
+        CameraMode::Mario,
+        "bare caminit restores default"
+    );
+    h.console("cam_anoxmariomode 0");
+    assert_eq!(h.runtime.camera_mode, CameraMode::Killed);
+    h.console("cam_anoxmariomode 1");
+    assert_eq!(h.runtime.camera_mode, CameraMode::Mario);
+
+    // camkill tears down the dialogue rig too.
+    h.runtime.dialogue_camera.focus_point = Some(Vec3::new(1.0, 2.0, 3.0));
+    assert!(h.runtime.dialogue_camera.is_active());
+    h.console("camkill");
+    assert_eq!(h.runtime.camera_mode, CameraMode::Killed);
+    assert!(!h.runtime.dialogue_camera.is_active());
+
+    // Bounds cvars parse as degree pairs (retail biggun/crevice99 values).
+    assert_eq!(
+        console_degree_bounds(&h.runtime, "firstperson_yawbounds"),
+        None
+    );
+    h.console(
+        "firstperson_yawbounds 40 200; firstperson_pitchbounds -55 55; cylcam_yawbounds 270 180",
+    );
+    assert_eq!(
+        console_degree_bounds(&h.runtime, "firstperson_yawbounds"),
+        Some((40.0, 200.0))
+    );
+    assert_eq!(
+        console_degree_bounds(&h.runtime, "firstperson_pitchbounds"),
+        Some((-55.0, 55.0))
+    );
+    assert_eq!(
+        console_degree_bounds(&h.runtime, "cylcam_yawbounds"),
+        Some((270.0, 180.0))
+    );
 }

@@ -8,18 +8,18 @@ use anox_ape::{
 use anox_bsp::BspFile;
 use anox_game::{
     advance_ape_dialogue, advance_ape_dialogue_multi, apply_battle_rewards, apply_party_ape_action,
-    battle_force_victory, changelevel_volumes, classify_ape_effects, craft_mystech, drop_to_floor,
-    fire_train, load_game, load_map_npcs, parse_doors, party_member_spec, pick_waypoints,
-    process_ape_effects, rearm_monster_triggers, resolve_battlestart_bed, resolve_equipped_weapons,
-    resolve_music_segment_clip, save_game, shop_buy_selected, shop_rows, shop_sell_selected,
-    solid_submodels, split_ape_command, standing_on_train, start_ape_dialogue,
-    start_ape_dialogue_multi, step_physics, swap_in_party_member, sync_ape_inventory_state,
-    sync_ape_quest_state, sync_ape_state_from_inventory, sync_ape_state_from_quest_log,
-    update_doors, update_trains, ApeEffectRuntime, ApeEngineAction, BattleCombatant,
-    CraftedMystech, DrawnPic, ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng,
-    MystechCraftError, MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog,
-    SaveGame, ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS,
-    WALK_SPEED,
+    battle_force_victory, changelevel_volumes, clamp_yaw_degrees, classify_ape_effects,
+    craft_mystech, drop_to_floor, fire_train, load_game, load_map_npcs, parse_doors,
+    party_member_spec, pick_waypoints, process_ape_effects, rearm_monster_triggers,
+    resolve_battlestart_bed, resolve_equipped_weapons, resolve_music_segment_clip, save_game,
+    shop_buy_selected, shop_rows, shop_sell_selected, solid_submodels, split_ape_command,
+    standing_on_train, start_ape_dialogue, start_ape_dialogue_multi, step_physics,
+    swap_in_party_member, sync_ape_inventory_state, sync_ape_quest_state,
+    sync_ape_state_from_inventory, sync_ape_state_from_quest_log, update_doors, update_trains,
+    ApeEffectRuntime, ApeEngineAction, BattleCombatant, CraftedMystech, DrawnPic,
+    ElementorHostDefinition, FatimaEntry, FatimaMenuData, LootRng, MystechCraftError,
+    MystechIngredient, MystechRecipe, PartyInventory, PlayerBox, QuestLog, SaveGame,
+    ShopCatalogItem, ShopMode, TrainState, TrainStop, PLAYER_MAXS, PLAYER_MINS, WALK_SPEED,
 };
 use anox_gdb::{DropEntry, HexColor, HexNodeReq, MystechElement};
 use anox_sound::AudioOutput;
@@ -1789,4 +1789,34 @@ fn rearm_monster_triggers_matches_by_assigned_bed() {
         0
     );
     assert_eq!(rearm_monster_triggers(&mut defeated, &[], "bricksd3"), 0);
+}
+
+#[test]
+fn clamp_yaw_degrees_handles_plain_and_wrapping_arcs() {
+    // Plain arc (biggun firstperson yawbounds 40..200).
+    assert_eq!(clamp_yaw_degrees(90.0, (40.0, 200.0)), 90.0);
+    assert_eq!(clamp_yaw_degrees(10.0, (40.0, 200.0)), 40.0);
+    assert_eq!(clamp_yaw_degrees(300.0, (40.0, 200.0)), 200.0);
+    assert_eq!(
+        clamp_yaw_degrees(-30.0, (40.0, 200.0)),
+        200.0,
+        "330 normalized, clamped to max"
+    );
+
+    // Wrapping arc through 360/0 (cylcam_yawbounds 270 180).
+    assert_eq!(clamp_yaw_degrees(0.0, (270.0, 180.0)), 0.0);
+    assert_eq!(clamp_yaw_degrees(350.0, (270.0, 180.0)), 350.0);
+    assert_eq!(
+        clamp_yaw_degrees(200.0, (270.0, 180.0)),
+        180.0,
+        "nearer the 180 endpoint"
+    );
+    assert_eq!(
+        clamp_yaw_degrees(260.0, (270.0, 180.0)),
+        270.0,
+        "nearer the 270 endpoint"
+    );
+
+    // Inputs normalize into [0, 360).
+    assert_eq!(clamp_yaw_degrees(450.0, (40.0, 200.0)), 90.0);
 }

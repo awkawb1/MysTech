@@ -1038,14 +1038,20 @@ fn main() {
                 )
             }
         } else {
-            render_headless_models_with_sky(
+            render_headless_models_with_sky_doors_particles_and_ui_with_options(
                 &mesh,
                 &textures,
                 &[],
                 skybox.as_ref().map(|s| (s, base_eye)),
+                &[],
+                &[],
+                &[],
                 view_proj,
                 WIDTH,
                 HEIGHT,
+                fog,
+                draw_entities,
+                clear_to_black,
             )
         }
     } else {
