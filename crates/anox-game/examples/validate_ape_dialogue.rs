@@ -101,6 +101,7 @@ fn main() {
     let path = env::temp_dir().join("anox_ape_dialogue_validation_save.txt");
     let path = path.to_string_lossy().to_string();
     let save = SaveGame {
+        seen_intros: Default::default(),
         map_name: "bricksd.bsp".to_string(),
         eye: Vec3::ZERO,
         yaw: 0.0,

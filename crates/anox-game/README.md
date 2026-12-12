@@ -118,8 +118,9 @@ Authoritative detail is in the `//!` module docs in `src/lib.rs` and the
   back to the closest GOG MP3/WAV track name.
 - **Save format** — `SaveGame` is plain `key=value` lines (no serialization
   crate): map, eye/yaw/pitch/vz, populate, credits, party rosters/positions,
-  items, equipped gear/MysTech, custom devices, quest state, and hex-encoded
-  APE float/string vars. `F5`/`F7` and `--load` round-trip it.
+  items, equipped gear/MysTech, custom devices, quest state, seen-intro
+  cutscenes (`seen_intro=` lines; intros play once per playthrough), and
+  hex-encoded APE float/string vars. `F5`/`F7` and `--load` round-trip it.
 
 ## API
 

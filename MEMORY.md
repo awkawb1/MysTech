@@ -1069,7 +1069,8 @@ entries once they're no longer relevant.
   rather than tracked across the whole game) - a reimplementation choice
   for simplicity, not reverse-engineered retail behavior, since there's
   no save-state concept for "story cutscenes already watched" anywhere
-  else in this codebase either.
+  else in this codebase either. (Resolved by seen-once gating — see
+  "Intro cutscene seen-once gating" entry below.)
 - **PAL and Democratus have no dedicated battle `.ctc` model** (Milestone
   26): searched all 140 real `.ctc` files in `MODELS.dat` - Boots,
   Stiletto, Grumpos, Rho, and Paco each have one (`grumpos\boots.ctc`,
@@ -1436,6 +1437,18 @@ entries once they're no longer relevant.
   pre-existing gap — static NPC models only). Verified by
   mario_orbit_frame_orbits_behind_and_above (game_test) + inspected
   populated orbit-framing renders at ideal and pulled-in spots.
+  "Intro cutscene seen-once gating": the Open/unverified entry above
+  ("replay on every map entry") is resolved. `SaveGame.seen_intros`
+  (BTreeSet of script names) persists as `seen_intro=` lines (old
+  saves load empty; unknown keys ignored both ways). `run_walking`
+  seeds `seen_intros` from the initial load, gates all three
+  auto-trigger sites (initial entry, changelevel, APE map) with
+  `.filter(|s| !seen_intros.contains(s))` and inserts at trigger
+  time; F5 + console savegame stamp the live set, F7 + console
+  loadgame restore it. Retail's exact gating (likely APE gamevars
+  in the map-entry switches) is not reproduced — seen-once per
+  playthrough is the behavior contract. Verified by save
+  round-trip + old-format load tests (game_test).
 
 ## Workflow conventions
 

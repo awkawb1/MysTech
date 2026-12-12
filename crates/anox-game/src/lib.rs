@@ -92,7 +92,7 @@
 //! mixing real `.mp3` music and voiced `.mp3` dialogue and saves
 //! `audio-0-mixer.png` in `--out-dir`.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -7333,6 +7333,11 @@ pub fn apply_battle_rewards(
 /// codebase.
 #[derive(Debug, Clone)]
 pub struct SaveGame {
+    /// Auto-triggered intro cutscene scripts already played this
+    /// playthrough (by script name, e.g. `bricksd_intro.s`); persisted
+    /// so map re-entries and save loads do not replay them. Old saves
+    /// without `seen_intro=` lines load as empty.
+    pub seen_intros: BTreeSet<String>,
     pub map_name: String,
     pub eye: Vec3,
     pub yaw: f32,
@@ -7440,6 +7445,9 @@ pub fn save_game(path: &str, save: &SaveGame) -> std::io::Result<()> {
     for name in &save.quest_log.completed {
         contents.push_str(&format!("quest_done={name}\n"));
     }
+    for name in &save.seen_intros {
+        contents.push_str(&format!("seen_intro={name}\n"));
+    }
     for (name, value) in save.ape_state.float_vars() {
         contents.push_str(&format!(
             "ape_float={}|{value}\n",
@@ -7464,6 +7472,7 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
     let mut populate = false;
     let mut inventory = PartyInventory::default();
     let mut quest_log = QuestLog::default();
+    let mut seen_intros: BTreeSet<String> = BTreeSet::new();
     let mut ape_state = anox_ape::ApeState::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -7567,6 +7576,9 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
             "quest_current" => quest_log.current = Some(value.to_string()),
             "quest_active" => quest_log.active.push(value.to_string()),
             "quest_done" => quest_log.completed.push(value.to_string()),
+            "seen_intro" => {
+                seen_intros.insert(value.to_string());
+            }
             "ape_float" => {
                 if let Some((name, value)) = value.split_once('|') {
                     if let (Some(name), Ok(value)) = (decode_hex(name), value.parse::<f32>()) {
@@ -7605,6 +7617,7 @@ pub fn load_game(path: &str) -> Option<SaveGame> {
     sync_ape_state_from_quest_log(&quest_log, &mut ape_state);
     sync_ape_state_from_inventory(&inventory, &mut ape_state);
     Some(SaveGame {
+        seen_intros,
         map_name: map_name?,
         eye: Vec3::new(x?, y?, z?),
         yaw,
@@ -8502,6 +8515,7 @@ fn run_save_demo(
                         println!("save-demo: wrote {path} (map={}, eye={eye:?})", scene.map_name);
 
                         let save = SaveGame {
+                            seen_intros: BTreeSet::new(),
                             map_name: scene.map_name.clone(),
                             eye,
                             yaw: yaw0,
@@ -9565,8 +9579,19 @@ fn run_walking(
     let mut cutscene_triggered_voices: HashSet<usize> = HashSet::new();
     let mut cutscene_skip = false;
     let mut pre_cutscene_model_count = 0usize;
+    // Intro cutscenes play once per playthrough: seeded from the save
+    // (fresh sessions start empty) and persisted back on save.
+    let mut seen_intros: BTreeSet<String> = initial_load
+        .as_ref()
+        .map(|s| s.seen_intros.clone())
+        .unwrap_or_default();
     if initial_load.is_none() {
-        if let Some(script_name) = scene.intro_script.clone() {
+        if let Some(script_name) = scene
+            .intro_script
+            .clone()
+            .filter(|s| !seen_intros.contains(s))
+        {
+            seen_intros.insert(script_name.clone());
             let (state, voices, pre_count) =
                 start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
             cutscene = Some(state);
@@ -10161,6 +10186,7 @@ fn run_walking(
                     }
                     KeyCode::F5 if pressed && !repeat => {
                         let save = SaveGame {
+                            seen_intros: seen_intros.clone(),
                             map_name: scene.map_name.clone(),
                             eye,
                             yaw,
@@ -10206,6 +10232,7 @@ fn run_walking(
                             inventory = save.inventory;
                             quest_log = save.quest_log;
                             ape_state = save.ape_state;
+                            seen_intros = save.seen_intros.clone();
                             active_dialogue = None;
                             ape_dialogue = None;
                             menu_open = false;
@@ -10279,6 +10306,7 @@ fn run_walking(
                 if let Some(slot) = effect_runtime.pending_save_slot.take() {
                     let path = console_slot_save_path(&slot);
                     let save = SaveGame {
+                        seen_intros: seen_intros.clone(),
                         map_name: scene.map_name.clone(),
                         eye,
                         yaw,
@@ -10325,6 +10353,7 @@ fn run_walking(
                         inventory = save.inventory;
                         quest_log = save.quest_log;
                         ape_state = save.ape_state;
+                        seen_intros = save.seen_intros.clone();
                         active_dialogue = None;
                         ape_dialogue = None;
                         menu_open = false;
@@ -10703,7 +10732,12 @@ fn run_walking(
                             ape_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, None, (0, 0));
-                            if let Some(script_name) = scene.intro_script.clone() {
+                            if let Some(script_name) = scene
+                                .intro_script
+                                .clone()
+                                .filter(|s| !seen_intros.contains(s))
+                            {
+                                seen_intros.insert(script_name.clone());
                                 let (state, voices, pre_count) =
                                     start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
                                 cutscene = Some(state);
@@ -10815,7 +10849,12 @@ fn run_walking(
                             ape_dialogue = None;
                             menu_open = false;
                             last_ui_key = (None, None, None, None, (0, 0));
-                            if let Some(script_name) = scene.intro_script.clone() {
+                            if let Some(script_name) = scene
+                                .intro_script
+                                .clone()
+                                .filter(|s| !seen_intros.contains(s))
+                            {
+                                seen_intros.insert(script_name.clone());
                                 let (state, voices, pre_count) =
                                     start_intro_cutscene(&data_dir, &script_name, &mut scene, &mut renderer, &window);
                                 cutscene = Some(state);
@@ -13599,6 +13638,7 @@ fn run_loot_demo(
     );
 
     let save = SaveGame {
+        seen_intros: BTreeSet::new(),
         map_name: scene.map_name.clone(),
         eye: Vec3::ZERO,
         yaw: 0.0,

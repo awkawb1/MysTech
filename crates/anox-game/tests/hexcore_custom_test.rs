@@ -313,6 +313,7 @@ fn custom_devices_survive_save_round_trip() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("slot.txt").to_string_lossy().to_string();
     let save = SaveGame {
+        seen_intros: Default::default(),
         map_name: "zordos".to_string(),
         eye: Vec3::new(1.0, 2.0, 3.0),
         yaw: 0.5,

@@ -144,6 +144,9 @@ fn battle_rewards_and_save_load_round_trip() {
     let tmp_path = std::env::temp_dir().join("anox_game_test_save.txt");
     let tmp_str = tmp_path.to_string_lossy().to_string();
     let save = SaveGame {
+        seen_intros: ["bricksd_intro.s".to_string(), "zordos_intro.s".to_string()]
+            .into_iter()
+            .collect(),
         map_name: "zordos.bsp".to_string(),
         eye: Vec3::new(128.5, -64.25, 42.0),
         yaw: 1.25,
@@ -159,6 +162,10 @@ fn battle_rewards_and_save_load_round_trip() {
     let _ = std::fs::remove_file(&tmp_path);
 
     assert_eq!(loaded.map_name, "zordos.bsp");
+    assert_eq!(
+        loaded.seen_intros, save.seen_intros,
+        "seen intros round-trip"
+    );
     assert!((loaded.eye - save.eye).length() < 1e-4);
     assert!((loaded.yaw - save.yaw).abs() < 1e-4);
     assert!((loaded.pitch - save.pitch).abs() < 1e-4);
@@ -1232,6 +1239,7 @@ fn milestone29_save_round_trips_multi_party_state() {
         .insert(1, Vec3::new(100.0, 200.0, 300.0));
 
     let save = SaveGame {
+        seen_intros: Default::default(),
         map_name: "bricksb.bsp".to_string(),
         eye: Vec3::new(1.0, 2.0, 3.0),
         yaw: 0.5,
@@ -1446,6 +1454,7 @@ fn milestone30_equip_item_records_per_member_weapon_and_persists() {
 
     // Save/load round-trips the gear table.
     let save = SaveGame {
+        seen_intros: Default::default(),
         map_name: "zordos.bsp".to_string(),
         eye: Vec3::ZERO,
         yaw: 0.0,
@@ -1983,4 +1992,21 @@ fn mario_orbit_frame_orbits_behind_and_above() {
     // Yaw pi flips the behind direction.
     let (back, _) = mario_orbit_frame(eye, std::f32::consts::PI, 0.0);
     assert!((back.x - (eye.x + 150.0)).abs() < 1e-3, "{back}");
+}
+
+#[test]
+fn old_save_without_seen_intro_lines_loads_empty() {
+    let tmp_path = std::env::temp_dir().join("anox_game_test_old_save.txt");
+    std::fs::write(
+        &tmp_path,
+        "map=zordos.bsp\nx=1.0\ny=2.0\nz=3.0\ncredits=50\n",
+    )
+    .unwrap();
+    let loaded = load_game(&tmp_path.to_string_lossy()).expect("old-format save should load");
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(loaded.map_name, "zordos.bsp");
+    assert!(
+        loaded.seen_intros.is_empty(),
+        "pre-seen-intro saves start empty"
+    );
 }
